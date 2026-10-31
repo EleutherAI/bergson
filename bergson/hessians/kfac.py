@@ -1,3 +1,4 @@
+import math
 import os
 from dataclasses import dataclass
 
@@ -9,10 +10,11 @@ from torch import Tensor
 
 from bergson.collector.collector import HookCollectorBase
 from bergson.hessians.sharded_computation import (
+    OwnerGathers,
     ShardedMul,
     assign_module_owners,
     gather_batch_shapes,
-    gather_to_owner,
+    local_modules,
     owned_to_row_shards,
     restore_sums,
 )
@@ -30,8 +32,11 @@ class CovarianceCollector(HookCollectorBase):
 
     where X is input activations [N*S, I] and G is output gradients [N*S, O].
 
-    Distributed, each module's covariances belong to one rank, which receives
-    every rank's positions for that module; teardown saves the usual row shards.
+    Distributed, each module's covariances belong to one rank. Every rank keeps
+    the covariances of the modules in ``local``, summing its own positions and
+    sending the sums to their owners at teardown; owners receive every rank's
+    positions for the other modules each step. Teardown saves the usual row
+    shards.
     Teardown leaves the covariances this rank owns, in full, on its device in
     ``A_cov_dict`` and ``S_cov_dict`` for the eigendecomposition.
 
@@ -43,6 +48,8 @@ class CovarianceCollector(HookCollectorBase):
 
     dtype: torch.dtype
     path: str
+    local_bytes: float = 0
+    """Bytes of covariances each rank may keep, smallest modules first."""
 
     def setup(self) -> None:
         """Initialize covariance storage dictionaries."""
@@ -68,9 +75,19 @@ class CovarianceCollector(HookCollectorBase):
 
         self.owners = assign_module_owners(self.target_info, self.world_size)
         self._rows = 0  # set per batch by with_batch
+        self.gathers = OwnerGathers()
+        itemsize = torch.empty((), dtype=self.dtype).element_size()
+        self.local = local_modules(
+            {
+                name: (math.prod(self.A_shapes[name]) + math.prod(self.S_shapes[name]))
+                * itemsize
+                for name in self.owners
+            },
+            self.local_bytes,
+        )
         device = self.shard_computer.device
         for name, owner in self.owners.items():
-            if owner == self.rank:
+            if owner == self.rank or name in self.local:
                 self.A_cov_dict[name] = torch.zeros(
                     self.A_shapes[name], device=device, dtype=self.dtype
                 )
@@ -124,20 +141,24 @@ class CovarianceCollector(HookCollectorBase):
     def _accumulate(self, covariances: dict[str, Tensor], name: str, x: Tensor):
         """Add ``X^T @ X`` to ``name``'s covariance, where ``X`` stacks every
         rank's ``x``, in the accumulation dtype."""
-        if self.owners is None:
+        if self.owners is None or name in self.local:
             x = x.to(self.dtype)
             covariances[name].addmm_(x.mT, x)
             return
 
-        # Sent in the model's dtype and cast on the owner, which moves less data.
-        stacked = gather_to_owner(x, self._rows, self.owners[name])
-        if stacked is not None:
+        def add(stacked: Tensor):
             # Padding rows are zero, so they add nothing.
             stacked = stacked.to(self.dtype)
             covariances[name].addmm_(stacked.mT, stacked)
 
+        # Sent in the model's dtype and cast on the owner, which moves less data.
+        self.gathers.send(x, self._rows, self.owners[name], add)
+
     def state_dict(self) -> dict:
         """The running sums this rank holds, so an interrupted fit can resume."""
+        if self.owners is not None:
+            # The owners' sums lack the rows of gathers still on their way.
+            self.gathers.flush()
         return {
             "A_cov": self.A_cov_dict,
             "S_cov": self.S_cov_dict,
@@ -157,6 +178,14 @@ class CovarianceCollector(HookCollectorBase):
 
     def teardown(self) -> None:
         """Save covariance matrices to disk."""
+        if self.owners is not None:
+            self.gathers.flush()
+            for name in sorted(self.local):
+                owner = self.owners[name]
+                for covariances in (self.A_cov_dict, self.S_cov_dict):
+                    dist.reduce(covariances[name], dst=owner)
+                    if owner != self.rank:
+                        del covariances[name]
         activation_path = os.path.join(self.path, "activation_sharded")
         gradient_path = os.path.join(self.path, "gradient_sharded")
 

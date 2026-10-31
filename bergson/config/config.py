@@ -1017,6 +1017,12 @@ class HessianConfig(Serializable):
     """Documents between saves of the fit's running sums. Enables resuming an
     interrupted fit with ``--resume``; 0 disables saving."""
 
+    local_factor_memory: float = 0.2
+    """Fraction of each GPU's memory for K-FAC factors of modules every rank
+    keeps, smallest modules first. Each rank accumulates those from its own
+    positions and sends them to their owners once, at the end; the other
+    modules' positions go to their owners every step."""
+
 
 @dataclass
 class AstraConfig(Serializable):
