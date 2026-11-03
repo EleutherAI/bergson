@@ -1017,10 +1017,10 @@ class HessianConfig(Serializable):
     """Documents between saves of the fit's running sums. Enables resuming an
     interrupted fit with ``--resume``; 0 disables saving."""
 
-    local_factor_memory: float = 0.2
+    local_factor_memory: float = 0.0
     """Fraction of each GPU's memory a fit on multiple GPUs uses to keep some
-    module's factors on-device to avoid gathers and improve speed. Lower to
-    reduce memory usage and raise to increase speed."""
+    module's factors on-device to avoid gathers and improve speed. Raise to
+    increase speed (0.2 is a reasonable value) and lower to reduce memory usage."""
 
 
 @dataclass
