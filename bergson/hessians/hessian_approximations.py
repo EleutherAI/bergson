@@ -440,6 +440,9 @@ def fit_factored_hessians(
 
     if hessian_cfg.ev_correction and finished < 3:
         # Without eigenvectors in memory, the collector reads them from `path`.
+        # The factors are on disk before the correction pass, so a crash in it
+        # keeps them for a rerun of that pass alone
+        saves.wait()
         collect_hessians(
             **kwargs,
             ev_correction=True,
