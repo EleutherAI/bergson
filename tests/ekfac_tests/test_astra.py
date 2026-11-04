@@ -24,8 +24,8 @@ from bergson.data import create_index, load_gradients
 from bergson.hessians.astra import Astra, AstraPaths, GaussNewtonProduct
 from bergson.hessians.pipeline import (
     _astra_index_cfg,
-    _run_astra,
     hessian_pipeline,
+    run_astra,
 )
 from bergson.utils.logger import get_logger
 
@@ -332,13 +332,15 @@ def solve(kfac_run):
                 share_documents=sharing == "share_documents",
                 gpus_per_process=gpus_per_process,
             )
-            _run_astra(
+            run_astra(
                 cfg,
-                hessian_cfg,
-                HessianPipelineConfig(astra=astra_cfg),
                 f"{run}/query",
                 f"{run}/kfac_query",
                 out,
+                f"{run}/hessian/kfac",
+                InversionConfig(),
+                astra_cfg,
+                hessian_cfg.ev_correction,
             )
             cache[key] = torch.from_numpy(load_gradients(out).astype("float32"))
         return cache[key]
