@@ -387,6 +387,8 @@ def fit_factored_hessians(
     )
 
     eigenvectors = None
+    # Written during the correction pass, which takes the eigenvectors from memory
+    eigen_saves = BackgroundSaves()
     if finished < 2:
         if isinstance(collector, CovarianceCollector):
             # Each rank still holds the covariances it owns, so skip the files.
@@ -398,7 +400,7 @@ def fit_factored_hessians(
                 os.path.join(path, "eigen_activation_sharded"),
                 collector.dtype,
                 num_positions=num_positions,
-                saves=saves,
+                saves=eigen_saves,
             )
             eigenvectors_g, eigenvalues_g = eigendecompose_owned(
                 collector.S_cov_dict,
@@ -408,7 +410,7 @@ def fit_factored_hessians(
                 os.path.join(path, "eigen_gradient_sharded"),
                 collector.dtype,
                 num_positions=num_positions,
-                saves=saves,
+                saves=eigen_saves,
             )
             eigenvectors = (eigenvectors_a, eigenvectors_g)
         else:
@@ -434,14 +436,18 @@ def fit_factored_hessians(
             world_size=world_size,
             num_documents=len(data),
             num_positions=num_positions,
-            saves=saves,
+            saves=eigen_saves,
         )
-        _save_phase(path, "eigendecomposition", num_positions, settings, device, saves)
+        # A checkpointed fit waits for the eigenvector files here.
+        _save_phase(
+            path, "eigendecomposition", num_positions, settings, device, eigen_saves
+        )
 
     if hessian_cfg.ev_correction and finished < 3:
         # Without eigenvectors in memory, the collector reads them from `path`.
-        # The factors are on disk before the correction pass, so a crash in it
-        # keeps them for a rerun of that pass alone
+        # The covariances are on disk before the correction pass, so a crash in
+        # it keeps them for a rerun from the eigendecomposition; the
+        # eigenvectors keep writing during the pass.
         saves.wait()
         collect_hessians(
             **kwargs,
@@ -451,6 +457,7 @@ def fit_factored_hessians(
         )
         _release_device_memory()
         _save_phase(path, "ev_correction", num_positions, settings, device, saves)
+    eigen_saves.wait()
     saves.wait()
 
 
