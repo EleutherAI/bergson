@@ -285,7 +285,8 @@ class Astra:
             }
 
     def refine(self, q: dict[str, Tensor], x: dict[str, Tensor], row: int):
-        """Minimize ``x^T (H + D) x / 2 - x^T q`` from ``x``."""
+        """Minimize ``x^T (H + D) x / 2 - x^T q`` from ``x``. The SGD solver
+        returns the last iterate unless an earlier one had a lower objective."""
         gen = torch.Generator().manual_seed(self.cfg.seed * 1_000_003 + row)
         if self.cfg.solver == "cg":
             indices = torch.randperm(self.num_docs, generator=gen)[
@@ -324,17 +325,12 @@ class Astra:
                 f"query {row} step {step}: objective {objectives[-1]:.6g}, "
                 f"scale-free objective {scale_free:.6g}"
             )
-            w = self.cfg.best_window
-            if w and len(objectives) >= w:
-                mean = float(np.mean(objectives[-w:]))
-                if best is None or mean < best["objective"]:
-                    best = {
-                        "step": step,
-                        "objective": mean,
-                        "x": {
-                            n: x[n].detach().to("cpu", copy=True) for n in self.names
-                        },
-                    }
+            if best is None or objectives[-1] < best["objective"]:
+                best = {
+                    "step": step,
+                    "objective": objectives[-1],
+                    "x": {n: x[n].detach().to("cpu", copy=True) for n in self.names},
+                }
             for n in self.names:
                 residual = hx.pop(n) + self.damping[n] * x[n] - q[n].to(self.device)
                 direction = self.preconditioner.apply({n: residual[None]})[n][0]
@@ -361,9 +357,8 @@ class Astra:
                 )
         if best is not None and best["step"] < len(objectives) - 1:
             self.logger.info(
-                f"query {row}: keeping the iterate of step {best['step']} (mean "
-                f"objective {best['objective']:.6g} over the {self.cfg.best_window} "
-                f"steps ending there)"
+                f"query {row}: keeping the iterate of step {best['step']} "
+                f"(objective {best['objective']:.6g})"
             )
             x = {n: best["x"][n].to(x[n]) for n in self.names}
         return x

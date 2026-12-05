@@ -1,4 +1,4 @@
-"""The SGD solver returns the iterate with the lowest windowed objective."""
+"""The SGD solver returns the iterate with the lowest objective."""
 
 import logging
 
@@ -41,22 +41,15 @@ def test_best_iterate_kept():
     # lr 0.4 with momentum 0.9 converges along the soft direction (objective
     # -0.5) while the barely excited stiff one (0.4 x 10 > 2 x 1.9) diverges
     # slowly, so the objective falls, then climbs
-    cfg = AstraConfig(num_steps=60, lr=0.4, momentum=0.9, batch_size=1, best_window=1)
+    cfg = AstraConfig(num_steps=60, lr=0.4, momentum=0.9, batch_size=1)
     x = _solver(cfg, h).refine({"m": q.clone()}, {"m": torch.zeros(2)}, 0)["m"]
-    cfg_last = AstraConfig(
-        num_steps=60, lr=0.4, momentum=0.9, batch_size=1, best_window=0
-    )
-    last = _solver(cfg_last, h).refine({"m": q.clone()}, {"m": torch.zeros(2)}, 0)["m"]
-    best, final = _objective(h, x, q), _objective(h, last, q)
-    assert best < -0.4 < 0 < final, (best, final)
-    # the kept iterate is a visited one whose objective is the minimum over the run
+    # the same trajectory by hand: the objective of each visited iterate
     objectives = []
     y, v = torch.zeros(2), torch.zeros(2)
     for _ in range(60):
         objectives.append(_objective(h, y, q))
         v = 0.9 * v + (h * y - q)
         y = y - 0.4 * v
-    assert abs(best - min(objectives)) < 1e-5 * max(1.0, abs(best)), (
-        best,
-        min(objectives),
-    )
+    best, final = _objective(h, x, q), _objective(h, y, q)
+    assert best < -0.4 < 0 < final, (best, final)
+    assert abs(best - min(objectives)) < 1e-5, (best, min(objectives))
