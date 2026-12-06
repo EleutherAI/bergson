@@ -1,6 +1,15 @@
 # CHANGELOG
 
 
+## v2.11.1 (2026-12-06)
+
+### Bug Fixes
+
+- Apply a dense Gram after a global projection again
+  ([#622](https://github.com/EleutherAI/bergson/pull/622),
+  [`f9fb6de`](https://github.com/EleutherAI/bergson/commit/f9fb6dec09dfb46b366279ebca7f66259643caf3))
+
+
 ## v2.11.0 (2026-11-17)
 
 ### Features
