@@ -84,7 +84,7 @@ With ``attribute_tokens``, ``score_cfg.token_influence`` on ``score`` or ``influ
 
 The paper estimates output token influence by moving the weights a small step along the query and comparing each token's loss before and after. Bergson computes the rate of change exactly instead, with one forward-mode pass (a Jacobian-vector product) per query column that covers every token in the batch, so aggregate the query when you can. Without ``attribute_tokens`` or ``data.span_column`` the setting has no effect: both give the same per-example scores, which the cheaper gradient path computes.
 
-``output`` needs an unprojected query (``projection_dim: 0``) and dot-product scoring, and doesn't support ``loss_fn: kl``, ``optimizer_state``, ``split_attention_modules``, quantized models, FSDP, or fused MoE experts. The fused attention kernels don't implement forward-mode derivatives, so the model is loaded with eager attention. The run saves ``data.hf`` with each example's loss, as the gradient path does, but not ``total_processed.pt``, which only Hessian fitting reads.
+``output`` needs an unprojected query (``projection_dim: 0``) and dot-product scoring, and doesn't support ``loss_fn: kl``, ``optimizer_state``, ``split_attention_modules``, quantized models, FSDP, or fused MoE experts. On CUDA, ``scaled_dot_product_attention`` runs through a fused Triton forward-mode (JVP) kernel with :math:`O(S)` memory (falling back to math SDPA on CPU or with ``--force_math_sdp``). The run saves ``data.hf`` with each example's loss, as the gradient path does, but not ``total_processed.pt``, which only Hessian fitting reads.
 
 Span attribution
 ----------------

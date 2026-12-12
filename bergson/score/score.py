@@ -44,6 +44,7 @@ from bergson.score.score_writer import (
 )
 from bergson.score.scorer import Scorer
 from bergson.spans import TOKEN_INFLUENCE_SHIFT, span_gather
+from bergson.utils.sdpa_jvp import check_sdpa_jvp_compatible
 from bergson.utils.utils import (
     convert_precision_to_torch,
     dist_backend,
@@ -416,8 +417,9 @@ def output_influence_worker(
         )
 
     span_column = index_cfg.data.span_column
-    # The fused attention kernels don't implement forward-mode derivatives.
-    model, target_modules = setup_model_and_peft(index_cfg, attn_implementation="eager")
+    # Disable HF hub replacement kernels (e.g. LigerRMSNorm) that lack JVP rules.
+    model, target_modules = setup_model_and_peft(index_cfg, use_kernels=False)
+    check_sdpa_jvp_compatible(model)
     # Dropout would give each query column its own random model.
     model.eval()
     # Saves the processor config beside the scores, as score_worker does.

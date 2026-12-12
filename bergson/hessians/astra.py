@@ -24,6 +24,7 @@ from bergson.distributed import init_dist
 from bergson.gradients import LayerAdapter
 from bergson.hessians.preconditioner import FactoredPreconditioner
 from bergson.utils.logger import get_logger
+from bergson.utils.sdpa_jvp import check_sdpa_jvp_compatible, fused_sdpa_jvp
 from bergson.utils.utils import get_device, numpy_to_tensor
 from bergson.utils.worker_utils import setup_data_pipeline, setup_model_and_peft
 
@@ -69,6 +70,7 @@ class GaussNewtonProduct:
         self.mean_reduction = (loss_reduction or index_cfg.loss_reduction) == "mean"
         self.micro_batch_size = micro_batch_size
         self.fsdp = index_cfg.fsdp
+        self.force_math_sdp = index_cfg.force_math_sdp
         self.device = next(model.parameters()).device
 
         param_names = {id(p): n for n, p in model.named_parameters()}
@@ -152,7 +154,12 @@ class GaussNewtonProduct:
         # FSDP's hooks take no tangents in a forward that records a graph, so
         # under FSDP the JVP's forward records none and a second forward does
         grad_mode = torch.no_grad() if self.fsdp else nullcontext()
-        with fwAD.dual_level(), grad_mode, self._forward_params(tangents) as params:
+        with (
+            fwAD.dual_level(),
+            grad_mode,
+            fused_sdpa_jvp(use_triton=not self.force_math_sdp),
+            self._forward_params(tangents) as params,
+        ):
             out = self.model(x).logits[:, :-1]
             logits, jvp = fwAD.unpack_dual(out)
             assert jvp is not None
@@ -257,7 +264,8 @@ class Astra:
             for n, lam in self.preconditioner.lambdas.items()
         }
 
-        model, _ = setup_model_and_peft(index_cfg, attn_implementation="eager")
+        model, _ = setup_model_and_peft(index_cfg, use_kernels=False)
+        check_sdpa_jvp_compatible(model)
         model.eval()
         data, _ = setup_data_pipeline(index_cfg)
         self.hvp = GaussNewtonProduct(
