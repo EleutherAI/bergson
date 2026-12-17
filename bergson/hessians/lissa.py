@@ -23,6 +23,7 @@ from bergson.hessians.astra import GaussNewtonProduct
 from bergson.hessians.pipeline import _step_complete, _timed
 from bergson.score.score import score_dataset
 from bergson.utils.logger import get_logger
+from bergson.utils.sdpa_jvp import check_sdpa_jvp_compatible
 from bergson.utils.step_state import partial_path, promote_step
 from bergson.utils.utils import get_device, numpy_to_tensor
 from bergson.utils.worker_utils import (
@@ -82,7 +83,8 @@ class Lissa:
         self.names = list(grad_sizes)
         self.offsets = column_offsets(grad_sizes)
 
-        model, _ = setup_model_and_peft(index_cfg, attn_implementation="eager")
+        model, _ = setup_model_and_peft(index_cfg, use_kernels=False)
+        check_sdpa_jvp_compatible(model)
         model.eval()
         data, _ = setup_data_pipeline(index_cfg)
         self.hvp = GaussNewtonProduct(

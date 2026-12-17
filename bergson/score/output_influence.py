@@ -7,6 +7,7 @@ from transformers import PreTrainedModel
 from bergson.collector.collector import token_losses
 from bergson.config.config import IndexConfig, PreprocessConfig
 from bergson.gradients import LayerAdapter
+from bergson.utils.sdpa_jvp import fused_sdpa_jvp
 
 
 def check_output_influence_supported(
@@ -144,7 +145,7 @@ def output_token_influence(
 
     scores = []
     doc_losses = weights.new_zeros(len(weights))
-    with torch.no_grad():
+    with torch.no_grad(), fused_sdpa_jvp(use_triton=not cfg.force_math_sdp):
         for q in range(num_queries):
             direction = query_direction(directions, params, q)
             moved = {name: params[name] for name in direction}
