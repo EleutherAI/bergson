@@ -61,6 +61,9 @@ class ZeroingPass:
     first: Tensor | None = None
     """Each row's zeroed position, ``[n]``, on a candidates' pass."""
 
+    prefix: int = 0
+    """The last row's zeroed position: no row reads a saved key past it."""
+
     new_kv: list[tuple[Tensor, Tensor]] = field(default_factory=list)
     """Each layer's recomputed keys and values, ``[n, H, m, D]``, from a
     candidates' pass."""
@@ -168,14 +171,15 @@ def zeroing_attention(
 
     saved = state.layers[len(state.new_kv)]
     state.new_kv.append((k, v))
-    T, m = saved.k.shape[1], q.shape[2]
+    T, m = state.prefix, q.shape[2]
+    old_k, old_v = saved.k[:, :T], saved.v[:, :T]
     # Each row's positions see the unchanged document before its zeroed token,
     # then each other causally.
     prefix = torch.arange(T, device=q.device) < state.first[:, None]
     own = torch.ones(m, m, dtype=torch.bool, device=q.device).tril()
     logits = torch.cat(
         [
-            torch.einsum("nhjd,hsd->nhjs", q, saved.k).masked_fill(
+            torch.einsum("nhjd,hsd->nhjs", q, old_k).masked_fill(
                 ~prefix[:, None, None, :], float("-inf")
             ),
             (q @ k.transpose(-1, -2)).masked_fill(~own, float("-inf")),
@@ -183,7 +187,7 @@ def zeroing_attention(
         dim=-1,
     )
     p = _wide(logits).softmax(-1).to(v.dtype)
-    o = torch.einsum("nhjs,hsd->nhjd", p[..., :T], saved.v) + p[..., T:] @ v
+    o = torch.einsum("nhjs,hsd->nhjd", p[..., :T], old_v) + p[..., T:] @ v
     return o.transpose(1, 2), None
 
 
@@ -382,7 +386,7 @@ def zeroing_changes(
             keep[:, 0] = 0
             return output * keep.unsqueeze(-1).to(output.dtype)
 
-        chunk = ZeroingPass(state.layers, first=first)
+        chunk = ZeroingPass(state.layers, first=first, prefix=stop - 1)
         inputs = dict(
             input_ids=x[positions],
             position_ids=positions,
