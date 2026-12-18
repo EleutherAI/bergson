@@ -34,8 +34,9 @@ ATTENTION = "bergson_input_influence"
 
 @dataclass
 class Layer:
-    """One attention layer's view of the whole document, ``[H, T, D]`` per
-    tensor, with ``lse`` ``[H, T]``."""
+    """One attention layer's view of the whole document: keys and values
+    ``[KV, T, D]`` per key-value head, the rest ``[H, T, D]`` or ``[H, T]``
+    per query head."""
 
     k: Tensor
     v: Tensor
@@ -56,7 +57,8 @@ class ZeroingPass:
     layers: list[Layer] = field(default_factory=list)
     """Filled in by the first pass and read by the candidates' passes."""
 
-    keep_queries: bool = False
+    estimate_later: bool = False
+    """Keep what ``_later_changes`` reads."""
 
     first: Tensor | None = None
     """Each row's zeroed position, ``[n]``, on a candidates' pass."""
@@ -65,8 +67,11 @@ class ZeroingPass:
     """The last row's zeroed position: no row reads a saved key past it."""
 
     new_kv: list[tuple[Tensor, Tensor]] = field(default_factory=list)
-    """Each layer's recomputed keys and values, ``[n, H, m, D]``, from a
+    """Each layer's recomputed keys and values, ``[n, KV, m, D]``, from a
     candidates' pass."""
+
+    layer: int = 0
+    """The next layer a candidates' pass reaches."""
 
     grad_probe: Tensor | None = None
     """Added to the attention output of the one layer being differentiated."""
@@ -93,10 +98,11 @@ class _CausalAttention(torch.autograd.Function):
     def backward(ctx, *grads):
         grad_o, grad_lse = grads
         q, k, v, o, lse = ctx.saved_tensors
-        p = _probabilities(q, k, lse).to(v.dtype)
-        grad_p = grad_o @ v.transpose(-1, -2)
-        grad_logits = p * (grad_p - (grad_o * o).sum(-1, keepdim=True))
-        grad_logits = grad_logits + p * grad_lse[..., None].to(p.dtype)
+        p = _probabilities(q, k, lse)
+        grad_p = _wide(grad_o @ v.transpose(-1, -2))
+        grad_logits = p * (grad_p - _wide((grad_o * o).sum(-1, keepdim=True)))
+        grad_logits = (grad_logits + p * grad_lse[..., None]).to(q.dtype)
+        p = p.to(v.dtype)
         return (
             grad_logits @ k,
             grad_logits.transpose(-1, -2) @ q,
@@ -108,7 +114,8 @@ class _CausalAttention(torch.autograd.Function):
         dq, dk, dv = tangents
         q, k, v, o, lse = ctx.saved_tensors
         p = _probabilities(q, k, lse)
-        # Masked entries have zero probability; keep their -inf out of the sum.
+        # Unmasked: masked entries have zero probability, and masking would
+        # give 0 * -inf.
         d_logits = _wide(dq @ k.transpose(-1, -2) + q @ dk.transpose(-1, -2))
         d_lse = (p * d_logits).sum(-1)
         d_p = (p * (d_logits - d_lse[..., None])).to(v.dtype)
@@ -147,48 +154,45 @@ def zeroing_attention(
     ]
     if unsupported:
         raise ValueError(f"Input token influence doesn't support {unsupported}.")
-    window = kwargs.get("sliding_window")
-    if window is not None and query.shape[-2] > window:
-        raise ValueError(
-            f"Input token influence doesn't support documents longer than the "
-            f"model's {window}-token sliding window."
-        )
 
-    groups = getattr(module, "num_key_value_groups", 1)
     q = query * scaling
-    k = key.repeat_interleave(groups, 1)
-    v = value.repeat_interleave(groups, 1)
-    if state.grad_probe is not None:
-        o, _ = _CausalAttention.apply(q, k, v)
-        return (o + state.grad_probe).transpose(1, 2), None
     if state.first is None:
+        groups = query.shape[1] // key.shape[1]
+        k = key.repeat_interleave(groups, 1)
+        v = value.repeat_interleave(groups, 1)
         o, lse = _CausalAttention.apply(q, k, v)
-        layer = Layer(k[0], v[0])
-        if state.keep_queries:
+        if state.grad_probe is not None:
+            return (o + state.grad_probe).transpose(1, 2), None
+        layer = Layer(key[0], value[0])
+        if state.estimate_later:
             layer.q, layer.o, layer.lse = q[0], o[0], lse[0]
         state.layers.append(layer)
         return o.transpose(1, 2), None
 
-    saved = state.layers[len(state.new_kv)]
-    state.new_kv.append((k, v))
-    T, m = state.prefix, q.shape[2]
-    old_k, old_v = saved.k[:, :T], saved.v[:, :T]
+    saved = state.layers[state.layer]
+    state.layer += 1
+    if state.estimate_later:
+        state.new_kv.append((key, value))
+    P, m = state.prefix, q.shape[2]
+    # Query heads grouped by the key-value head they share, [n, KV, G, m, D].
+    q = q.unflatten(1, (key.shape[1], -1))
     # Each row's positions see the unchanged document before its zeroed token,
     # then each other causally.
-    prefix = torch.arange(T, device=q.device) < state.first[:, None]
+    prefix = torch.arange(P, device=q.device) < state.first[:, None]
     own = torch.ones(m, m, dtype=torch.bool, device=q.device).tril()
     logits = torch.cat(
         [
-            torch.einsum("nhjd,hsd->nhjs", q, old_k).masked_fill(
-                ~prefix[:, None, None, :], float("-inf")
+            torch.einsum("nkgjd,ksd->nkgjs", q, saved.k[:, :P]).masked_fill(
+                ~prefix[:, None, None, None, :], float("-inf")
             ),
-            (q @ k.transpose(-1, -2)).masked_fill(~own, float("-inf")),
+            torch.einsum("nkgjd,nkid->nkgji", q, key).masked_fill(~own, float("-inf")),
         ],
         dim=-1,
     )
-    p = _wide(logits).softmax(-1).to(v.dtype)
-    o = torch.einsum("nhjs,hsd->nhjd", p[..., :T], old_v) + p[..., T:] @ v
-    return o.transpose(1, 2), None
+    p = _wide(logits).softmax(-1).to(value.dtype)
+    o = torch.einsum("nkgjs,ksd->nkgjd", p[..., :P], saved.v[:, :P])
+    o = o + torch.einsum("nkgji,nkid->nkgjd", p[..., P:], value)
+    return o.flatten(1, 2).transpose(1, 2), None
 
 
 ALL_ATTENTION_FUNCTIONS.register(ATTENTION, zeroing_attention)
@@ -248,19 +252,19 @@ def _record_gradients(
         for _, block in blocks
     ]
     try:
-        embedding = model.get_input_embeddings()
-        assert isinstance(embedding, nn.Embedding)
+        width = model.config.get_text_config().hidden_size
         grad_h, terms = grad(loss_from_last_block, has_aux=True)(
-            embedding.weight.new_zeros(1, len(x), embedding.embedding_dim)
+            torch.zeros(1, len(x), width, device=x.device, dtype=model.dtype)
         )
     finally:
         for hook in hooks:
             hook.remove()
 
-    if len(block_inputs) != len(state.layers):
+    if not len(blocks) == len(block_inputs) == len(state.layers):
         raise ValueError(
-            f"score_cfg.input_window needs one attention call per transformer "
-            f"block, but found {len(state.layers)} in {len(block_inputs)} blocks."
+            f"score_cfg.input_window needs one attention call in each of the "
+            f"{len(blocks)} transformer blocks, but {len(block_inputs)} blocks "
+            f"ran {len(state.layers)} attention calls."
         )
     for (name, block), (args, kwargs), layer in reversed(
         list(zip(blocks, block_inputs, state.layers))
@@ -288,6 +292,13 @@ def _record_gradients(
     return terms
 
 
+def _per_head(x: Tensor, y: Tensor) -> Tensor:
+    """Dot products of query heads ``x`` ``[H, T, D]`` with their key-value
+    heads' window entries ``y`` ``[n, KV, m, D]``, ``[n, H, T, m]``."""
+    x = x.unflatten(0, (y.shape[1], -1))
+    return _wide(torch.einsum("kgsd,nkjd->nkgsj", x, y).flatten(1, 2))
+
+
 def _later_changes(
     layers: list[Layer],
     new_kv: list[tuple[Tensor, Tensor]],
@@ -313,19 +324,19 @@ def _later_changes(
     for layer, (k, v) in zip(layers, new_kv):
         assert layer.q is not None and layer.lse is not None
         assert layer.o is not None and layer.grad_o is not None
-        g = layer.grad_o
+        q, g = layer.q, layer.grad_o
         g_dot_o = _wide((g * layer.o).sum(-1)[None, :, :, None])
         lse = layer.lse[None, :, :, None]
 
         def probabilities(keys: Tensor) -> Tensor:
-            logits = _wide(torch.einsum("hsd,nhjd->nhsj", layer.q, keys)) - lse
+            logits = _per_head(q, keys) - lse
             return logits.masked_fill(~pairs, float("-inf")).exp()
 
         old_k = layer.k[:, positions].transpose(0, 1)
         old_v = layer.v[:, positions].transpose(0, 1)
         p, r = probabilities(old_k), probabilities(k)
-        a = _wide(torch.einsum("hsd,nhjd->nhsj", g, old_v)) - g_dot_o
-        b = _wide(torch.einsum("hsd,nhjd->nhsj", g, v)) - g_dot_o
+        a = _per_head(g, old_v) - g_dot_o
+        b = _per_head(g, v) - g_dot_o
         change = (r * b - p * a).sum(-1) / (1 + (r - p).sum(-1))
         total = total + change.sum(dim=(1, 2))
     return total
@@ -360,13 +371,29 @@ def zeroing_changes(
         )
         return _wide(terms) * weights[positions]
 
-    state = ZeroingPass(keep_queries=window < T)
-    if window < T:
+    config = model.config.get_text_config()
+    sliding = getattr(config, "sliding_window", None)
+    if sliding and getattr(config, "use_sliding_window", True) and T > sliding:
+        raise ValueError(
+            f"Input token influence doesn't support documents longer than the "
+            f"model's {sliding}-token sliding window."
+        )
+
+    estimate = window < T
+    state = ZeroingPass(estimate_later=estimate)
+    if estimate:
         base = _record_gradients(model, params, x, losses, state)
     else:
         inputs = dict(input_ids=x[None], use_cache=False, zeroing=state)
         logits = functional_call(model, params, (), inputs).logits[0]
         base = losses(logits, torch.arange(T, device=x.device))
+    # Other layers, like convolutions, would need the prefix too.
+    if len(state.layers) != config.num_hidden_layers:
+        raise ValueError(
+            f"Input token influence needs every one of the model's "
+            f"{config.num_hidden_layers} layers to be attention through "
+            f"transformers' attention functions, but found {len(state.layers)}."
+        )
 
     changes = []
     start = 0
@@ -386,7 +413,9 @@ def zeroing_changes(
             keep[:, 0] = 0
             return output * keep.unsqueeze(-1).to(output.dtype)
 
-        chunk = ZeroingPass(state.layers, first=first, prefix=stop - 1)
+        chunk = ZeroingPass(
+            state.layers, estimate_later=estimate, first=first, prefix=stop - 1
+        )
         inputs = dict(
             input_ids=x[positions],
             position_ids=positions,
@@ -399,7 +428,7 @@ def zeroing_changes(
         finally:
             hook.remove()
         change = (losses(logits, positions) - base[positions]).sum(dim=1)
-        if window < T:
+        if estimate:
             change = change + _later_changes(
                 state.layers, chunk.new_kv, first, positions, valid
             )

@@ -7,6 +7,7 @@ import pytest
 import torch
 import torch.nn.functional as F
 from datasets import Dataset
+from peft import LoraConfig, get_peft_model
 from transformers import AutoModelForCausalLM
 from transformers.modeling_utils import ALL_ATTENTION_FUNCTIONS
 
@@ -31,6 +32,8 @@ from .test_score import _write_query_index
 MODEL = "trl-internal-testing/tiny-Phi3ForCausalLM-3"
 # GPT-2 keeps its weights [in, out] in HF Conv1D modules.
 CONV1D_MODEL = "hf-internal-testing/tiny-random-gpt2"
+# Separate query, key and value projections, two query heads per key head.
+GQA_MODEL = "trl-internal-testing/tiny-LlamaForCausalLM-3.2"
 
 
 def _dataset(tmp_path: Path) -> str:
@@ -48,11 +51,11 @@ def _dataset(tmp_path: Path) -> str:
     return path
 
 
-def _query(tmp_path: Path, model, dataset: str, num_queries: int) -> Path:
+def _query(tmp_path: Path, model, dataset: str, num_queries: int, **kwargs) -> Path:
     shapes = GradientCollector(
         model.base_model,
         data=Dataset.load_from_disk(dataset),
-        cfg=IndexConfig(run_path=str(tmp_path)),
+        cfg=IndexConfig(run_path=str(tmp_path), **kwargs),
     ).shapes()
     rng = torch.Generator().manual_seed(0)
     grads = {
@@ -302,6 +305,7 @@ def _query_score(model, query, layers, x, labels, weight, zeroed=None):
     [
         ("sum", MODEL, 2048),
         ("mean", CONV1D_MODEL, 512),
+        ("sum", GQA_MODEL, 2048),
         # Several passes per document, and documents split across them.
         ("sum", MODEL, 9),
     ],
@@ -418,7 +422,7 @@ def _attention_records(model, x, probes=None):
     return logits, records
 
 
-@pytest.mark.parametrize("model_name", [MODEL, CONV1D_MODEL])
+@pytest.mark.parametrize("model_name", [MODEL, CONV1D_MODEL, GQA_MODEL])
 def test_input_window_matches_its_definition(model_name):
     """With a window w, a token's change in the loss is the change in the
     loss terms of positions t to t + w - 1, plus, for each later position
@@ -569,3 +573,56 @@ def test_input_window_needs_input_influence(tmp_path: Path):
         score_dataset(
             cfg, ScoreConfig(query_path="unused", input_window=8), PreprocessConfig()
         )
+
+
+def test_input_influence_rejects_layers_other_than_attention(tmp_path: Path):
+    """LFM2's convolution layers would need the prefix too."""
+    dataset = _dataset(tmp_path)
+    model = AutoModelForCausalLM.from_pretrained(
+        "onnx-internal-testing/tiny-random-Lfm2ForCausalLM"
+    )
+    # Depthwise convolution weights don't map onto gradient blocks.
+    query_path = _query(
+        tmp_path, model, dataset, num_queries=1, filter_modules="*conv.conv"
+    )
+    with pytest.raises(ValueError, match="layers to be attention"):
+        _score(
+            tmp_path,
+            "hybrid",
+            dataset,
+            query_path,
+            token_influence="input",
+            model="onnx-internal-testing/tiny-random-Lfm2ForCausalLM",
+            attribute_tokens=True,
+            filter_modules="*conv.conv",
+        )
+
+
+def test_input_window_supports_peft_modules_to_save(tmp_path: Path):
+    """A wrapped embedding module, with LoRA names prefixed by PEFT."""
+    model = AutoModelForCausalLM.from_pretrained(
+        MODEL, dtype=torch.float64, attn_implementation=ATTENTION
+    ).eval()
+    model = get_peft_model(
+        model,
+        LoraConfig(target_modules=["qkv_proj"], modules_to_save=["embed_tokens"]),
+    ).eval()
+    targets = GradientCollector.discover_targets(model.base_model, None, False, None)
+    query = {
+        name: torch.randn(
+            model.base_model.get_submodule(name).weight.numel(),
+            1,
+            dtype=torch.float64,
+        )
+        for name in targets
+    }
+    directions = query_directions(model, query, targets)
+    x = torch.tensor(np.random.default_rng(0).integers(2, 100, size=(1, 8)))
+    cfg = IndexConfig(run_path="unused")
+    exact, _ = input_token_influence(model, x, x, directions, cfg)
+    full, _ = input_token_influence(model, x, x, directions, cfg, window=7)
+    windowed, _ = input_token_influence(model, x, x, directions, cfg, window=3)
+    assert windowed.abs().sum() > 0
+    # A window that leaves out only the last position, which has no label,
+    # still runs the estimate.
+    np.testing.assert_allclose(full, exact, rtol=1e-6, atol=1e-9)

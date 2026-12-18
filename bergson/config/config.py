@@ -920,18 +920,18 @@ class ScoreConfig(Serializable):
     is set to zero, Grosse et al.'s input token influence; ``input_slope``
     by how it changes as the embedding is scaled up, their Eq. 38. Input rows
     don't sum to the per-example score, so they need ``attribute_tokens``.
-    ``input`` reruns each document from every token on, which costs about
-    ``T / 2`` forward passes for a ``T``-token document. The other modes
-    cost one forward-mode pass per query column (``input_slope`` adds a
-    backward pass); every mode but ``gradient`` repeats its passes for each
-    query column, so aggregate the query when you can, and needs an
-    unprojected query and dot-product scoring."""
+    Every mode but ``gradient`` runs forward-mode passes once per query
+    column, so aggregate the query when you can, and needs an unprojected
+    query and dot-product scoring. ``output`` costs one such pass per batch,
+    ``input_slope`` adds a backward pass, and ``input`` reruns each document
+    from every token on, about ``T / 2`` passes for a ``T``-token document."""
 
     input_window: int | None = None
     """With ``token_influence='input'``, recompute only this many positions
     from each zeroed token on, and estimate the change in the loss after them.
-    Costs about ``input_window`` forward passes per document instead of
-    ``T / 2``. None recomputes every position."""
+    Costs about ``input_window`` forward-mode passes per document and query
+    column instead of ``T / 2``, plus a backward pass over the document.
+    None recomputes every position."""
 
     candidates: CandidateConfig = field(default_factory=CandidateConfig)
     """Score only the rows an earlier run ranked highest. The store then has one
