@@ -12,7 +12,7 @@ from transformers import AutoModelForCausalLM, GPTNeoXConfig, GPTNeoXForCausalLM
 from bergson.collector.gradient_collectors import GradientCollector
 from bergson.config import IndexConfig, PreprocessConfig, ScoreConfig
 from bergson.data import load_scores
-from bergson.score.output_influence import output_token_influence, query_directions
+from bergson.score.token_influence import output_token_influence, query_directions
 from bergson.score.score import score_dataset
 
 from .test_score import _write_query_index

@@ -33,16 +33,16 @@ from bergson.hessians.preconditioner import (
 )
 from bergson.process_grads import normalize_and_aggregate_grads
 from bergson.score.candidates import select_candidates
-from bergson.score.output_influence import (
-    check_output_influence_supported,
-    output_token_influence,
-    query_directions,
-)
 from bergson.score.score_writer import (
     MemmapSequenceScoreWriter,
     MemmapTokenScoreWriter,
 )
 from bergson.score.scorer import Scorer
+from bergson.score.token_influence import (
+    check_token_influence_supported,
+    output_token_influence,
+    query_directions,
+)
 from bergson.spans import TOKEN_INFLUENCE_SHIFT, span_gather
 from bergson.utils.utils import (
     convert_precision_to_torch,
@@ -389,7 +389,7 @@ def score_worker(
         del kwargs["scorer"]
 
 
-def output_influence_worker(
+def token_influence_worker(
     rank: int,
     local_rank: int,
     world_size: int,
@@ -552,7 +552,7 @@ def score_dataset(
     per_token = index_cfg.attribute_tokens or index_cfg.data.span_column is not None
     output = score_cfg.token_influence == "output" and per_token
     if output:
-        check_output_influence_supported(index_cfg, preprocess_cfg)
+        check_token_influence_supported(index_cfg, preprocess_cfg, "output")
 
     processor = processor_for(index_cfg)
     processor.check_saved_projection(score_cfg.query_path, "The query")
@@ -580,7 +580,7 @@ def score_dataset(
 
     launch_distributed_run(
         "score",
-        output_influence_worker if output else score_worker,
+        token_influence_worker if output else score_worker,
         [index_cfg, score_cfg, preprocess_cfg, ds],
         dist_cfg,
     )

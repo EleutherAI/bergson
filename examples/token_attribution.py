@@ -34,8 +34,8 @@ from bergson import (
     Scorer,
 )
 from bergson.data import allocate_batches, pad_and_tensor
-from bergson.score.output_influence import output_token_influence, query_directions
 from bergson.score.score_writer import InMemoryTokenScoreWriter
+from bergson.score.token_influence import output_token_influence, query_directions
 from bergson.utils.utils import get_device
 from bergson.utils.worker_utils import setup_data_pipeline, setup_model_and_peft
 

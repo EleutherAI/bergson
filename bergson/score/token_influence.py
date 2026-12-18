@@ -1,3 +1,5 @@
+from collections.abc import Iterator
+
 import torch
 import torch.nn.functional as F
 from peft import PeftModel
@@ -48,10 +50,10 @@ class _NormTangentDtype(TorchFunctionMode):
         return out
 
 
-def check_output_influence_supported(
-    index_cfg: IndexConfig, preprocess_cfg: PreprocessConfig
+def check_token_influence_supported(
+    index_cfg: IndexConfig, preprocess_cfg: PreprocessConfig, token_influence: str
 ):
-    """Raise if the run needs something output influence scoring can't reproduce."""
+    """Raise if the run needs something forward-mode scoring can't reproduce."""
     unsupported = {
         "projection_dim != 0": index_cfg.projection_dim != 0,
         "unit_normalize": preprocess_cfg.unit_normalize,
@@ -65,7 +67,8 @@ def check_output_influence_supported(
     found = [name for name, bad in unsupported.items() if bad]
     if found:
         raise ValueError(
-            f"token_influence='output' doesn't support {', '.join(found)}. Set "
+            f"token_influence={token_influence!r} doesn't support "
+            f"{', '.join(found)}. Set "
             "score_cfg.token_influence='gradient' to score per-token gradients."
         )
 
@@ -93,14 +96,14 @@ def query_directions(
         module = model.base_model.get_submodule(name)
         if not isinstance(module, LayerAdapter.supported_modules):
             raise ValueError(
-                f"token_influence='output' can't score {name}: "
+                f"token_influence can't score {name}: "
                 f"{type(module).__name__} is not a supported layer type."
             )
         out_dim = getattr(module, LayerAdapter.out_attr(module))
         in_dim = getattr(module, LayerAdapter.in_attr(module))
         if module.weight.numel() != out_dim * in_dim:
             raise ValueError(
-                f"token_influence='output' can't score {name}: its weight has "
+                f"token_influence can't score {name}: its weight has "
                 f"{module.weight.numel()} entries but the gradient block covers "
                 f"{out_dim * in_dim}, so no direction maps onto the weight."
             )
@@ -109,8 +112,8 @@ def query_directions(
         if block.shape[0] != out_dim * cols:
             raise ValueError(
                 f"The query for {name} has {block.shape[0]} entries, but the "
-                f"module has {out_dim * cols} parameters. token_influence='output' "
-                "needs an unprojected query."
+                f"module has {out_dim * cols} parameters. Forward-mode "
+                "token_influence needs an unprojected query."
             )
 
         weight_name = param_names[id(module.weight)]
@@ -119,7 +122,7 @@ def query_directions(
         for param in (weight_name, bias_name):
             if param in seen:
                 raise ValueError(
-                    f"token_influence='output' can't score shared parameter {param}."
+                    f"token_influence can't score shared parameter {param}."
                 )
             if param is not None:
                 seen.add(param)
@@ -150,6 +153,28 @@ def query_direction(
     return direction
 
 
+def query_moves(
+    model: PreTrainedModel | PeftModel,
+    directions: list[tuple[Tensor, str, str | None, bool]],
+) -> Iterator[tuple[dict[str, Tensor], dict[str, Tensor]]]:
+    """Yield the parameters each query column moves and its direction for them."""
+    params = {name: p.detach() for name, p in model.named_parameters()}
+    for q in range(directions[0][0].shape[1]):
+        direction = query_direction(directions, params, q)
+        yield {name: params[name] for name in direction}, direction
+
+
+def loss_weights(y: Tensor, cfg: IndexConfig, advantage: list[float] | None) -> Tensor:
+    """The weight ``fwd_bwd_factory`` gives each loss term, ``[N, S - 1]``."""
+    masks = y[:, 1:] != -100
+    weights = torch.ones_like(masks, dtype=torch.float32)
+    if cfg.loss_reduction == "mean":
+        weights = weights / masks.sum(dim=1, keepdim=True).clamp_min(1)
+    if advantage is not None:
+        weights = weights * torch.tensor(advantage, device=y.device).unsqueeze(1)
+    return weights
+
+
 def output_token_influence(
     model: PreTrainedModel | PeftModel,
     x: Tensor,
@@ -167,15 +192,7 @@ def output_token_influence(
     ``fwd_bwd_factory`` returns. ``torch.func.jvp`` computes the rates in one
     forward pass per query.
     """
-    masks = y[:, 1:] != -100
-    weights = torch.ones_like(masks, dtype=torch.float32)
-    if cfg.loss_reduction == "mean":
-        weights = weights / masks.sum(dim=1, keepdim=True).clamp_min(1)
-    if advantage is not None:
-        weights = weights * torch.tensor(advantage, device=y.device).unsqueeze(1)
-
-    params = {name: p.detach() for name, p in model.named_parameters()}
-    num_queries = directions[0][0].shape[1]
+    weights = loss_weights(y, cfg, advantage)
 
     def losses(moved: dict[str, Tensor]) -> Tensor:
         logits = functional_call(model, moved, (x,)).logits[:, :-1].float()
@@ -184,9 +201,7 @@ def output_token_influence(
     scores = []
     doc_losses = weights.new_zeros(len(weights))
     with torch.no_grad(), _NormTangentDtype():
-        for q in range(num_queries):
-            direction = query_direction(directions, params, q)
-            moved = {name: params[name] for name in direction}
+        for moved, direction in query_moves(model, directions):
             result = jvp(losses, (moved,), (direction,))
             scores.append(result[1].float() * weights)
             # The losses themselves are the same for every query column.
