@@ -58,7 +58,7 @@ def _score(
     name,
     dataset,
     query_path,
-    token_influence: Literal["gradient", "output", "input_slope"],
+    token_influence: Literal["gradient", "output", "input", "input_slope"],
     model=MODEL,
     **kwargs,
 ):
@@ -254,6 +254,108 @@ def test_output_influence_rejects_unsupported(tmp_path: Path, setting, match):
     )
     with pytest.raises(ValueError, match=match):
         score_dataset(cfg, ScoreConfig(query_path="unused"), PreprocessConfig())
+
+
+def _query_score(model, query, layers, x, labels, weight, zeroed=None):
+    """The query's dot product with the gradient of one document's loss, with
+    token ``zeroed``'s embedding set to zero."""
+
+    def zero(module, args, output):
+        if zeroed is None:
+            return output
+        keep = torch.ones(output.shape[1], 1)
+        keep[zeroed] = 0
+        return output * keep
+
+    hook = model.get_input_embeddings().register_forward_hook(zero)
+    try:
+        logits = model(x[None]).logits[0, :-1]
+    finally:
+        hook.remove()
+    loss = F.cross_entropy(logits, labels, reduction="sum") * weight
+    grads = torch.autograd.grad(loss, [layer.weight for layer in layers])
+    # Query blocks are laid out [out, in] whatever the layer stores.
+    flat = torch.cat(
+        [
+            (g.T if LayerAdapter.weight_transposed(layer) else g).flatten()
+            for g, layer in zip(grads, layers)
+        ]
+    )
+    return query @ flat
+
+
+@pytest.mark.parametrize(
+    "loss_reduction, model_name, token_batch_size",
+    [
+        ("sum", MODEL, 2048),
+        ("mean", CONV1D_MODEL, 512),
+        # Several passes per document, and documents split across them.
+        ("sum", MODEL, 9),
+    ],
+)
+def test_input_influence_rows_are_zeroing_effects(
+    tmp_path: Path, loss_reduction, model_name, token_batch_size
+):
+    """Row t is how much the query's dot product with the document's gradient
+    drops when token t's embedding is set to zero."""
+    model = AutoModelForCausalLM.from_pretrained(
+        model_name, dtype=torch.float32, attn_implementation="eager"
+    )
+    dataset = _dataset(tmp_path)
+    query_path = _query(tmp_path, model, dataset, num_queries=2)
+    tokens = _score(
+        tmp_path,
+        "input_tokens",
+        dataset,
+        query_path,
+        token_influence="input",
+        attribute_tokens=True,
+        loss_reduction=loss_reduction,
+        model=model_name,
+        token_batch_size=token_batch_size,
+    )
+
+    assert tokens.offsets is not None
+    data = Dataset.load_from_disk(dataset)
+    # The saved losses are the gradient path's.
+    _score(
+        tmp_path,
+        "grad",
+        dataset,
+        query_path,
+        token_influence="gradient",
+        loss_reduction=loss_reduction,
+        model=model_name,
+        token_batch_size=512,
+    )
+    np.testing.assert_allclose(
+        Dataset.load_from_disk(str(tmp_path / "input_tokens" / "data.hf"))["loss"],
+        Dataset.load_from_disk(str(tmp_path / "grad" / "data.hf"))["loss"],
+        rtol=1e-4,
+    )
+    query = torch.from_numpy(
+        np.fromfile(query_path / "gradients.bin", "<f4").reshape(2, -1)
+    )
+    modules = GradientCollector(
+        model.base_model, data=data, cfg=IndexConfig(run_path=str(tmp_path))
+    ).shapes()
+    layers = [model.base_model.get_submodule(m) for m in modules]
+
+    for doc in range(len(data)):
+        x = torch.tensor(data[doc]["input_ids"])
+        labels = torch.tensor(data[doc]["labels"][1:])
+        weight = data[doc]["advantage"]
+        if loss_reduction == "mean":
+            weight = weight / (labels != -100).sum()
+        base = _query_score(model, query, layers, x, labels, weight)
+        expected = torch.stack(
+            [
+                base - _query_score(model, query, layers, x, labels, weight, t)
+                for t in range(len(x) - 1)
+            ]
+        )
+        rows = tokens[tokens.offsets[doc] : tokens.offsets[doc + 1]]
+        np.testing.assert_allclose(rows, expected.numpy(), rtol=1e-4, atol=1e-5)
 
 
 @pytest.mark.parametrize(

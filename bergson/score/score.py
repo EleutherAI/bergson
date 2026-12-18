@@ -33,6 +33,7 @@ from bergson.hessians.preconditioner import (
 )
 from bergson.process_grads import normalize_and_aggregate_grads
 from bergson.score.candidates import select_candidates
+from bergson.score.input_influence import ATTENTION, input_token_influence
 from bergson.score.score_writer import (
     MemmapSequenceScoreWriter,
     MemmapTokenScoreWriter,
@@ -419,7 +420,12 @@ def token_influence_worker(
 
     span_column = index_cfg.data.span_column
     # The fused attention kernels don't implement forward-mode derivatives.
-    model, target_modules = setup_model_and_peft(index_cfg, attn_implementation="eager")
+    model, target_modules = setup_model_and_peft(
+        index_cfg,
+        attn_implementation=(
+            ATTENTION if score_cfg.token_influence == "input" else "eager"
+        ),
+    )
     # Dropout would give each query column its own random model.
     model.eval()
     # Saves the processor config beside the scores, as score_worker does.
@@ -457,9 +463,11 @@ def token_influence_worker(
         index_cfg.token_batch_size,
         max_batch_size=index_cfg.max_batch_size,
     )
-    influence_fn = (
-        output_token_influence if score_cfg.token_influence == "output" else input_slope
-    )
+    influence_fn = {
+        "output": output_token_influence,
+        "input": input_token_influence,
+        "input_slope": input_slope,
+    }[score_cfg.token_influence]
     for indices in tqdm(
         batches, desc=f"Scoring {score_cfg.token_influence} token influence"
     ):
