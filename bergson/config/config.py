@@ -1064,6 +1064,42 @@ class AstraConfig(Serializable):
 
     early_stop_tol: float = 0.01
 
+    adam_optimizer_state: str = ""
+    """Optimizer state of a training run that used Adam or AdamW, given as
+    ``IndexConfig.optimizer_state`` is. When set, each weight's damping is
+    ``adam_loss_scale * (sqrt(v_hat) + eps) * (1 / adam_lr_times_steps +
+    adam_weight_decay)``, from the state's bias-corrected second moments
+    ``v_hat``, in place of ``inversion_cfg``'s damping, and the solve starts
+    from the factored solution with that damping. Needs
+    ``adam_lr_times_steps``.
+
+    A damping of one over the learning rate times the steps is that of plain
+    SGD. Adam steps each weight by ``lr / (sqrt(v_hat) + eps)`` times its
+    gradient, so with ``M = diag(sqrt(v_hat) + eps)`` and
+    ``Ht = M^-1/2 H M^-1/2`` a training gradient moves the final weights by
+    ``M^-1/2 (I - exp(-lr K Ht)) Ht^-1 M^-1/2`` times it after ``K`` steps
+    (Bae et al. 2024, https://arxiv.org/abs/2405.12186, App. C). Replacing
+    ``(1 - exp(-s t)) / s`` by ``1 / (s + 1 / t)`` gives
+    ``(H + M / (lr K))^-1``."""
+
+    adam_lr_times_steps: float = 0.0
+    """The training run's learning rate summed over its optimizer steps."""
+
+    adam_weight_decay: float = 0.0
+    """AdamW's weight decay, which adds ``adam_weight_decay * (sqrt(v_hat) +
+    eps)`` to the damping."""
+
+    adam_loss_scale: float = 1.0
+    """The loss ASTRA takes the Hessian of, over the loss the optimizer was
+    given. ``v_hat`` is on the scale of the optimizer's gradients, so the
+    damping is multiplied by this. For an optimizer given the mean loss over
+    a batch's tokens it is about 1 with ``loss_reduction`` ``mean`` and the
+    mean number of tokens in a document with ``sum``."""
+
+    def __post_init__(self):
+        if self.adam_optimizer_state and self.adam_lr_times_steps <= 0:
+            raise ValueError("adam_optimizer_state needs adam_lr_times_steps > 0.")
+
 
 @dataclass
 class LissaConfig(Serializable):
