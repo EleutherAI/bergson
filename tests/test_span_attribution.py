@@ -24,7 +24,7 @@ from bergson.spans import span_row_bounds
 from bergson.utils.utils import get_gradient_dtype
 
 from .test_candidates import _write_earlier
-from .test_output_influence import MODEL, _query
+from .test_token_influence import MODEL, _query
 
 SPANS = [[0, 3, 7], [0, 4]]
 
