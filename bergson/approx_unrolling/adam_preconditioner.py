@@ -129,6 +129,38 @@ def _extract_v_hat(
     return v_hat
 
 
+def adam_preconditioner(
+    optimizer_states: list[str], hessian_dir: str | Path, reference_model
+) -> dict[str, torch.Tensor]:
+    """``1 / (sqrt(v_hat_bar + eps_root) + eps)`` for each module with factors
+    in ``hessian_dir``, oriented to its ``[out, in]`` grid. ``v_hat_bar`` is the
+    mean bias-corrected second moment over ``optimizer_states``, each given
+    as :func:`load_optimizer` takes it. The Adam hyperparameters
+    (betas/eps/eps_root) are read from the states, and ``reference_model`` maps
+    the entries that carry no ``param_name`` to params."""
+    v_hat_sum: dict[str, torch.Tensor] = {}
+    eps = eps_root = 0.0
+    for state in optimizer_states:
+        optimizer_pt = load_optimizer(str(state))
+        beta2, eps, eps_root = _adam_hparams(optimizer_pt)
+        index_to_name = optimizer_param_index_to_name(optimizer_pt, reference_model)
+        for name, v_hat in _extract_v_hat(optimizer_pt, index_to_name, beta2).items():
+            v_hat_sum[name] = v_hat_sum.get(name, 0) + v_hat
+
+    grids = _module_grids(hessian_dir)
+    matches = _match_params(grids, list(v_hat_sum))
+    preconditioner = {}
+    for module, param_name in matches.items():
+        try:
+            layer = reference_model.get_submodule(param_name.removesuffix(".weight"))
+        except AttributeError:
+            layer = None
+        v_hat_bar = v_hat_sum[param_name] / len(optimizer_states)
+        p = 1.0 / ((v_hat_bar + eps_root).sqrt() + eps)
+        preconditioner[module] = _orient(p, grids[module], module, layer)
+    return preconditioner
+
+
 def build_segment_preconditioners(
     run_path: str | Path,
     method: str,
@@ -150,8 +182,6 @@ def build_segment_preconditioners(
     out_paths: list[Path] = []
     for seg in range(segments):
         seg_ckpts = checkpoints[seg * per_segment : (seg + 1) * per_segment]
-        v_hat_sum: dict[str, torch.Tensor] = {}
-        eps = eps_root = 0.0
         for ckpt in seg_ckpts:
             if not (Path(ckpt) / OPTIMIZER_STATE_FILE).exists():
                 raise FileNotFoundError(
@@ -159,28 +189,9 @@ def build_segment_preconditioners(
                     f"{Path(ckpt) / OPTIMIZER_STATE_FILE}; write it during "
                     "training with TrainingConfig.save_optimizer_state."
                 )
-            optimizer_pt = load_optimizer(str(ckpt))
-            beta2, eps, eps_root = _adam_hparams(optimizer_pt)
-            index_to_name = optimizer_param_index_to_name(optimizer_pt, reference_model)
-            for name, v_hat in _extract_v_hat(
-                optimizer_pt, index_to_name, beta2
-            ).items():
-                v_hat_sum[name] = v_hat_sum.get(name, 0) + v_hat
-
-        grids = _module_grids(base / f"segment_{seg}" / method)
-        matches = _match_params(grids, list(v_hat_sum))
-        preconditioner = {}
-        for module, param_name in matches.items():
-            try:
-                layer = reference_model.get_submodule(
-                    param_name.removesuffix(".weight")
-                )
-            except AttributeError:
-                layer = None
-            v_hat_bar = v_hat_sum[param_name] / len(seg_ckpts)
-            p = 1.0 / ((v_hat_bar + eps_root).sqrt() + eps)
-            preconditioner[module] = _orient(p, grids[module], module, layer)
-
+        preconditioner = adam_preconditioner(
+            seg_ckpts, base / f"segment_{seg}" / method, reference_model
+        )
         out_path = base / f"segment_{seg}" / "preconditioner.safetensors"
         save_file(preconditioner, str(out_path))
         out_paths.append(out_path)

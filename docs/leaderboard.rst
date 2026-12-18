@@ -195,7 +195,7 @@ Unrolled Gauss-Newton
    ``bergson gnh-unroll`` backpropagates through the AdamW training run on the weights of the linear layers, with each step's loss Hessian replaced by its Gauss-Newton matrix. Unlike MAGIC it supports query batching.
 
 ASTRA
-   ASTRA refines a Kronecker-factored inverse Hessian vector product such as EKFAC's, so it adds a constant amount of compute to each query on top of EKFAC's. Our mainline ASTRA result uses a learning rate tuned via a small grid search against the ASTRA objective. Results on this benchmark could likely be improved with careful per-query learning rate tuning - we recommend always tuning ASTRA's learning rate.
+   ASTRA refines a Kronecker-factored inverse Hessian vector product such as EKFAC's, so it adds a constant amount of compute to each query on top of EKFAC's. Our mainline ASTRA result uses a learning rate tuned via a small grid search against the ASTRA objective. Results on this benchmark could likely be improved with careful per-query learning rate tuning - we recommend always tuning ASTRA's learning rate. The ASTRA paper's damping, one over the learning rate times the training examples processed, is derived for plain SGD and can be orders of magnitude too large for a model trained with Adam or AdamW; set ``astra.adam_optimizer_state`` to set each weight's damping from its second moment instead (see :ref:`methods/influence-functions:Refine a Preconditioner with ASTRA`).
 
 LiSSA
    The influence function of `Bae et al. <https://arxiv.org/abs/2209.05364>`_: the damped Gauss-Newton Hessian inverse applied to each query by the LiSSA solver. Unlike ASTRA, it doesn't precondition with an existing Hessian approximation, and costs significantly more per query.

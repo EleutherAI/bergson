@@ -1,3 +1,4 @@
+import json
 from dataclasses import replace
 
 import pytest
@@ -5,7 +6,7 @@ import torch
 from datasets import Dataset
 from torch import Tensor
 from torch.func import functional_call, jacrev
-from transformers import GPT2Config, GPT2LMHeadModel
+from transformers import AutoModelForCausalLM, GPT2Config, GPT2LMHeadModel
 
 from bergson.config import (
     AstraConfig,
@@ -14,13 +15,20 @@ from bergson.config import (
     HessianConfig,
     HessianPipelineConfig,
     IndexConfig,
+    InversionConfig,
     PreprocessConfig,
     QuerySetConfig,
     ScoreConfig,
 )
-from bergson.data import load_gradients
-from bergson.hessians.astra import Astra, AstraPaths, GaussNewtonProduct
+from bergson.data import column_offsets, load_gradients
+from bergson.hessians.astra import (
+    Astra,
+    AstraPaths,
+    GaussNewtonProduct,
+    save_adam_preconditioner,
+)
 from bergson.hessians.pipeline import _run_astra, hessian_pipeline
+from bergson.hessians.preconditioner import FactoredPreconditioner
 from bergson.utils.logger import get_logger
 
 requires_multi_gpu = pytest.mark.skipif(
@@ -223,6 +231,156 @@ def test_solve_stops_once_the_objective_stalls(solver):
     assert num / den < 1e-3
 
 
+TINY_GRIDS = {"h.0.attn.c_proj": (8, 8), "h.0.mlp.c_fc": (32, 8)}
+
+
+def _random_preconditioner(damping: float) -> FactoredPreconditioner:
+    """Random orthogonal eigenvectors and positive eigenvalues for
+    ``_tiny_astra``'s modules, with ``damping`` added to the eigenvalues."""
+    gen = torch.Generator().manual_seed(1)
+    eigen_a, eigen_g, lambdas = {}, {}, {}
+    for n, (o, i) in TINY_GRIDS.items():
+        eigen_a[n] = torch.linalg.qr(torch.randn(i, i, generator=gen))[0]
+        eigen_g[n] = torch.linalg.qr(torch.randn(o, o, generator=gen))[0]
+        lambdas[n] = torch.rand(o, i, generator=gen) + 0.1
+    inversion_cfg = InversionConfig(
+        inversion="absolute_damped_inverse", damping_factor=damping
+    )
+    return FactoredPreconditioner(
+        eigen_a, eigen_g, lambdas, inversion_cfg=inversion_cfg, sharded=False
+    )
+
+
+def _adam_astra(cfg: AstraConfig, second_moments: dict[str, Tensor], eps: float):
+    """``_tiny_astra`` with Adam's damping for ``[O, I]`` grids of bias-corrected
+    second moments."""
+    cfg = replace(cfg, adam_optimizer_state="state")
+    astra, q = _tiny_astra(cfg)
+    astra.preconditioner = _random_preconditioner(0.0)
+    astra._set_adam_damping(
+        {n: 1 / (v.sqrt() + eps) for n, v in second_moments.items()}
+    )
+    return astra, q
+
+
+@pytest.mark.parametrize("solver", ["sgd", "cg"])
+def test_adam_damping_with_equal_second_moments_matches_scalar_damping(solver):
+    """When every weight has the second moment ``v``, the solve is the one with
+    the damping ``loss_scale * (sqrt(v) + eps) * (1 / lr_times_steps +
+    weight_decay)`` on every weight."""
+    v, eps = 4e-4, 1e-3
+    cfg = AstraConfig(
+        num_steps=8,
+        solver=solver,
+        batch_size=3,
+        lr=0.05,
+        adam_lr_times_steps=0.02,
+        adam_weight_decay=5.0,
+        adam_loss_scale=3.0,
+    )
+    damping = 3.0 * (v**0.5 + eps) * (1 / 0.02 + 5.0)
+
+    scalar, q = _tiny_astra(cfg, damping=damping)
+    scalar.preconditioner = _random_preconditioner(damping)
+    expected = scalar.refine(q, scalar._precondition(q), 0)
+
+    second_moments = {n: torch.full(grid, v) for n, grid in TINY_GRIDS.items()}
+    adam, q = _adam_astra(cfg, second_moments, eps)
+    actual = adam.refine(q, adam._precondition(q), 0)
+    for n in q:
+        assert not torch.equal(expected[n], scalar._precondition(q)[n])
+        torch.testing.assert_close(actual[n], expected[n], rtol=1e-4, atol=1e-6)
+
+
+def test_adam_damping_preconditioner_inverts_the_eigenbasis_diagonal():
+    """With a damping ``D`` for each weight, the products add ``D x`` and the
+    preconditioner is ``Q (Λ + diag(Q^T D Q))^-1 Q^T``, for the Kronecker
+    eigenbasis ``Q`` built densely."""
+    gen = torch.Generator().manual_seed(2)
+    second_moments = {
+        n: torch.rand(grid, generator=gen) ** 4 for n, grid in TINY_GRIDS.items()
+    }
+    eps, lr_times_steps = 1e-3, 0.5
+    cfg = AstraConfig(adam_lr_times_steps=lr_times_steps)
+    astra, q = _adam_astra(cfg, second_moments, eps)
+    reference = _random_preconditioner(0.0)
+
+    actual = astra._precondition(q)
+    for n in q:
+        damping = ((second_moments[n].sqrt() + eps) / lr_times_steps).double()
+        hx, x = torch.randn_like(q[n]), torch.randn_like(q[n])
+        torch.testing.assert_close(
+            astra._damped(n, hx, x), hx + damping.flatten() * x, rtol=1e-6, atol=0
+        )
+
+        # The [O, I] grid flattens row-major, matching kron(Q_G, Q_A)'s rows
+        basis = torch.kron(reference.eigen_g[n], reference.eigen_a[n]).double()
+        rotated = (basis.T * damping.flatten()) @ basis
+        eigenvalues = reference.lambdas[n].double().flatten() + rotated.diagonal()
+        expected = basis @ ((basis.T @ q[n]) / eigenvalues)
+        torch.testing.assert_close(actual[n], expected, rtol=1e-3, atol=1e-5)
+        # The rotated damping is not diagonal, so the solve keeps D itself
+        assert (rotated - rotated.diagonal().diag()).norm() > 0.1 * rotated.norm()
+
+
+def test_adam_damping_is_closer_to_unrolled_adam_steps_than_sgd_damping():
+    """On the quadratic with the tiny model's Gauss-Newton Hessian ``H``, the
+    weights after ``K`` steps of ``w -= lr * (H w - g) / (sqrt(v) + eps)`` from 0
+    are close to the solution with Adam's damping, and far from the one with
+    the damping ``1 / (lr * K)`` on every weight."""
+    num_steps, eps = 300, 1e-8
+    gen = torch.Generator().manual_seed(3)
+    # Second moments spread over a few orders of magnitude, as Adam's are
+    second_moments = {
+        n: 1e-4 * torch.exp(2 * torch.randn(grid, generator=gen))
+        for n, grid in TINY_GRIDS.items()
+    }
+    astra, q = _tiny_astra(AstraConfig())
+    names, docs = astra.names, list(range(astra.num_docs))
+    sizes = {n: o * i for n, (o, i) in TINY_GRIDS.items()}
+
+    def dense(v: Tensor) -> dict[str, Tensor]:
+        out, start = {}, 0
+        for n in names:
+            out[n] = v[start : start + sizes[n]]
+            start += sizes[n]
+        return out
+
+    dim = sum(sizes.values())
+    h = torch.stack(
+        [
+            torch.cat(list(astra.hvp(dense(e), docs).values()))
+            for e in torch.eye(dim).double()
+        ]
+    )
+    m = torch.cat([second_moments[n].flatten() for n in names]).double().sqrt() + eps
+    g = torch.cat([q[n] for n in names])
+    preconditioned = h / m[:, None]
+    lr = 0.5 / torch.linalg.eigvals(preconditioned).real.max().item()
+    unrolled = torch.zeros(dim, dtype=torch.float64)
+    for _ in range(num_steps):
+        unrolled -= lr * (preconditioned @ unrolled - g / m)
+
+    cfg = AstraConfig(
+        num_steps=dim,
+        solver="cg",
+        batch_size=len(docs),
+        adam_lr_times_steps=lr * num_steps,
+    )
+    astra, _ = _adam_astra(cfg, second_moments, eps)
+    x = astra.refine(q, astra._precondition(q), 0)
+    adam = torch.cat([x[n] for n in names])
+    expected = torch.linalg.solve(h + (m / (lr * num_steps)).diag(), g)
+    assert (adam - expected).norm() / expected.norm() < 1e-3
+
+    sgd = torch.linalg.solve(h + torch.eye(dim) / (lr * num_steps), g)
+    assert (adam - unrolled).norm() / unrolled.norm() < 0.1
+    assert (sgd - unrolled).norm() / unrolled.norm() > 0.9
+    # Scores ignore a solution's scale, so compare the directions too
+    assert torch.cosine_similarity(adam, unrolled, dim=0) > 0.99
+    assert torch.cosine_similarity(sgd, unrolled, dim=0) < 0.9
+
+
 @pytest.fixture(scope="module")
 def kfac_run(tmp_path_factory):
     """Queries and their K-FAC solutions for Pythia-14m, fitted in this
@@ -318,3 +476,76 @@ def test_astra_factors_on_cpu_matches_gpu_factors(solve, solver, fsdp):
     moved = (on_gpu - init).norm()
     assert moved > 0
     assert (on_cpu - on_gpu).norm() < 1e-5 * moved
+
+
+def test_astra_with_adam_damping_reads_the_optimizer_state(kfac_run, tmp_path):
+    """Given an ``optimizer.pt`` saved by ``torch.optim.AdamW``, each weight's
+    damping is ``loss_scale * (sqrt(v_hat) + eps) * (1 / lr_times_steps +
+    weight_decay)`` in the ``[O, I]`` layout, and the pipeline's solve starts
+    from the factored solution with that damping."""
+    index_cfg, hessian_cfg = kfac_run
+    run = index_cfg.run_path
+    ids = torch.tensor(Dataset.load_from_disk(index_cfg.data.dataset)["input_ids"])
+    model = AutoModelForCausalLM.from_pretrained(index_cfg.model).float()
+    optimizer = torch.optim.AdamW(model.parameters(), lr=1e-4)
+    for batch in ids[:24].split(8):
+        model(batch, labels=batch).loss.backward()
+        optimizer.step()
+        optimizer.zero_grad()
+    torch.save(optimizer.state_dict(), tmp_path / "optimizer.pt")
+
+    astra_cfg = AstraConfig(
+        num_steps=2,
+        solver="cg",
+        batch_size=len(ids),
+        factors_on_cpu=True,
+        adam_optimizer_state=str(tmp_path),
+        adam_lr_times_steps=3e-4,
+        adam_weight_decay=0.01,
+        adam_loss_scale=63.0,
+    )
+    out = str(tmp_path / "astra")
+    _run_astra(
+        index_cfg,
+        hessian_cfg,
+        HessianPipelineConfig(astra=astra_cfg),
+        f"{run}/query",
+        f"{run}/kfac_query",
+        out,
+    )
+    assert not list(tmp_path.glob("*.safetensors"))
+
+    preconditioner_path = str(tmp_path / "adam_preconditioner.safetensors")
+    hessian_path = f"{run}/hessian/kfac"
+    save_adam_preconditioner(index_cfg, astra_cfg, hessian_path, preconditioner_path)
+    paths = AstraPaths(
+        f"{run}/query",
+        f"{run}/kfac_query",
+        hessian_path,
+        out,
+        adam_preconditioner_path=preconditioner_path,
+    )
+    astra = Astra(paths, index_cfg, InversionConfig(), astra_cfg, True, "cpu")
+
+    state = dict(model.named_parameters())
+    group = optimizer.param_groups[0]
+    for n in astra.names:
+        entry = optimizer.state[state[f"gpt_neox.{n}.weight"]]
+        v_hat = entry["exp_avg_sq"] / (1 - group["betas"][1] ** entry["step"])
+        expected = 63.0 * (v_hat.sqrt() + group["eps"]) * (1 / 3e-4 + 0.01)
+        torch.testing.assert_close(
+            astra.damping[n], expected.flatten(), rtol=1e-5, atol=0
+        )
+
+    query = load_gradients(f"{run}/query")
+    with open(f"{run}/query/info.json") as f:
+        offsets = column_offsets(json.load(f)["grad_sizes"])
+    q = {
+        n: torch.from_numpy(query[0, slice(*offsets[n])].astype("float32"))
+        for n in astra.names
+    }
+    x = astra.refine(q, astra._precondition(q), 0)
+    expected = torch.cat([x[n] for n in astra.names])
+    actual = torch.from_numpy(load_gradients(out)[0].astype("float32"))
+    assert actual.isfinite().all()
+    assert (actual - expected).norm() < 1e-4 * expected.norm()
