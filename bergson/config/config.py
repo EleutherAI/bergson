@@ -927,6 +927,12 @@ class ScoreConfig(Serializable):
     query column, so aggregate the query when you can, and needs an
     unprojected query and dot-product scoring."""
 
+    input_window: int | None = None
+    """With ``token_influence='input'``, recompute only this many positions
+    from each zeroed token on, and estimate the change in the loss after them.
+    Costs about ``input_window`` forward passes per document instead of
+    ``T / 2``. None recomputes every position."""
+
     candidates: CandidateConfig = field(default_factory=CandidateConfig)
     """Score only the rows an earlier run ranked highest. The store then has one
     row per candidate; ``candidates.npy`` beside it holds their training rows."""
