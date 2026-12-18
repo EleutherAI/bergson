@@ -17,8 +17,11 @@ import torch.autograd.forward_ad as fwAD
 import torch.distributed as dist
 import torch.nn.functional as F
 from datasets import Dataset
+from safetensors.torch import load_file, save_file
 from torch import Tensor
+from transformers import AutoConfig, AutoModelForCausalLM
 
+from bergson.approx_unrolling.adam_preconditioner import adam_preconditioner
 from bergson.config import AstraConfig, IndexConfig, InversionConfig
 from bergson.data import column_offsets, load_gradients, pad_and_tensor
 from bergson.distributed import init_dist
@@ -47,6 +50,27 @@ class AstraPaths:
     checkpoint_path: str | None = None
     """Where each query's solver state is saved every ``checkpoint_interval``
     steps."""
+
+    adam_preconditioner_path: str | None = None
+    """Adam's ``1 / (sqrt(v_hat) + eps)`` for each module, written by
+    :func:`save_adam_preconditioner`."""
+
+
+def save_adam_preconditioner(
+    index_cfg: IndexConfig, astra_cfg: AstraConfig, hessian_path: str, out_path: str
+):
+    """Save Adam's ``1 / (sqrt(v_hat) + eps)`` for each module with factors in
+    ``hessian_path``, from ``astra_cfg.adam_optimizer_state``."""
+    if index_cfg.include_bias:
+        raise ValueError("adam_optimizer_state needs include_bias=False.")
+    # Maps the state's entries to params when they carry no param_name
+    config = AutoConfig.from_pretrained(index_cfg.model, revision=index_cfg.revision)
+    with torch.device("meta"):
+        reference_model = AutoModelForCausalLM.from_config(config)
+    grids = adam_preconditioner(
+        [astra_cfg.adam_optimizer_state], hessian_path, reference_model
+    )
+    save_file(grids, out_path)
 
 
 class GaussNewtonProduct:
@@ -263,6 +287,12 @@ class Astra:
         rank = dist.get_rank() if self.shared else 0
         self.owned = [n for n in self.names if self.owner[n] == rank]
 
+        adam = bool(astra_cfg.adam_optimizer_state)
+        if adam:
+            # _set_adam_damping adds the damping to the eigenvalues
+            inversion_cfg = InversionConfig(
+                inversion="absolute_damped_inverse", damping_factor=0.0
+            )
         # With several GPUs per process each module's factors go to its layer's GPU
         self.preconditioner = FactoredPreconditioner.from_path(
             paths.hessian_path,
@@ -272,7 +302,10 @@ class Astra:
             compute_device=self.device if astra_cfg.factors_on_cpu else None,
             modules=self.owned,
         )
-        if inversion_cfg.inversion == "absolute_damped_inverse":
+        if adam:
+            assert paths.adam_preconditioner_path is not None
+            self._set_adam_damping(load_file(paths.adam_preconditioner_path))
+        elif inversion_cfg.inversion == "absolute_damped_inverse":
             self.damping = {n: inversion_cfg.damping_factor for n in self.names}
         else:
             # A rank holds the eigenvalues of its own modules only; summing
@@ -308,6 +341,39 @@ class Astra:
                 {n: self.hvp.layers[n].weight.device for n in self.owned}
             )
         self.num_docs = len(data)
+        if adam and not self.hvp.mean_reduction and astra_cfg.adam_loss_scale == 1:
+            self.logger.warning(
+                "adam_loss_scale is 1 with loss_reduction='sum'; for an optimizer "
+                "given the mean loss over tokens, set it to the mean number of "
+                "tokens in a document."
+            )
+
+    def _set_adam_damping(self, grids: dict[str, Tensor]):
+        """Set the damping ``D`` of ``AstraConfig.adam_optimizer_state`` from
+        ``grids``, Adam's ``1 / (sqrt(v_hat) + eps)`` for each module's
+        ``[O, I]`` weights, and add ``(Q_G ∘ Q_G)^T D (Q_A ∘ Q_A)``, the diagonal
+        of ``D`` in the eigenbasis, to the preconditioner's eigenvalues."""
+        cfg, pre = self.cfg, self.preconditioner
+        self.damping = {}
+        scale = cfg.adam_loss_scale * (
+            1 / cfg.adam_lr_times_steps + cfg.adam_weight_decay
+        )
+        for n in self.names:
+            d = scale / grids[n].to(self.device, torch.float32)
+            self.damping[n] = d.flatten().to(self.store_device)
+            if n in pre.lambdas:
+                lam = pre.lambdas[n]
+                q_g = pre.eigen_g[n].to(self.device)
+                q_a = pre.eigen_a[n].to(self.device)
+                rotated = q_g.square().T @ d.to(q_g.dtype) @ q_a.square()
+                pre.lambdas[n] = lam + rotated.to(lam)
+
+    def _damped(self, n: str, hx: Tensor, x: Tensor) -> Tensor:
+        """``(H_B + D) x`` for module ``n``, given ``hx = H_B x``."""
+        d = self.damping[n]
+        if isinstance(d, Tensor):
+            d = d.to(x.device)
+        return hx + d * x
 
     def _read_row(
         self, mmap: np.memmap, offsets, row: int, device: str | None = None
@@ -329,7 +395,7 @@ class Astra:
         self, x: dict[str, Tensor], q: dict[str, Tensor], hx: dict[str, Tensor]
     ) -> tuple[float, float]:
         """Return ``(objective, scale_free_objective)`` given ``hx = H_B x``."""
-        curv = sum((x[n] @ (hx[n] + self.damping[n] * x[n])).item() for n in self.names)
+        curv = sum((x[n] @ self._damped(n, hx[n], x[n])).item() for n in self.names)
         qx = sum((x[n] @ q[n].to(x[n].device)).item() for n in self.names)
         scale_free = -(qx * qx) / (2 * curv) if curv > 0 else float("nan")
         return curv / 2 - qx, scale_free
@@ -412,7 +478,7 @@ class Astra:
                     "x": {n: x[n].detach().to("cpu", copy=True) for n in self.names},
                 }
             residuals = (
-                hx.pop(n) + self.damping[n] * x[n] - q[n].to(self.device)
+                self._damped(n, hx.pop(n), x[n]) - q[n].to(self.device)
                 for n in self.names
             )
             for n, direction in zip(self.names, self._preconditioned(residuals)):
@@ -468,10 +534,17 @@ class Astra:
         keep = ("solver", "loss_reduction", "lr", "momentum", "batch_size")
         keep += ("lr_decay", "lr_decay_interval", "seed")
         keep += ("keep_best", "val_batch_size")
+        if self.cfg.adam_optimizer_state:
+            keep += ("adam_optimizer_state", "adam_lr_times_steps")
+            keep += ("adam_weight_decay", "adam_loss_scale")
         return {k: getattr(self.cfg, k) for k in keep} | {
             "query_path": str(self.paths.query_path),
             "init_path": str(self.paths.init_path),
-            "damping": {n: float(d) for n, d in self.damping.items()},
+            # A module's mean damping, when it has one for each weight
+            "damping": {
+                n: float(d.mean() if isinstance(d, Tensor) else d)
+                for n, d in self.damping.items()
+            },
         }
 
     def _state_file(self, row: int) -> Path | None:
@@ -507,7 +580,7 @@ class Astra:
     ) -> dict[str, Tensor]:
         """``(H_B + D) v`` on the documents ``indices``."""
         hv = self.hvp(v, indices)
-        return {n: hv[n] + self.damping[n] * v[n] for n in self.names}
+        return {n: self._damped(n, hv[n], v[n]) for n in self.names}
 
     def _preconditioned(self, residuals: Iterable[Tensor]) -> Iterator[Tensor]:
         """Each module's residual with its factored inverse applied, in the order
@@ -535,6 +608,10 @@ class Astra:
                 out = torch.empty(shape, dtype=dtype, device=self.device)
             dist.broadcast(out, src=self.owner[n])
             yield out
+
+    def _precondition(self, r: dict[str, Tensor]) -> dict[str, Tensor]:
+        """``r`` with each module's factored inverse applied."""
+        return dict(zip(self.names, self._preconditioned(r[n] for n in self.names)))
 
     def _dot(self, u: dict[str, Tensor], v: dict[str, Tensor]) -> float:
         return sum((u[n].double() @ v[n].double()).item() for n in self.names)
@@ -632,7 +709,11 @@ class Astra:
             # keeps them off the GPU
             q = self._read_row(query, query_offsets, row, self.store_device)
             x_device = self.store_device if self.cfg.solver == "cg" else self.device
-            x = self._read_row(init, offsets, row, x_device)
+            if self.cfg.adam_optimizer_state:
+                # The solutions in init_path have inversion_cfg's damping
+                x = {n: x_n.to(x_device) for n, x_n in self._precondition(q).items()}
+            else:
+                x = self._read_row(init, offsets, row, x_device)
             x = self.refine(q, x, row)
             # Under FSDP every rank refines every row to the same solution
             if self.hvp.rank == 0:
