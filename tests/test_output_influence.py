@@ -7,11 +7,12 @@ import pytest
 import torch
 import torch.nn.functional as F
 from datasets import Dataset
-from transformers import AutoModelForCausalLM
+from transformers import AutoModelForCausalLM, GPTNeoXConfig, GPTNeoXForCausalLM
 
 from bergson.collector.gradient_collectors import GradientCollector
 from bergson.config import IndexConfig, PreprocessConfig, ScoreConfig
 from bergson.data import load_scores
+from bergson.score.output_influence import output_token_influence, query_directions
 from bergson.score.score import score_dataset
 
 from .test_score import _write_query_index
@@ -182,3 +183,42 @@ def test_output_influence_rejects_unsupported(tmp_path: Path, setting, match):
     )
     with pytest.raises(ValueError, match=match):
         score_dataset(cfg, ScoreConfig(query_path="unused"), PreprocessConfig())
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA not available")
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
+def test_output_influence_half_precision_cuda(dtype):
+    """Output influence runs in half precision on CUDA, where the forward-mode
+    derivative of layer norm is float32 (pytorch/pytorch#207119)."""
+    torch.manual_seed(0)
+    cfg = GPTNeoXConfig(
+        vocab_size=100,
+        hidden_size=64,
+        num_hidden_layers=2,
+        num_attention_heads=4,
+        intermediate_size=256,
+        rotary_pct=0.25,
+        attn_implementation="eager",
+    )
+    model = GPTNeoXForCausalLM(cfg).cuda().eval()
+    model.requires_grad_(False)
+    targets = GradientCollector.discover_targets(model.base_model, None, False, None)
+    query = {
+        name: torch.randn(info[1].numel(), 2, device="cuda")
+        for name, info in targets.items()
+    }
+    x = torch.randint(0, 100, (2, 16), device="cuda")
+    index_cfg = IndexConfig(run_path="unused", model="unused")
+
+    expected, _ = output_token_influence(
+        model, x, x.clone(), query_directions(model, query, targets), index_cfg
+    )
+    model.to(dtype)
+    scores, losses = output_token_influence(
+        model, x, x.clone(), query_directions(model, query, targets), index_cfg
+    )
+
+    assert scores.shape == expected.shape == (2, 15, 2)
+    assert torch.isfinite(scores).all() and torch.isfinite(losses).all()
+    corr = torch.corrcoef(torch.stack([scores.flatten(), expected.flatten()]))[0, 1]
+    assert corr > 0.99
