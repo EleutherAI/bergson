@@ -1,0 +1,43 @@
+# Per-token training gradient inner product: each training position's gradient dotted with the query gradient
+# (no Hessian, no normalization; ../gradient_dot.yaml's query, built here again). Query and scores sit under the run path, as in ../gradient_dot.yaml.
+# Row t of a chunk is the per-token gradient at position t (token_influence: gradient), which carries position t's
+# effect on the loss of every later token; a chunk's rows add up to its ../gradient_dot.yaml score.
+# Run with `bergson examples/gpt2_wikitext_leaderboard/tokens/gradient_dot_gradient_tokens.yaml`
+
+run_path: runs/compare_wikitext/tokens/gradient_dot_gradient_tokens
+steps:
+  - build:
+      index_cfg: &index
+        projection_dim: 0
+        run_path: runs/compare_wikitext/tokens/gradient_dot_gradient_tokens/query
+        model: runs/compare_wikitext/interval/exported/checkpoint-72
+        overwrite: false
+        token_batch_size: 1024
+        max_batch_size: 64
+        filter_modules: "lm_head"
+        distributed:
+          nproc_per_node: 8
+          nnode: 1
+        data:
+          dataset: EleutherAI/bergson-wikitext-512-chunks
+          split: "test[0:50]"
+          chunk_length: 0
+      preprocess_cfg:
+        unit_normalize: false
+        aggregation: none
+  - score:
+      index_cfg:
+        <<: *index
+        run_path: runs/compare_wikitext/tokens/gradient_dot_gradient_tokens/scores
+        attribute_tokens: true
+        data:
+          dataset: EleutherAI/bergson-wikitext-512-chunks
+          split: "train"
+          chunk_length: 0
+      score_cfg:
+        query_path: runs/compare_wikitext/tokens/gradient_dot_gradient_tokens/query
+        token_influence: gradient
+        batch_size: 1024
+        query_batch_size: 64
+      preprocess_cfg:
+        unit_normalize: false

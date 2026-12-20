@@ -12,8 +12,10 @@ Per-token attribution on the WikiText leaderboard model (the `1_magic.yaml` run 
 | EKFAC | 0.863 | [0.833, 0.894] | 0.860 | 0.648 | 1.175 | 0.0006 | 50/50 |
 | KFAC | 0.786 | [0.758, 0.815] | 0.784 | 0.584 | 1.058 | 0.0008 | 50/50 |
 | BM25 | 0.677 | [0.650, 0.704] | 0.678 | 0.462 | 0.926 | 0.0004 | 50/50 |
+| EKFAC, training gradient | 0.669 | [0.643, 0.695] | 0.673 | 0.509 | 0.927 | 0.0006 | 50/50 |
 | TrackStar (no optimizer correction, projection 64) | 0.492 | [0.467, 0.517] | 0.491 | 0.339 | 0.738 | 0.0012 | 50/50 |
 | Gradient cosine similarity | 0.217 | [0.206, 0.229] | 0.212 | 0.148 | 0.342 | 0.0009 | 50/50 |
+| Gradient inner product, training gradient | 0.124 | [0.116, 0.132] | 0.120 | 0.073 | 0.192 | 0.0006 | 50/50 |
 | TRAK (8-model ensemble) | 0.119 | [0.112, 0.125] | 0.116 | 0.072 | 0.191 | 0.0004 | 50/50 |
 | Activation similarity (activation covariance preconditioner) | 0.073 | [0.056, 0.092] | 0.054 | -0.007 | 0.269 | 0.0004 | 49/50 |
 | Gemma Scope 2 SAE feature similarity | 0.047 | [0.037, 0.058] | 0.036 | 0.002 | 0.180 | 0.0004 | 49/50 |
@@ -21,6 +23,8 @@ Per-token attribution on the WikiText leaderboard model (the `1_magic.yaml` run 
 | Qwen3-Embedding-8B semantic search | 0.008 | [0.006, 0.010] | 0.008 | -0.001 | 0.029 | 0.0004 | 44/50 |
 
 Paired over queries, MAGIC exceeds EKFAC + CG by 0.361 [0.342, 0.379] and EKFAC + CG exceeds EKFAC by 0.151 [0.138, 0.165], each on 50 of 50 queries (95% CI from the per-query differences). The 95% CIs in the table are a 10k bootstrap over queries.
+
+The two "training gradient" rows score row `t` of a chunk by the inner product of the (preconditioned) query with the training gradient at position `t` (`token_influence: gradient`), which carries position `t`'s effect on the loss of every later token, rather than with the loss on token `t + 1` alone as the EKFAC row does (`token_influence: output`); a chunk's rows still add up to its document score. `ekfac_gradient_tokens.yaml` reuses the published EKFAC query and factors of `../ekfac.yaml`; `gradient_dot_gradient_tokens.yaml` builds the plain mean query gradient (no Hessian, no normalization). Paired over queries, training gradient EKFAC is below the EKFAC row by 0.194 [0.183, 0.206] and the training gradient inner product is below gradient cosine similarity by 0.093 [0.086, 0.100], each on 50 of 50 queries. Their filters mask 23,547 loss terms per query (`exclude_zero_scores` leaves slightly more eligible tokens in this mode); the numbers here were run with `controls: kind: none` and take the random 1% column from the EKFAC row's three random removals (the committed configs retrain their own three, like the other rows).
 
 `ekfac_tokens.yaml`, `ekfac_astra_cg_tokens.yaml` and `ekfac_astra_tokens.yaml` score the published EKFAC, CG and ASTRA query directions (`../ekfac.yaml`, `../ekfac_astra_cg.yaml`, `../ekfac_astra_scores.yaml`) token by token with `token_influence: output`; `magic_tokens.yaml` resumes the leaderboard trajectory with `attribute_tokens: true`, so its scores are the per-token MAGIC gradient with the four epochs summed onto each chunk. `unrolled_gauss_newton_tokens.yaml` replays the same trajectory with `bergson gnh-unroll` and `attribute_tokens: true`. Its filter removes 23,547 tokens per query. The `filter_*_tokens.yaml` configs are `validate` runs with `method.kind: filter` over the per-token score stores; `exclude_zero_scores` skips the final position of each chunk, which carries no loss.
 
@@ -43,7 +47,9 @@ mkdir -p runs/compare_wikitext/tokens/magic_tokens
 cp -r runs/compare_wikitext/random/checkpoints runs/compare_wikitext/random/optimizer.pt runs/compare_wikitext/tokens/magic_tokens/
 bergson examples/gpt2_wikitext_leaderboard/tokens/magic_tokens.yaml
 bergson examples/gpt2_wikitext_leaderboard/tokens/unrolled_gauss_newton_tokens.yaml
-for f in ekfac ekfac_astra_cg ekfac_astra magic unrolled_gauss_newton; do
+bergson examples/gpt2_wikitext_leaderboard/tokens/ekfac_gradient_tokens.yaml
+bergson examples/gpt2_wikitext_leaderboard/tokens/gradient_dot_gradient_tokens.yaml
+for f in ekfac ekfac_astra_cg ekfac_astra magic unrolled_gauss_newton ekfac_gradient gradient_dot_gradient; do
   bergson examples/gpt2_wikitext_leaderboard/tokens/filter_${f}_tokens.yaml
 done
 python examples/gpt2_wikitext_leaderboard/qld_from_filters.py runs/compare_wikitext/tokens

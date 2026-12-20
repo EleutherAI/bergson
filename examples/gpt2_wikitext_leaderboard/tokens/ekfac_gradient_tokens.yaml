@@ -1,0 +1,30 @@
+# Per-token training gradient EK-FAC: the preconditioned queries of ../ekfac.yaml dotted with each training position's gradient.
+# Row t of a chunk is the per-token gradient at position t (token_influence: gradient), which carries position t's
+# effect on the loss of every later token; a chunk's rows add up to its ../ekfac.yaml score.
+# Run with `bergson examples/gpt2_wikitext_leaderboard/tokens/ekfac_gradient_tokens.yaml`
+
+run_path: runs/compare_wikitext/tokens/ekfac_gradient_tokens
+steps:
+  - score:
+      index_cfg:
+        run_path: runs/compare_wikitext/tokens/ekfac_gradient_tokens
+        model: runs/compare_wikitext/interval/exported/checkpoint-72
+        overwrite: false
+        token_batch_size: 1024
+        max_batch_size: 64
+        filter_modules: "lm_head"
+        attribute_tokens: true
+        distributed:
+          nproc_per_node: 8
+          nnode: 1
+        data:
+          dataset: EleutherAI/bergson-wikitext-512-chunks
+          split: "train"
+          chunk_length: 0
+      score_cfg:
+        query_path: runs/compare_wikitext/ekfac/kfac_query
+        token_influence: gradient
+        batch_size: 1024
+        query_batch_size: 64
+      preprocess_cfg:
+        unit_normalize: false
