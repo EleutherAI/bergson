@@ -1,6 +1,9 @@
+from contextlib import contextmanager
+
 import torch
+import torch.nn.functional as F
 from peft import PeftModel
-from torch import Tensor
+from torch import Tensor, nn
 from torch.func import functional_call, jvp
 from transformers import PreTrainedModel
 
@@ -111,6 +114,42 @@ def query_direction(
     return direction
 
 
+def _float32_norm(module: nn.LayerNorm | nn.RMSNorm, x: Tensor) -> Tensor:
+    """Apply a norm layer in float32 and return the result in ``x``'s dtype."""
+    weight = None if module.weight is None else module.weight.float()
+    if isinstance(module, nn.RMSNorm):
+        out = F.rms_norm(x.float(), module.normalized_shape, weight, module.eps)
+    else:
+        bias = None if module.bias is None else module.bias.float()
+        out = F.layer_norm(x.float(), module.normalized_shape, weight, bias, module.eps)
+    return out.to(x.dtype)
+
+
+@contextmanager
+def float32_norms(model: nn.Module):
+    """Run the norm layers of a bf16 or fp16 model in float32.
+
+    On CUDA the forward-mode derivative of ``layer_norm`` and ``rms_norm`` is
+    float32 for bf16 and fp16 inputs (pytorch/pytorch#207119), so the next
+    layer fails on mismatched dtypes. In float32 the derivative keeps the
+    input's dtype, and the cast back carries it to the model's dtype.
+    """
+    norms = [
+        m
+        for m in model.modules()
+        if isinstance(m, (nn.LayerNorm, nn.RMSNorm))
+        and m.weight is not None
+        and m.weight.dtype in (torch.bfloat16, torch.float16)
+    ]
+    for module in norms:
+        module.forward = lambda x, module=module: _float32_norm(module, x)
+    try:
+        yield
+    finally:
+        for module in norms:
+            del module.forward
+
+
 def output_token_influence(
     model: PreTrainedModel | PeftModel,
     x: Tensor,
@@ -144,7 +183,7 @@ def output_token_influence(
 
     scores = []
     doc_losses = weights.new_zeros(len(weights))
-    with torch.no_grad():
+    with torch.no_grad(), float32_norms(model):
         for q in range(num_queries):
             direction = query_direction(directions, params, q)
             moved = {name: params[name] for name in direction}

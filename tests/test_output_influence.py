@@ -7,11 +7,12 @@ import pytest
 import torch
 import torch.nn.functional as F
 from datasets import Dataset
-from transformers import AutoModelForCausalLM
+from transformers import AutoModelForCausalLM, GPTNeoXConfig, GPTNeoXForCausalLM
 
 from bergson.collector.gradient_collectors import GradientCollector
 from bergson.config import IndexConfig, PreprocessConfig, ScoreConfig
 from bergson.data import load_scores
+from bergson.score.output_influence import output_token_influence, query_directions
 from bergson.score.score import score_dataset
 
 from .test_score import _write_query_index
@@ -182,3 +183,56 @@ def test_output_influence_rejects_unsupported(tmp_path: Path, setting, match):
     )
     with pytest.raises(ValueError, match=match):
         score_dataset(cfg, ScoreConfig(query_path="unused"), PreprocessConfig())
+
+
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
+@pytest.mark.parametrize(
+    "device",
+    [
+        "cpu",
+        pytest.param(
+            "cuda",
+            marks=pytest.mark.skipif(
+                not torch.cuda.is_available(), reason="CUDA not available"
+            ),
+        ),
+    ],
+)
+def test_half_precision_scores_match_fp32(dtype, device):
+    """A bf16 or fp16 model is scored on CUDA, and close to the fp32 scores."""
+    config = GPTNeoXConfig(
+        vocab_size=100,
+        hidden_size=64,
+        num_hidden_layers=2,
+        num_attention_heads=4,
+        intermediate_size=256,
+        attn_implementation="eager",
+    )
+    x = torch.randint(0, 100, (2, 16), generator=torch.Generator().manual_seed(0))
+    x = x.to(device)
+    cfg = IndexConfig(run_path="unused", model="unused")
+
+    scores = {}
+    for model_dtype in (torch.float32, dtype):
+        torch.manual_seed(0)
+        model = GPTNeoXForCausalLM(config).to(model_dtype).to(device).eval()
+        model.requires_grad_(False)
+        targets = GradientCollector.discover_targets(
+            model.base_model, None, False, None
+        )
+        generator = torch.Generator().manual_seed(1)
+        query = {
+            name: torch.randn(info[1].numel(), 2, generator=generator).to(device)
+            for name, info in targets.items()
+        }
+        directions = query_directions(model, query, targets)
+        scores[model_dtype], _ = output_token_influence(
+            model, x, x.clone(), directions, cfg
+        )
+        # The norm layers get their own forward back.
+        assert not any("forward" in vars(m) for m in model.modules())
+
+    similarity = F.cosine_similarity(
+        scores[dtype].flatten(), scores[torch.float32].flatten(), dim=0
+    )
+    assert similarity > 0.99
