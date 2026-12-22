@@ -27,12 +27,12 @@ from ..magic.cli import (
     attach_doc_ids_if_missing,
     attach_example_ids,
     compute_query_gradients,
-    save_magic_scores,
+    plot_scores,
+    save_scores,
     shuffled_epochs,
 )
 from ..magic.data_stream import DataStream, Padding, pad_dataset_to_batch_size
 from ..magic.fsdp import full_state_dict
-from ..magic.score_plot import plot_score_trajectory
 from ..magic.trainer import Trainer, TrainerState, prepare_trainer, write_lr_history
 from ..utils.logging import wandb_log_fn
 from ..utils.utils import dist_backend, dist_device_id, get_device, get_device_index
@@ -353,21 +353,14 @@ def worker(
     if global_rank == 0:
         print(f"Baseline loss: {baseline}")
         print(f"Score summary: {describe(scores.flatten())}")
-        save_magic_scores(
-            run_cfg.run_path,
-            scores,
-            train_dataset,
-            padding,
-            run_cfg.attribute_tokens,
-        )
-        # A summed score mixes a document's epochs, so it can't be placed at one step.
-        if not run_cfg.attribute_tokens and max(1, run_cfg.num_epochs) == 1:
-            plot_score_trajectory(
-                scores.float().numpy(),
+        save_scores(run_cfg, scores, train_dataset, padding, run_cfg.attribute_tokens)
+        if not run_cfg.attribute_tokens:
+            plot_scores(
+                run_cfg,
+                scores,
                 train_dataset,
-                run_cfg.batch_size,
-                Path(run_cfg.run_path) / "score_vs_step.png",
-                lrs=[float(schedule(step)) for step in range(len(stream))],
+                False,
+                [float(schedule(step)) for step in range(len(stream))],
             )
 
 
@@ -388,7 +381,15 @@ def run_gnh_unroll(run_cfg: GnhUnrollConfig):
     train_ds, train_n = setup_data_pipeline(run_cfg)
     train_ds = attach_doc_ids_if_missing(train_ds)
     train_ds = attach_example_ids(train_ds)
-    train_ds = shuffled_epochs(train_ds, run_cfg.seed, max(1, run_cfg.num_epochs))
+    num_epochs = max(1, run_cfg.num_epochs)
+    train_ds = shuffled_epochs(
+        train_ds,
+        run_cfg.seed,
+        num_epochs,
+        epoch_doc_offset=train_n if run_cfg.per_epoch_scores else 0,
+    )
+    if run_cfg.per_epoch_scores:
+        train_n *= num_epochs
     query_ds, query_n = setup_data_pipeline(run_cfg, run_cfg.query)
 
     launch_distributed_run(

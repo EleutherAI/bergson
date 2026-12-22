@@ -5,6 +5,7 @@ import shutil
 import time
 from dataclasses import asdict, replace
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 import numpy as np
 import torch
@@ -52,6 +53,9 @@ from ..utils.utils import (
 from ..utils.worker_utils import setup_data_pipeline
 from ..validate import build_contrast_stream, validate_scores
 from .config import MagicConfig
+
+if TYPE_CHECKING:
+    from ..gnh_unroll.config import GnhUnrollConfig
 from .data_stream import (
     DataStream,
     Padding,
@@ -449,7 +453,7 @@ def shuffled_epochs(
 
 
 def save_scores(
-    run_cfg: "MagicConfig",
+    run_cfg: "MagicConfig | GnhUnrollConfig",
     scores: torch.Tensor,
     train_dataset: Dataset,
     padding: Padding,
@@ -484,7 +488,7 @@ def save_scores(
 
 
 def plot_scores(
-    run_cfg: "MagicConfig",
+    run_cfg: "MagicConfig | GnhUnrollConfig",
     scores: torch.Tensor,
     train_dataset: Dataset,
     per_token: bool,
