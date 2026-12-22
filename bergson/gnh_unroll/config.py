@@ -31,8 +31,15 @@ class GnhUnrollConfig(TrainingConfig):
     """Whether to compute attribution scores per token (instead of per sequence);
     the same toggle as ``IndexConfig.attribute_tokens``."""
 
+    per_epoch_scores: bool = False
+    """Whether to give each epoch's pass over a document its own score, written
+    to ``epoch_scores/`` with row ``epoch * num_train_docs + doc_id`` and the
+    step it was trained at; ``scores/`` still holds their sum per document."""
+
     def __post_init__(self):
         super().__post_init__()
+        if self.per_epoch_scores and self.attribute_tokens:
+            raise ValueError("per_epoch_scores scores documents, not tokens.")
         if self.fsdp or self.optimizer != "adamw" or self.max_grad_norm:
             raise ValueError(
                 "gnh-unroll supports AdamW without fsdp or gradient clipping."

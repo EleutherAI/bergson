@@ -64,3 +64,25 @@ def test_replays_another_runs_checkpoints(tmp_path):
     second_scores, _ = load_scores_loss_signed(str(second / "scores"))
     assert not multi_query and first_scores.shape == (8, 1)
     torch.testing.assert_close(second_scores, first_scores)
+
+
+def test_per_epoch_scores_sum_to_document_scores(tmp_path):
+    """Each epoch's pass gets its own score, and they sum to the usual
+    per-document scores; only the per-epoch run is plotted."""
+    options = _options(tmp_path, aggregation="mean") | {"num_epochs": 2}
+    GnhUnroll.from_dict(options | {"run_path": str(tmp_path / "doc")}).execute()
+    GnhUnroll.from_dict(
+        options | {"run_path": str(tmp_path / "epoch"), "per_epoch_scores": True}
+    ).execute()
+
+    doc, _ = load_scores_loss_signed(str(tmp_path / "doc" / "scores"))
+    summed, _ = load_scores_loss_signed(str(tmp_path / "epoch" / "scores"))
+    per_epoch, _ = load_scores_loss_signed(str(tmp_path / "epoch" / "epoch_scores"))
+    assert per_epoch.shape == (16, 1) and (per_epoch != 0).all()
+    torch.testing.assert_close(summed, doc, atol=1e-6, rtol=1e-5)
+    torch.testing.assert_close(
+        per_epoch.reshape(2, 8, 1).sum(0), doc, atol=1e-6, rtol=1e-5
+    )
+    assert (tmp_path / "epoch" / "epoch_scores" / "steps.npy").exists()
+    assert not (tmp_path / "doc" / "score_vs_step.png").exists()
+    assert (tmp_path / "epoch" / "score_vs_step.png").exists()

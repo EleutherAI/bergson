@@ -66,8 +66,18 @@ After a run completes, ``run_cfg.run_path`` contains:
   and are unpacked back into a dense grid on load.
 
 * ``score_vs_step.png`` — if matplotlib is installed (``pip install
-  'bergson[plot]'``) the median ``log10|score|`` of each optimizer step
-  against training step is emitted, for assessing run stability.
+  'bergson[plot]'``) the median ``log10|score|`` of the documents each
+  optimizer step trained on, against training step, for assessing run
+  stability. Document scores are summed over epochs unless
+  ``--per_epoch_scores`` is set.
+
+* ``epoch_scores/`` — written with ``per_epoch_scores: true``. Each epoch's
+  pass over a document gets its own score: row ``epoch * num_train_docs +
+  doc_id``, in the same store format as ``scores/``, which holds their sum
+  over epochs. ``epoch_scores/steps.npy`` gives the training step each row
+  was trained at (the first, for a document split across chunks). Not
+  available with ``attribute_tokens`` or in-run validation; validate the
+  summed ``scores/`` in a separate run.
 
 * ``per_query/q{i}.pt`` — per-query runs only. The score tensor for query
   document ``i``, written as soon as that query's backward finishes so an
