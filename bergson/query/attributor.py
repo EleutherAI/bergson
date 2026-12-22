@@ -1,5 +1,6 @@
 import json
 from contextlib import contextmanager
+from dataclasses import asdict
 from pathlib import Path
 from typing import Generator, Literal
 
@@ -97,15 +98,27 @@ class Attributor:
                     "FAISS preconditioning is not supported for factored "
                     "(EKFAC) Hessians; omit faiss or use the dense path."
                 )
+            # One-sided preconditioning applies H^(-1) to the query alone, so
+            # the index holds the raw gradients. Only two-sided
+            # preconditioning stores H^(-1/2) g, normalized afterwards.
+            two_sided = self.precondition == "two-sided"
             h_inv = (
                 self.preconditioner.h_inv
-                if isinstance(self.preconditioner, DensePreconditioner)
+                if two_sided and isinstance(self.preconditioner, DensePreconditioner)
                 else {}
+            )
+            saved_preconditioner = (
+                {
+                    "hessian_path": str(hessian_path),
+                    "inversion_cfg": asdict(self.inversion_cfg),
+                }
+                if two_sided
+                else None
             )
             faiss_index_name = (
                 f"faiss_{faiss_cfg.index_factory.replace(',', '_')}"
                 f"{'_cosine' if unit_norm else ''}"
-                f"{'_precondition' if self.precondition != 'none' else ''}"
+                f"{'_precondition' if two_sided else ''}"
             )
             faiss_path = index_path / faiss_index_name
 
@@ -117,7 +130,17 @@ class Attributor:
                     device,
                     unit_norm,
                     h_inv,
+                    saved_preconditioner,
                 )
+            elif two_sided:
+                with open(faiss_path / "config.yaml") as f:
+                    found = json.load(f).get("preconditioner")
+                if found != saved_preconditioner:
+                    raise ValueError(
+                        f"The FAISS index at {faiss_path} was built with "
+                        f"preconditioner {found}, but this run uses "
+                        f"{saved_preconditioner}. Delete it to rebuild."
+                    )
 
             self.faiss_index = FaissIndex(
                 faiss_path, device, mmap_index=faiss_cfg.mmap_index
