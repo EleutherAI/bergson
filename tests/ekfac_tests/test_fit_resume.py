@@ -70,7 +70,7 @@ def _crash_after(monkeypatch, num_batches, num_passes=0):
     monkeypatch.setattr(approximations, "fwd_bwd_hessian_factory", crashing_factory)
 
 
-@pytest.mark.parametrize("method", ["kfac", "tkfac", "shampoo"])
+@pytest.mark.parametrize("method", ["kfac", "tkfac", "shampoo", "mac"])
 def test_resumed_covariances_match_uninterrupted(tmp_path, model, monkeypatch, method):
     model = model.to(get_device(0))
     # Labels are sampled, so this also checks the RNG state is restored.

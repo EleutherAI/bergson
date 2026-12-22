@@ -977,8 +977,9 @@ class ApproxUnrollingConfig(Serializable):
 class HessianConfig(Serializable):
     """Config for reducing the gradients."""
 
-    method: Literal["kfac", "tkfac", "shampoo", "autocorrelation"]
-    """Method for approximating the Hessian."""
+    method: Literal["kfac", "tkfac", "shampoo", "mac", "autocorrelation"]
+    """Method for approximating the Hessian. ``mac`` is K-FAC with the gradient
+    covariance replaced by the identity, fitted with forward passes only."""
 
     ev_correction: bool = False
     """Whether to additionally compute eigenvalue correction."""
