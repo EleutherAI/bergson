@@ -14,8 +14,9 @@ docs and ``diff``; the LDS is the mean over queries, with a 95% CI from a 10k
 bootstrap over subsets. ``--sign grad`` (default) negates influence-style
 scores, where higher means more helpful (EK-FAC, TrackStar), so that the sum is
 loss-signed like MAGIC's ``score_sum``; SOURCE (approxunrolling) scores are
-already loss-signed, use ``--sign loss``. The ``--validation`` form scores the
-bank's own MAGIC ``score_sum`` column.
+already loss-signed, use ``--sign loss``. A per-token store is summed over
+each chunk's rows first. The ``--validation`` form scores the bank's own MAGIC
+``score_sum`` column.
 """
 
 import argparse
@@ -36,7 +37,11 @@ def load_scores(scores_dir: Path) -> np.ndarray:
     n_q = info["num_scores"]
     for q in range(n_q):
         assert raw[f"written_{q}"].all(), f"query {q} has unwritten scores"
-    return np.stack([raw[f"score_{q}"] for q in range(n_q)], axis=1)
+    scores = np.stack([raw[f"score_{q}"] for q in range(n_q)], axis=1)
+    if info.get("attribute_tokens"):
+        offsets = np.load(scores_dir / "offsets.npy")
+        scores = np.add.reduceat(scores.astype(np.float64), offsets[:-1], axis=0)
+    return scores
 
 
 def lds(sums: np.ndarray, diffs: np.ndarray, n_boot: int, seed: int) -> dict:
