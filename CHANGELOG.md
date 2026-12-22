@@ -1,6 +1,15 @@
 # CHANGELOG
 
 
+## v2.11.2 (2026-12-22)
+
+### Bug Fixes
+
+- Match the dense Attributor scores when FAISS is used with a Hessian
+  ([#632](https://github.com/EleutherAI/bergson/pull/632),
+  [`a8cb7c1`](https://github.com/EleutherAI/bergson/commit/a8cb7c164586ddc1c0b4018aff08f494ca6bba97))
+
+
 ## v2.11.1 (2026-12-06)
 
 ### Bug Fixes
