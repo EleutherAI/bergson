@@ -223,13 +223,16 @@ def setup_model_and_peft(
         with torch.device("meta"):
             model = AutoModelForCausalLM.from_config(config, dtype=dtype)
     else:
+        # Hub kernels, which recent transformers enables whenever `kernels` is
+        # installed, have no double backward, so MAGIC and Hessian-vector
+        # products would silently drop e.g. GPT-2's GELU curvature.
         model = AutoModelForCausalLM.from_pretrained(
             base_model_path,
             device_map=device_map,
             quantization_config=quantization_config,
             dtype=dtype,
             revision=cfg.revision,
-            **model_kwargs,
+            **{"use_kernels": False, **model_kwargs},
         )
     apply_logit_scale(model, getattr(cfg, "logit_scale", 1.0))
     loss_reduction = getattr(cfg, "loss_reduction", "mean")
