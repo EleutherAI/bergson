@@ -427,19 +427,14 @@ def save_second_moments_as_optimizer_pt(
     The mapping is done **by name**, not by position, because torchopt stores
     ``nu`` as a flat list in optree's sorted-key order of the params dict passed
     to ``optimizer.init`` -- which is neither insertion order nor
-    ``named_parameters()`` order, and differs in length from the deduplicated
-    ``named_parameters()`` when weights are tied (e.g. GPT-2 ``lm_head``/``wte``).
+    ``named_parameters()`` order.
     Zipping the wrong orders is the classic module-name mismatch, so we align
     strictly by name and assert per-tensor shape agreement.
 
     Returns the number of weight second moments written.
     """
-    # Must mirror Trainer.initialize: name-keyed, duplicates kept, trainable only.
-    params = {
-        k: v
-        for k, v in model.named_parameters(remove_duplicate=False)
-        if v.requires_grad
-    }
+    # Must mirror Trainer.initialize: name-keyed, tied params once, trainable only.
+    params = {k: v for k, v in model.named_parameters() if v.requires_grad}
     # optree flattens a dict by sorted keys; torchopt's nu list follows that.
     ordered_names = sorted(params)
 
