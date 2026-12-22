@@ -23,11 +23,11 @@ class _MatchTangentDtype(torch.autograd.Function):
         ctx.dtype = output.dtype
 
     @staticmethod
-    def jvp(ctx, tangent: Tensor) -> Tensor:
+    def jvp(ctx, tangent: Tensor) -> Tensor:  # type: ignore[override]
         return tangent.to(ctx.dtype)
 
     @staticmethod
-    def backward(ctx, grad: Tensor) -> Tensor:
+    def backward(ctx, grad: Tensor) -> Tensor:  # type: ignore[override]
         return grad
 
 
