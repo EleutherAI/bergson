@@ -53,10 +53,11 @@ def test_steps_follow_training_order_not_document_order(tmp_path):
     assert np.isnan(level[0])
     np.testing.assert_allclose(level[1:], [1.0, 2.0, 3.0], atol=1e-9)
 
-    out = plot_score_trajectory(
-        scores, stream, batch_size, tmp_path / "score_vs_step.png"
-    )
-    assert out is not None and out.stat().st_size > 0
+    for lrs in (None, [1e-4, 2e-4, 1e-4, 5e-5]):
+        out = plot_score_trajectory(
+            scores, stream, batch_size, tmp_path / "score_vs_step.png", lrs=lrs
+        )
+        assert out is not None and out.stat().st_size > 0
 
 
 def test_padding_and_packed_rows():
@@ -136,6 +137,10 @@ def test_per_epoch_scores_sum_to_document_scores(tmp_path, aggregation):
         atol=1e-6,
         rtol=1e-5,
     )
+
+    # A summed score mixes epochs, so only the per-epoch run is plotted.
+    assert not (tmp_path / "doc" / "score_vs_step.png").exists()
+    assert (tmp_path / "epoch" / "score_vs_step.png").stat().st_size > 0
 
     # 14 passes, padded to 16, in batches of 4: row r trained at step r // 4.
     steps = np.load(tmp_path / "epoch" / "epoch_scores" / "steps.npy")

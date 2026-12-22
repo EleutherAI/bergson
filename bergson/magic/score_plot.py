@@ -1,6 +1,7 @@
 """Plot the magnitude of MAGIC attribution scores against training step."""
 
 import warnings
+from collections.abc import Sequence
 from pathlib import Path
 
 import numpy as np
@@ -63,15 +64,14 @@ def plot_score_trajectory(
     *,
     id_column: str = "doc_ids",
     num_epochs: int = 1,
-    summed_epochs: bool = False,
+    lrs: Sequence[float] | None = None,
 ) -> Path | None:
     """Write the per-step score level to ``out``, or return None if it can't be.
 
     ``dataset`` is the training stream the run consumed, so each step is
-    matched to the score rows it trained on. With ``summed_epochs`` a score
-    row holds the sum of a document's passes over all ``num_epochs`` epochs,
-    so each step's level mixes in the document's other epochs; the plot says
-    so.
+    matched to the score rows it trained on. Each score row must belong to one
+    step: per-epoch scores, or any scores of a one-epoch run. ``lrs``, the
+    learning rate of each step, is drawn in a panel below.
 
     The scores are already saved by the time this runs, so a missing matplotlib
     or a failed plot must not take the run down with it.
@@ -84,23 +84,28 @@ def plot_score_trajectory(
         if not np.isfinite(level).any():
             return None
 
-        fig = Figure(figsize=(9, 4))
-        ax = fig.subplots()
+        fig = Figure(figsize=(9, 5.5 if lrs is not None else 4))
+        if lrs is not None:
+            ax, lr_ax = fig.subplots(
+                2, 1, sharex=True, gridspec_kw={"height_ratios": [3, 1]}
+            )
+        else:
+            ax, lr_ax = fig.subplots(), None
         ax.scatter(np.arange(len(level)), level, s=4)
+        ax.set_ylabel("median log10|score|")
+
         # Epochs are concatenated before padding, so each spans len/epochs rows.
         steps_per_epoch = len(dataset) / max(num_epochs, 1) / batch_size
-        for epoch in range(1, num_epochs):
-            ax.axvline(epoch * steps_per_epoch, color="0.6", lw=0.8, ls="--")
-        ax.set_xlabel("training step")
-        ax.set_ylabel("median log10|score|")
-        if summed_epochs and num_epochs > 1:
-            ax.set_title(
-                f"Each document's score sums its {num_epochs} epochs; "
-                "per_epoch_scores gives one per epoch",
-                fontsize=9,
-                loc="left",
-            )
-        ax.grid(alpha=0.15)
+        for a in (ax, lr_ax):
+            if a is None:
+                continue
+            for epoch in range(1, num_epochs):
+                a.axvline(epoch * steps_per_epoch, color="0.6", lw=0.8, ls="--")
+            a.grid(alpha=0.15)
+        if lr_ax is not None:
+            lr_ax.plot(np.arange(len(lrs)), lrs, lw=1.5)
+            lr_ax.set_ylabel("learning rate")
+        (lr_ax or ax).set_xlabel("training step")
         fig.tight_layout()
         fig.savefig(out, dpi=120)
         return out

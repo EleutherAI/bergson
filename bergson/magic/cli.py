@@ -458,6 +458,7 @@ def save_scores_and_plot(
     train_dataset: Dataset,
     padding: Padding,
     per_token: bool,
+    lrs: list[float],
 ) -> tuple[str, torch.Tensor]:
     """Write the score store and ``score_vs_step.png``; return the store's path
     and the per-document scores.
@@ -482,15 +483,22 @@ def save_scores_and_plot(
     score_path = save_magic_scores(
         run_cfg.run_path, scores, train_dataset, padding, per_token
     )
-    plot_score_trajectory(
-        plot_scores.float().numpy(),
-        train_dataset,
-        run_cfg.batch_size,
-        Path(run_cfg.run_path) / "score_vs_step.png",
-        id_column="example_ids" if per_token else "doc_ids",
-        num_epochs=num_epochs,
-        summed_epochs=not run_cfg.per_epoch_scores,
-    )
+    # A summed score mixes a document's epochs, so it can't be placed at one step.
+    if num_epochs > 1 and not run_cfg.per_epoch_scores:
+        print(
+            "Skipping score_vs_step.png: each document's score sums its "
+            f"{num_epochs} epochs. Set per_epoch_scores to plot one score per step."
+        )
+    else:
+        plot_score_trajectory(
+            plot_scores.float().numpy(),
+            train_dataset,
+            run_cfg.batch_size,
+            Path(run_cfg.run_path) / "score_vs_step.png",
+            id_column="example_ids" if per_token else "doc_ids",
+            num_epochs=num_epochs,
+            lrs=lrs,
+        )
     return score_path, scores
 
 
@@ -730,7 +738,12 @@ def worker(
             print(f"Baseline loss: {baseline}")
             print(f"Score summary: {describe(scores.flatten())}")
             score_path, scores = save_scores_and_plot(
-                run_cfg, scores, train_dataset, padding, bool(per_token)
+                run_cfg,
+                scores,
+                train_dataset,
+                padding,
+                bool(per_token),
+                [float(schedule(step)) for step in range(len(stream))],
             )
     elif not score_path:
         # Sanity check
@@ -779,7 +792,12 @@ def worker(
             print(f"Score summary: {summ}")
 
             score_path, scores = save_scores_and_plot(
-                run_cfg, scores, train_dataset, padding, bool(per_token)
+                run_cfg,
+                scores,
+                train_dataset,
+                padding,
+                bool(per_token),
+                [float(schedule(step)) for step in range(len(stream))],
             )
     else:
         scores, multi_query = load_scores_loss_signed(score_path)
