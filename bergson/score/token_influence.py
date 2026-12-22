@@ -1,53 +1,15 @@
 from collections.abc import Iterator
 
 import torch
-import torch.nn.functional as F
 from peft import PeftModel
 from torch import Tensor
 from torch.func import functional_call, grad, jvp
-from torch.overrides import TorchFunctionMode
 from transformers import PreTrainedModel
 
 from bergson.collector.collector import token_losses
 from bergson.config.config import IndexConfig, PreprocessConfig
 from bergson.gradients import LayerAdapter
-
-
-class _MatchTangentDtype(torch.autograd.Function):
-    """Return the input unchanged, casting its ``jvp`` tangent to its dtype."""
-
-    @staticmethod
-    def forward(x: Tensor) -> Tensor:
-        return x.view_as(x)
-
-    @staticmethod
-    def setup_context(ctx, inputs, output):
-        ctx.dtype = output.dtype
-
-    @staticmethod
-    def jvp(ctx, tangent: Tensor) -> Tensor:  # type: ignore[override]
-        return tangent.to(ctx.dtype)
-
-    @staticmethod
-    def backward(ctx, grad: Tensor) -> Tensor:  # type: ignore[override]
-        return grad
-
-
-class _NormTangentDtype(TorchFunctionMode):
-    """Keep the ``jvp`` tangent of layer and RMS norms in the input dtype.
-
-    On CUDA, the forward-mode derivative of ``layer_norm`` and ``rms_norm`` is
-    float32 for fp16 and bf16 inputs (pytorch/pytorch#207119), and the next
-    linear layer then fails on mismatched dtypes.
-    """
-
-    norms = {F.layer_norm, F.rms_norm, torch.layer_norm, torch.rms_norm}
-
-    def __torch_function__(self, func, types, args=(), kwargs=None):
-        out = func(*args, **(kwargs or {}))
-        if func in self.norms and isinstance(out, Tensor):
-            out = _MatchTangentDtype.apply(out)
-        return out
+from bergson.utils.forward_ad import NormTangentDtype
 
 
 def check_token_influence_supported(
@@ -207,7 +169,7 @@ def output_token_influence(
 
     scores = []
     doc_losses = weights.new_zeros(len(weights))
-    with torch.no_grad(), _NormTangentDtype():
+    with torch.no_grad(), NormTangentDtype():
         for moved, direction in query_moves(model, directions):
             result = jvp(losses, (moved,), (direction,))
             scores.append(result[1].float() * weights)
@@ -256,7 +218,7 @@ def input_slope(
     # Differentiating the forward-mode pass instead is wrong through
     # F.layer_norm. torch.func.grad differentiates inside no_grad, which keeps
     # the scores off the autograd graph of the unmoved parameters.
-    with torch.no_grad(), _NormTangentDtype():
+    with torch.no_grad(), NormTangentDtype():
         for moved, direction in query_moves(model, directions):
             result = jvp(
                 lambda m: grad(loss, has_aux=True)(scale, m), (moved,), (direction,)

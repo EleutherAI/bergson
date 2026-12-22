@@ -27,11 +27,8 @@ from transformers.modeling_utils import ALL_ATTENTION_FUNCTIONS
 
 from bergson.collector.collector import token_losses
 from bergson.config.config import IndexConfig
-from bergson.score.token_influence import (
-    _NormTangentDtype,
-    loss_weights,
-    query_moves,
-)
+from bergson.score.token_influence import loss_weights, query_moves
+from bergson.utils.forward_ad import NormTangentDtype
 
 ATTENTION = "bergson_input_influence"
 
@@ -464,7 +461,7 @@ def input_token_influence(
     lengths = torch.where(y != -100, positions + 1, 0).amax(dim=1)
     scores = torch.zeros(*x.shape, directions[0][0].shape[1], device=x.device)
     doc_losses = weights.new_zeros(len(x))
-    with torch.no_grad(), _NormTangentDtype():
+    with torch.no_grad(), NormTangentDtype():
         for q, (moved, direction) in enumerate(query_moves(model, directions)):
             for i, T in enumerate(lengths.tolist()):
                 if T < 2:

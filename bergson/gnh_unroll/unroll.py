@@ -28,6 +28,7 @@ from ..data import sorted_checkpoints
 from ..magic.data_stream import DataStream
 from ..magic.grad_accum import loss_denom
 from ..magic.trainer import Trainer, TrainerState
+from ..utils.forward_ad import NormTangentDtype
 
 
 def unrolled_names(model: nn.Module, params: dict[str, Tensor]) -> list[str]:
@@ -127,7 +128,12 @@ def _gauss_newton_and_scores(
             outputs = functional_call(model, tensors, (), kwargs, tie_weights=False)
             return outputs.logits[:, :-1]
 
-        jv = vmap(lambda *t: jvp(logits_of, primals, t)[1])(*z)
+        def jv_of(*t):
+            t = tuple(tt.to(p.dtype) for tt, p in zip(t, primals))
+            return jvp(logits_of, primals, t)[1]
+
+        with NormTangentDtype():
+            jv = vmap(jv_of)(*z)
         vjp_out = vjp(logits_of, *primals)
         logits, vjp_fn = vjp_out[0], vjp_out[1]
 

@@ -23,6 +23,7 @@ from bergson.data import column_offsets, load_gradients, pad_and_tensor
 from bergson.distributed import init_dist
 from bergson.gradients import LayerAdapter
 from bergson.hessians.preconditioner import FactoredPreconditioner
+from bergson.utils.forward_ad import NormTangentDtype
 from bergson.utils.logger import get_logger
 from bergson.utils.utils import get_device, numpy_to_tensor
 from bergson.utils.worker_utils import setup_data_pipeline, setup_model_and_peft
@@ -152,7 +153,12 @@ class GaussNewtonProduct:
         # FSDP's hooks take no tangents in a forward that records a graph, so
         # under FSDP the JVP's forward records none and a second forward does
         grad_mode = torch.no_grad() if self.fsdp else nullcontext()
-        with fwAD.dual_level(), grad_mode, self._forward_params(tangents) as params:
+        with (
+            fwAD.dual_level(),
+            grad_mode,
+            NormTangentDtype(),
+            self._forward_params(tangents) as params,
+        ):
             out = self.model(x).logits[:, :-1]
             logits, jvp = fwAD.unpack_dual(out)
             assert jvp is not None
