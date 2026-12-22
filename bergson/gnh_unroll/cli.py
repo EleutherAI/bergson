@@ -360,11 +360,14 @@ def worker(
             padding,
             run_cfg.attribute_tokens,
         )
-        if not run_cfg.attribute_tokens:
+        # A summed score mixes a document's epochs, so it can't be placed at one step.
+        if not run_cfg.attribute_tokens and max(1, run_cfg.num_epochs) == 1:
             plot_score_trajectory(
                 scores.float().numpy(),
+                train_dataset,
                 run_cfg.batch_size,
                 Path(run_cfg.run_path) / "score_vs_step.png",
+                lrs=[float(schedule(step)) for step in range(len(stream))],
             )
 
 
