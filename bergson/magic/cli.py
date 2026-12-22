@@ -452,23 +452,19 @@ def shuffled_epochs(
     return concatenate_datasets(epochs)
 
 
-def save_scores_and_plot(
+def save_scores(
     run_cfg: "MagicConfig",
     scores: torch.Tensor,
     train_dataset: Dataset,
     padding: Padding,
     per_token: bool,
-    lrs: list[float],
 ) -> tuple[str, torch.Tensor]:
-    """Write the score store and ``score_vs_step.png``; return the store's path
-    and the per-document scores.
+    """Write the score store; return its path and the per-document scores.
 
     With ``per_epoch_scores`` the rows of ``scores`` are ``epoch *
     num_train_docs + doc_id``: they go to ``epoch_scores/`` with the step each
     row was trained at, and their sum over epochs to ``scores/``.
     """
-    num_epochs = max(1, run_cfg.num_epochs)
-    plot_scores = scores
     if run_cfg.per_epoch_scores:
         epoch_path = Path(run_cfg.run_path) / "epoch_scores"
         arr = scores.float().numpy()
@@ -478,28 +474,40 @@ def save_scores_and_plot(
         )
         np.save(epoch_path / "steps.npy", first_step_of_rows(step_rows, len(scores)))
         print(f"Saved per-epoch attribution scores to {epoch_path}")
+        num_epochs = max(1, run_cfg.num_epochs)
         scores = scores.reshape(num_epochs, -1, *scores.shape[1:]).sum(0)
 
     score_path = save_magic_scores(
         run_cfg.run_path, scores, train_dataset, padding, per_token
     )
+    return score_path, scores
+
+
+def plot_scores(
+    run_cfg: "MagicConfig",
+    scores: torch.Tensor,
+    train_dataset: Dataset,
+    per_token: bool,
+    lrs: list[float],
+) -> None:
+    """Write ``score_vs_step.png`` from the scores before ``save_scores`` sums them."""
+    num_epochs = max(1, run_cfg.num_epochs)
     # A summed score mixes a document's epochs, so it can't be placed at one step.
     if num_epochs > 1 and not run_cfg.per_epoch_scores:
         print(
             "Skipping score_vs_step.png: each document's score sums its "
             f"{num_epochs} epochs. Set per_epoch_scores to plot one score per step."
         )
-    else:
-        plot_score_trajectory(
-            plot_scores.float().numpy(),
-            train_dataset,
-            run_cfg.batch_size,
-            Path(run_cfg.run_path) / "score_vs_step.png",
-            id_column="example_ids" if per_token else "doc_ids",
-            num_epochs=num_epochs,
-            lrs=lrs,
-        )
-    return score_path, scores
+        return
+    plot_score_trajectory(
+        scores.float().numpy(),
+        train_dataset,
+        run_cfg.batch_size,
+        Path(run_cfg.run_path) / "score_vs_step.png",
+        id_column="example_ids" if per_token else "doc_ids",
+        num_epochs=num_epochs,
+        lrs=lrs,
+    )
 
 
 def worker(
@@ -737,14 +745,17 @@ def worker(
         if global_rank == 0:
             print(f"Baseline loss: {baseline}")
             print(f"Score summary: {describe(scores.flatten())}")
-            score_path, scores = save_scores_and_plot(
+            score_path, doc_scores = save_scores(
+                run_cfg, scores, train_dataset, padding, bool(per_token)
+            )
+            plot_scores(
                 run_cfg,
                 scores,
                 train_dataset,
-                padding,
                 bool(per_token),
                 [float(schedule(step)) for step in range(len(stream))],
             )
+            scores = doc_scores
     elif not score_path:
         # Sanity check
         if not isinstance(run_cfg, MagicConfig):
@@ -791,14 +802,17 @@ def worker(
             summ = describe(scores.flatten())
             print(f"Score summary: {summ}")
 
-            score_path, scores = save_scores_and_plot(
+            score_path, doc_scores = save_scores(
+                run_cfg, scores, train_dataset, padding, bool(per_token)
+            )
+            plot_scores(
                 run_cfg,
                 scores,
                 train_dataset,
-                padding,
                 bool(per_token),
                 [float(schedule(step)) for step in range(len(stream))],
             )
+            scores = doc_scores
     else:
         scores, multi_query = load_scores_loss_signed(score_path)
 

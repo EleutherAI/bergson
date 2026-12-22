@@ -68,11 +68,8 @@ After a run completes, ``run_cfg.run_path`` contains:
 * ``score_vs_step.png`` — if matplotlib is installed (``pip install
   'bergson[plot]'``) the median ``log10|score|`` of the documents each
   optimizer step trained on, against training step, for assessing run
-  stability. Scores are stored by document id, not in training order, so each
-  step is matched to its documents through the shuffled training stream. In a
-  run of several epochs a document's score sums all its epochs, so it counts
-  towards one step per epoch; with ``per_epoch_scores`` each point holds only
-  that step's passes.
+  stability. Document scores are summed over epochs unless
+  ``--per_epoch_scores`` is set.
 
 * ``epoch_scores/`` — written with ``per_epoch_scores: true``. Each epoch's
   pass over a document gets its own score: row ``epoch * num_train_docs +
