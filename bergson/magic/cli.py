@@ -196,10 +196,11 @@ def compute_per_query_magic_scores(
     ``[num_train_docs, seq_len, num_query_docs]`` when attributing tokens.
 
     The backward is linear in the cotangent, so this is exact; the forward runs
-    once and every query reuses its checkpoints (``cleanup=False``). Per-query
-    scores are written incrementally to ``<run_path>/per_query/q{i}.pt``. The
-    final state is restored before each query so the next query can
-    backpropagate through the same trajectory.
+    once and every query reuses its checkpoints (``cleanup=False``).
+    ``queries_per_backward`` queries go down the trajectory together, sharing
+    each replayed step. Per-query scores are written incrementally to
+    ``<run_path>/per_query/q{i}.pt``. The final state is restored before each
+    query so the next query can backpropagate through the same trajectory.
     """
     main = global_rank == 0
     device = stream.weights.device
@@ -234,55 +235,76 @@ def compute_per_query_magic_scores(
                 f"missing from {ckpts_path} (e.g. {missing[:3]}); exiting."
             )
 
-    per_query = []
+    per_query: dict[int, torch.Tensor] = {}
+    todo = []
     for qi in range(num_query_docs):
         qpath = os.path.join(scores_dir, f"q{qi}.pt")
         if os.path.exists(qpath):  # resume: already scored
-            per_query.append(torch.load(qpath, map_location="cpu"))
-            continue
+            per_query[qi] = torch.load(qpath, map_location="cpu")
+        else:
+            todo.append(qi)
 
-        # Restore the final trained state (the backward walks it back down the
-        # trajectory). detach_ first: the previous iteration left params
-        # requiring grad, and copy_ is an in-place write a leaf-requiring-grad
-        # forbids. Free the GPU copy so states don't accumulate across queries.
-        fwd_state.detach_()
-        restored = final_state.to(device)
-        fwd_state.copy_(restored)
-        del restored
+    group_size = run_cfg.queries_per_backward
+    for start in range(0, len(todo), group_size):
+        group = todo[start : start + group_size]
+        bwd_states = []
+        for qi in group:
+            # Restore the final trained state (the backward walks it back down
+            # the trajectory). detach_ first: the previous iteration left params
+            # requiring grad, and copy_ is an in-place write a
+            # leaf-requiring-grad forbids. Free the GPU copy so states don't
+            # accumulate across queries.
+            fwd_state.detach_()
+            restored = final_state.to(device)
+            fwd_state.copy_(restored)
+            del restored
 
-        # A one-document stream indexes its weights by row, not by doc id.
-        # One row per rank; more rows are zero-weight padding.
-        one = query_dataset.select([qi])
-        if "doc_ids" in one.column_names:
-            one = one.remove_columns("doc_ids")
-        one, n_one, one_padding = pad_dataset_to_batch_size(
-            one, world_size, 1, f"Query {qi}", global_rank
-        )
-        qstream = DataStream(
-            one,
-            world_size,
-            device=device,
-            input_key=run_cfg.query.prompt_column,
-            weight_shape=(n_one,),
-        )
-        one_padding.zero_weights(qstream.weights.data)
-        assert_ckpts_exist()
-        qgrads, _ = compute_query_gradients(
-            fwd_state, model, qstream, "mean", run_cfg.fsdp, run_cfg.grad_accum_steps
-        )
+            # A one-document stream indexes its weights by row, not by doc id.
+            # One row per rank; more rows are zero-weight padding.
+            one = query_dataset.select([qi])
+            if "doc_ids" in one.column_names:
+                one = one.remove_columns("doc_ids")
+            one, n_one, one_padding = pad_dataset_to_batch_size(
+                one, world_size, 1, f"Query {qi}", global_rank
+            )
+            qstream = DataStream(
+                one,
+                world_size,
+                device=device,
+                input_key=run_cfg.query.prompt_column,
+                weight_shape=(n_one,),
+            )
+            one_padding.zero_weights(qstream.weights.data)
+            assert_ckpts_exist()
+            qgrads, _ = compute_query_gradients(
+                fwd_state,
+                model,
+                qstream,
+                "mean",
+                run_cfg.fsdp,
+                run_cfg.grad_accum_steps,
+            )
+            bwd_states.append(
+                BackwardState(
+                    qgrads,
+                    [g.clone() for g in opt_grads_zero],
+                    torch.zeros_like(stream.weights),
+                )
+            )
+            del qgrads, qstream, one
 
         fwd_state.detach_()  # clear requires_grad set by the activation above
         stream.requires_grad = True
         stream.weights.grad = None
-        bwd_state = BackwardState(
-            qgrads,
-            [g.clone() for g in opt_grads_zero],
-            torch.zeros_like(stream.weights),
+        state_prefix = (
+            f"backward_q{group[0]}"
+            if len(group) == 1
+            else f"backward_q{group[0]}-{group[-1]}"
         )
-        bwd_state = trainer.backward(
+        bwd_states = trainer.backward(
             ckpts_path,
             stream,
-            bwd_state,
+            bwd_states,
             fwd_state,
             cleanup=False,  # reuse the forward's checkpoints for every query
             debug=run_cfg.debug,
@@ -294,20 +316,22 @@ def compute_per_query_magic_scores(
             max_grad_norm=run_cfg.max_grad_norm,
             grad_accum_steps=run_cfg.grad_accum_steps,
             double_backward_batch_size=run_cfg.double_backward_batch_size,
-            state_prefix=f"backward_q{qi}",
+            state_prefix=state_prefix,
         )
-        if world_size > 1:
-            dist.all_reduce(bwd_state.weight_grads, op=dist.ReduceOp.SUM)
+        for qi, bwd_state in zip(group, bwd_states):
+            if world_size > 1:
+                dist.all_reduce(bwd_state.weight_grads, op=dist.ReduceOp.SUM)
 
-        s = padding.trim(bwd_state.weight_grads.detach().cpu())
-        if main:
-            # Atomic write
-            torch.save(s, qpath + ".tmp")
-            os.replace(qpath + ".tmp", qpath)
-        per_query.append(s)
+            s = padding.trim(bwd_state.weight_grads.detach().cpu())
+            if main:
+                # Atomic write
+                qpath = os.path.join(scores_dir, f"q{qi}.pt")
+                torch.save(s, qpath + ".tmp")
+                os.replace(qpath + ".tmp", qpath)
+            per_query[qi] = s
 
         # Free per-query state and any temp checkpoints the backward wrote.
-        del bwd_state, qgrads, qstream, one
+        del bwd_states
         gc.collect()
         if torch.cuda.is_available():
             torch.cuda.synchronize()
@@ -316,7 +340,7 @@ def compute_per_query_magic_scores(
                 fp = os.path.join(ckpts_path, name)
                 shutil.rmtree(fp) if os.path.isdir(fp) else os.remove(fp)
         if main:
-            print(f"[per-query MAGIC] scored query {qi + 1}/{num_query_docs}")
+            print(f"[per-query MAGIC] scored {len(per_query)}/{num_query_docs} queries")
 
     # The last backward walked fwd_state down the trajectory; validate_scores
     # needs the trained state for the multi-query baseline.
@@ -325,7 +349,7 @@ def compute_per_query_magic_scores(
     fwd_state.copy_(restored)
     del restored
 
-    return torch.stack(per_query, dim=-1)
+    return torch.stack([per_query[qi] for qi in range(num_query_docs)], dim=-1)
 
 
 def scores_are_per_token(score_path: str) -> bool:
