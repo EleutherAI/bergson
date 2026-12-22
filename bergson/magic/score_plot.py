@@ -29,15 +29,6 @@ def score_rows_by_step(
     return out
 
 
-def first_step_of_rows(step_rows: list[np.ndarray], num_score_rows: int) -> np.ndarray:
-    """The first step at which each score row was trained on, or -1 if never."""
-    first = np.full(num_score_rows, -1, dtype=np.int64)
-    for step, rows in enumerate(step_rows):
-        rows = rows[first[rows] < 0]
-        first[rows] = step
-    return first
-
-
 def per_step_level(scores: np.ndarray, step_rows: list[np.ndarray]) -> np.ndarray:
     """Return the median ``log10|score|`` of the rows each step trained on.
 
@@ -102,7 +93,7 @@ def plot_score_trajectory(
             for epoch in range(1, num_epochs):
                 a.axvline(epoch * steps_per_epoch, color="0.6", lw=0.8, ls="--")
             a.grid(alpha=0.15)
-        if lr_ax is not None:
+        if lr_ax is not None and lrs is not None:
             lr_ax.plot(np.arange(len(lrs)), lrs, lw=1.5)
             lr_ax.set_ylabel("learning rate")
         (lr_ax or ax).set_xlabel("training step")

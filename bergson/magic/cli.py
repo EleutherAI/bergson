@@ -61,7 +61,6 @@ from .data_stream import (
 from .fsdp import full_state_dict
 from .grad_accum import accumulate_grads
 from .score_plot import (
-    first_step_of_rows,
     plot_score_trajectory,
     score_rows_by_step,
 )
@@ -422,11 +421,6 @@ def attach_example_ids(dataset: Dataset) -> Dataset:
     return dataset.add_column("example_ids", list(range(len(dataset))))
 
 
-def shift_doc_ids(batch: dict, offset: int) -> dict:
-    """Add ``offset`` to every doc id in ``batch``."""
-    return {"doc_ids": [[d + offset for d in row] for row in batch["doc_ids"]]}
-
-
 def shuffled_epochs(
     dataset: Dataset, seed: int, num_epochs: int, epoch_doc_offset: int = 0
 ) -> Dataset:
@@ -443,7 +437,9 @@ def shuffled_epochs(
         shuffled = dataset.shuffle(seed=seed + epoch)
         if epoch_doc_offset and epoch:
             shuffled = shuffled.map(
-                shift_doc_ids,
+                lambda batch, offset: {
+                    "doc_ids": [[d + offset for d in row] for row in batch["doc_ids"]]
+                },
                 batched=True,
                 fn_kwargs={"offset": epoch * epoch_doc_offset},
                 desc=f"Numbering epoch {epoch} doc_ids",
@@ -472,7 +468,11 @@ def save_scores(
         step_rows = score_rows_by_step(
             train_dataset, run_cfg.batch_size, len(scores), "doc_ids"
         )
-        np.save(epoch_path / "steps.npy", first_step_of_rows(step_rows, len(scores)))
+        # The first step at which each row was trained on, or -1 if never.
+        first = np.full(len(scores), -1, dtype=np.int64)
+        for step, rows in enumerate(step_rows):
+            first[rows[first[rows] < 0]] = step
+        np.save(epoch_path / "steps.npy", first)
         print(f"Saved per-epoch attribution scores to {epoch_path}")
         num_epochs = max(1, run_cfg.num_epochs)
         scores = scores.reshape(num_epochs, -1, *scores.shape[1:]).sum(0)

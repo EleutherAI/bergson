@@ -12,7 +12,6 @@ from bergson.data import load_scores_loss_signed
 from bergson.magic.cli import attach_doc_ids_if_missing, shuffled_epochs, worker
 from bergson.magic.config import MagicConfig
 from bergson.magic.score_plot import (
-    first_step_of_rows,
     per_step_level,
     plot_score_trajectory,
     score_rows_by_step,
@@ -68,7 +67,6 @@ def test_padding_and_packed_rows():
     )
     step_rows = score_rows_by_step(stream, 2, 4, "doc_ids")
     assert [r.tolist() for r in step_rows] == [[0, 1, 2], [3]]
-    np.testing.assert_array_equal(first_step_of_rows(step_rows, 5), [0, 0, 0, 1, -1])
 
 
 def test_per_epoch_doc_ids_number_each_pass():
