@@ -4,33 +4,74 @@ import warnings
 from pathlib import Path
 
 import numpy as np
+from datasets import Dataset
 
 
-def per_step_level(scores: np.ndarray, batch_size: int) -> np.ndarray:
-    """Return the median ``log10|score|`` of each optimizer step.
+def score_rows_by_step(
+    dataset: Dataset, batch_size: int, num_score_rows: int, id_column: str
+) -> list[np.ndarray]:
+    """Return, for each optimizer step, the score rows that step trained on.
 
-    A run consumes the shuffled training documents ``batch_size`` at a time, so
-    rows ``[s * batch_size, (s + 1) * batch_size)`` are the batch step ``s``
-    trained on. Trailing axes (token position, query) are pooled into the step,
-    a trailing partial step is dropped, and a step with no finite nonzero score
-    comes back NaN.
+    ``dataset`` is the training stream in the order the run consumed it
+    (shuffled epochs, then any padding), ``batch_size`` rows a step. A score
+    row is named by ``id_column``: ``doc_ids`` for per-document scores, which
+    are stored in document order rather than training order, and
+    ``example_ids`` for per-token ones. Ids at or past ``num_score_rows`` are
+    padding and are dropped. A trailing partial step is dropped.
+    """
+    ids = dataset.select_columns([id_column])
+    out = []
+    for step in range(len(dataset) // batch_size):
+        rows = ids[step * batch_size : (step + 1) * batch_size][id_column]
+        flat = np.unique(np.concatenate([np.ravel(r) for r in rows]).astype(np.int64))
+        out.append(flat[flat < num_score_rows])
+    return out
+
+
+def first_step_of_rows(step_rows: list[np.ndarray], num_score_rows: int) -> np.ndarray:
+    """The first step at which each score row was trained on, or -1 if never."""
+    first = np.full(num_score_rows, -1, dtype=np.int64)
+    for step, rows in enumerate(step_rows):
+        rows = rows[first[rows] < 0]
+        first[rows] = step
+    return first
+
+
+def per_step_level(scores: np.ndarray, step_rows: list[np.ndarray]) -> np.ndarray:
+    """Return the median ``log10|score|`` of the rows each step trained on.
+
+    ``step_rows[s]`` are the score rows of step ``s`` (see
+    :func:`score_rows_by_step`). Trailing axes (token position, query) are
+    pooled into the step, and a step with no finite nonzero score comes back
+    NaN.
     """
     a = np.abs(np.asarray(scores, dtype=np.float64))
-    num_steps = a.shape[0] // batch_size
-    a = a[: num_steps * batch_size].reshape(num_steps, -1)
-
-    with np.errstate(all="ignore"), warnings.catch_warnings():
-        # A step with no score at all is expected, not an error.
-        warnings.simplefilter("ignore", RuntimeWarning)
-        return np.nanmedian(
-            np.where(np.isfinite(a) & (a > 0), np.log10(a), np.nan), axis=1
-        )
+    level = np.full(len(step_rows), np.nan)
+    for step, rows in enumerate(step_rows):
+        x = a[rows].ravel()
+        x = x[np.isfinite(x) & (x > 0)]
+        if x.size:
+            level[step] = np.median(np.log10(x))
+    return level
 
 
 def plot_score_trajectory(
-    scores: np.ndarray, batch_size: int, out: Path
+    scores: np.ndarray,
+    dataset: Dataset,
+    batch_size: int,
+    out: Path,
+    *,
+    id_column: str = "doc_ids",
+    num_epochs: int = 1,
+    summed_epochs: bool = False,
 ) -> Path | None:
     """Write the per-step score level to ``out``, or return None if it can't be.
+
+    ``dataset`` is the training stream the run consumed, so each step is
+    matched to the score rows it trained on. With ``summed_epochs`` a score
+    row holds the sum of a document's passes over all ``num_epochs`` epochs,
+    so each step's level mixes in the document's other epochs; the plot says
+    so.
 
     The scores are already saved by the time this runs, so a missing matplotlib
     or a failed plot must not take the run down with it.
@@ -38,15 +79,27 @@ def plot_score_trajectory(
     try:
         from matplotlib.figure import Figure
 
-        level = per_step_level(scores, batch_size)
+        step_rows = score_rows_by_step(dataset, batch_size, len(scores), id_column)
+        level = per_step_level(scores, step_rows)
         if not np.isfinite(level).any():
             return None
 
         fig = Figure(figsize=(9, 4))
         ax = fig.subplots()
         ax.scatter(np.arange(len(level)), level, s=4)
+        # Epochs are concatenated before padding, so each spans len/epochs rows.
+        steps_per_epoch = len(dataset) / max(num_epochs, 1) / batch_size
+        for epoch in range(1, num_epochs):
+            ax.axvline(epoch * steps_per_epoch, color="0.6", lw=0.8, ls="--")
         ax.set_xlabel("training step")
         ax.set_ylabel("median log10|score|")
+        if summed_epochs and num_epochs > 1:
+            ax.set_title(
+                f"Each document's score sums its {num_epochs} epochs; "
+                "per_epoch_scores gives one per epoch",
+                fontsize=9,
+                loc="left",
+            )
         ax.grid(alpha=0.15)
         fig.tight_layout()
         fig.savefig(out, dpi=120)

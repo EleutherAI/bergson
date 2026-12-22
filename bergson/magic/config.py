@@ -24,6 +24,11 @@ class MagicConfig(ValidationConfig):
     """Whether to compute attribution scores per token (instead of per sequence);
     the same toggle as ``IndexConfig.attribute_tokens``."""
 
+    per_epoch_scores: bool = False
+    """Whether to give each epoch's pass over a document its own score, written
+    to ``epoch_scores/`` with row ``epoch * num_train_docs + doc_id`` and the
+    step it was trained at; ``scores/`` still holds their sum per document."""
+
     skip_validation: bool = True
     """Set to False to run a leave-k-out retraining validation loop in the
     same job."""
@@ -40,6 +45,14 @@ class MagicConfig(ValidationConfig):
             )
         if self.per_token:
             self.attribute_tokens = True
+        if self.per_epoch_scores and self.attribute_tokens:
+            raise ValueError("per_epoch_scores scores documents, not tokens.")
+        if self.per_epoch_scores and not self.skip_validation:
+            raise ValueError(
+                "per_epoch_scores weights each epoch's pass separately, so the "
+                "leave-k-out retrains would remove a document from one epoch only. "
+                "Validate the summed scores/ in a separate run."
+            )
         if self.query.aggregation == "none" and self.query.contrast is not None:
             raise ValueError(
                 "query.contrast subtracts one aggregated query from another; "

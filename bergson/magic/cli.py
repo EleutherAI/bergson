@@ -60,7 +60,11 @@ from .data_stream import (
 )
 from .fsdp import full_state_dict
 from .grad_accum import accumulate_grads
-from .score_plot import plot_score_trajectory
+from .score_plot import (
+    first_step_of_rows,
+    plot_score_trajectory,
+    score_rows_by_step,
+)
 from .trainer import BackwardState, TrainerState, prepare_trainer, write_lr_history
 
 
@@ -418,16 +422,76 @@ def attach_example_ids(dataset: Dataset) -> Dataset:
     return dataset.add_column("example_ids", list(range(len(dataset))))
 
 
-def shuffled_epochs(dataset: Dataset, seed: int, num_epochs: int) -> Dataset:
+def shift_doc_ids(batch: dict, offset: int) -> dict:
+    """Add ``offset`` to every doc id in ``batch``."""
+    return {"doc_ids": [[d + offset for d in row] for row in batch["doc_ids"]]}
+
+
+def shuffled_epochs(
+    dataset: Dataset, seed: int, num_epochs: int, epoch_doc_offset: int = 0
+) -> Dataset:
     """Concatenate `num_epochs` independently shuffled copies of `dataset`.
 
     Each epoch is seeded off `seed`, so the full sequence is reproducible:
-    MAGIC's backward pass replays these exact steps.
+    MAGIC's backward pass replays these exact steps. A nonzero
+    `epoch_doc_offset` adds `epoch * epoch_doc_offset` to epoch `epoch`'s
+    doc_ids, so each epoch's pass over a document gets its own weight.
     """
     assert num_epochs >= 1, f"num_epochs must be >= 1, got {num_epochs}"
-    return concatenate_datasets(
-        [dataset.shuffle(seed=seed + epoch) for epoch in range(num_epochs)]
+    epochs = []
+    for epoch in range(num_epochs):
+        shuffled = dataset.shuffle(seed=seed + epoch)
+        if epoch_doc_offset and epoch:
+            shuffled = shuffled.map(
+                shift_doc_ids,
+                batched=True,
+                fn_kwargs={"offset": epoch * epoch_doc_offset},
+                desc=f"Numbering epoch {epoch} doc_ids",
+            )
+        epochs.append(shuffled)
+    return concatenate_datasets(epochs)
+
+
+def save_scores_and_plot(
+    run_cfg: "MagicConfig",
+    scores: torch.Tensor,
+    train_dataset: Dataset,
+    padding: Padding,
+    per_token: bool,
+) -> tuple[str, torch.Tensor]:
+    """Write the score store and ``score_vs_step.png``; return the store's path
+    and the per-document scores.
+
+    With ``per_epoch_scores`` the rows of ``scores`` are ``epoch *
+    num_train_docs + doc_id``: they go to ``epoch_scores/`` with the step each
+    row was trained at, and their sum over epochs to ``scores/``.
+    """
+    num_epochs = max(1, run_cfg.num_epochs)
+    plot_scores = scores
+    if run_cfg.per_epoch_scores:
+        epoch_path = Path(run_cfg.run_path) / "epoch_scores"
+        arr = scores.float().numpy()
+        save_sequence_scores(epoch_path, arr if arr.ndim > 1 else arr[:, None])
+        step_rows = score_rows_by_step(
+            train_dataset, run_cfg.batch_size, len(scores), "doc_ids"
+        )
+        np.save(epoch_path / "steps.npy", first_step_of_rows(step_rows, len(scores)))
+        print(f"Saved per-epoch attribution scores to {epoch_path}")
+        scores = scores.reshape(num_epochs, -1, *scores.shape[1:]).sum(0)
+
+    score_path = save_magic_scores(
+        run_cfg.run_path, scores, train_dataset, padding, per_token
     )
+    plot_score_trajectory(
+        plot_scores.float().numpy(),
+        train_dataset,
+        run_cfg.batch_size,
+        Path(run_cfg.run_path) / "score_vs_step.png",
+        id_column="example_ids" if per_token else "doc_ids",
+        num_epochs=num_epochs,
+        summed_epochs=not run_cfg.per_epoch_scores,
+    )
+    return score_path, scores
 
 
 def worker(
@@ -665,13 +729,8 @@ def worker(
         if global_rank == 0:
             print(f"Baseline loss: {baseline}")
             print(f"Score summary: {describe(scores.flatten())}")
-            score_path = save_magic_scores(
-                run_cfg.run_path, scores, train_dataset, padding, bool(per_token)
-            )
-            plot_score_trajectory(
-                scores.float().numpy(),
-                run_cfg.batch_size,
-                Path(run_cfg.run_path) / "score_vs_step.png",
+            score_path, scores = save_scores_and_plot(
+                run_cfg, scores, train_dataset, padding, bool(per_token)
             )
     elif not score_path:
         # Sanity check
@@ -719,13 +778,8 @@ def worker(
             summ = describe(scores.flatten())
             print(f"Score summary: {summ}")
 
-            score_path = save_magic_scores(
-                run_cfg.run_path, scores, train_dataset, padding, bool(per_token)
-            )
-            plot_score_trajectory(
-                scores.float().numpy(),
-                run_cfg.batch_size,
-                Path(run_cfg.run_path) / "score_vs_step.png",
+            score_path, scores = save_scores_and_plot(
+                run_cfg, scores, train_dataset, padding, bool(per_token)
             )
     else:
         scores, multi_query = load_scores_loss_signed(score_path)
@@ -796,7 +850,13 @@ def run_magic(
     train_ds = attach_doc_ids_if_missing(train_ds)
     train_ds = attach_example_ids(train_ds)
 
-    train_ds = shuffled_epochs(train_ds, run_cfg.seed, max(1, run_cfg.num_epochs))
+    num_epochs = max(1, run_cfg.num_epochs)
+    per_epoch = isinstance(run_cfg, MagicConfig) and run_cfg.per_epoch_scores
+    train_ds = shuffled_epochs(
+        train_ds, run_cfg.seed, num_epochs, epoch_doc_offset=train_n if per_epoch else 0
+    )
+    if per_epoch:
+        train_n *= num_epochs
 
     if isinstance(run_cfg, ValidationConfig):
         query_ds, query_n = setup_data_pipeline(run_cfg, run_cfg.query)
