@@ -1,5 +1,5 @@
-# Per-token proponent filter for the training gradient inner product: retrain without each query's top 1% of training tokens (their loss terms masked)
-# and compare with three random 1% token removals retrained per query.
+# Per-token proponent filter for the training gradient inner product: retrain without each query's top 1% of training tokens (their loss terms masked).
+# No random controls of its own: qld_from_filters.py --controls-from filter_ekfac_tokens takes the EKFAC row's three random 1% removals per query.
 # Run with `bergson examples/gpt2_wikitext_leaderboard/tokens/filter_gradient_dot_gradient_tokens.yaml`
 
 run_path: runs/compare_wikitext/tokens/filter_gradient_dot_gradient_tokens
@@ -44,6 +44,5 @@ steps:
         direction: proponents
         fraction: 0.01
         controls:
-          kind: retrain
-          count: 3
+          kind: none
       scores: runs/compare_wikitext/tokens/gradient_dot_gradient_tokens/scores
