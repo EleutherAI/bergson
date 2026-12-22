@@ -1101,8 +1101,8 @@ def fwd_bwd_hessian_factory(
     index_cfg: IndexConfig, hessian_cfg: HessianConfig
 ) -> Callable:
     def fwd_bwd_hessian(model, x: Tensor, y: Tensor, batch: dict):
-        if hessian_cfg.method == "mac":
-            # MAC only reads activations, so it skips the backward pass.
+        if hessian_cfg.method == "foof":
+            # FOOF only reads activations, so it skips the backward pass.
             with torch.no_grad():
                 model(x)
             return None

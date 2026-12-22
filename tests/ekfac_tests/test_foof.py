@@ -1,4 +1,4 @@
-"""MAC preconditions a module's gradient G as G (A + λI)^-1, with A the mean
+"""FOOF preconditions a module's gradient G as G (A + λI)^-1, with A the mean
 activation covariance and λ the damping times A's mean eigenvalue."""
 
 import pytest
@@ -47,26 +47,26 @@ def _fit(model, run_path, method, do_eigendecomposition=False):
     return index_cfg.partial_run_path
 
 
-def test_mac_activation_covariances_match_kfac(tmp_path, model):
+def test_foof_activation_covariances_match_kfac(tmp_path, model):
     model = model.to(get_device(0))
-    mac = _fit(model, tmp_path / "mac", "mac")
+    foof = _fit(model, tmp_path / "foof", "foof")
     kfac = _fit(model, tmp_path / "kfac", "kfac")
 
     expected = load_sharded_covariances(kfac / "activation_sharded")
-    got = load_sharded_covariances(mac / "activation_sharded")
+    got = load_sharded_covariances(foof / "activation_sharded")
     assert got.keys() == expected.keys()
     torch.testing.assert_close(got, expected)
 
     # One position per token after the first, as the activations are collected.
     num_positions = sum(len(d) - 1 for d in DOCS)
-    for name, cov in load_sharded_covariances(mac / "gradient_sharded").items():
+    for name, cov in load_sharded_covariances(foof / "gradient_sharded").items():
         eye = torch.eye(cov.shape[0], dtype=cov.dtype)
         torch.testing.assert_close(cov, num_positions * eye, msg=name)
 
 
-def test_mac_preconditions_with_the_damped_activation_inverse(tmp_path, model):
+def test_foof_preconditions_with_the_damped_activation_inverse(tmp_path, model):
     model = model.to(get_device(0))
-    path = _fit(model, tmp_path, "mac", do_eigendecomposition=True)
+    path = _fit(model, tmp_path, "foof", do_eigendecomposition=True)
     activations = load_sharded_covariances(path / "activation_sharded")
     num_positions = sum(len(d) - 1 for d in DOCS)
 
@@ -96,8 +96,8 @@ def test_mac_preconditions_with_the_damped_activation_inverse(tmp_path, model):
         torch.testing.assert_close(scale * g, expected[name], rtol=1e-4, atol=1e-6)
 
 
-def test_mac_rejects_ev_correction(tmp_path):
+def test_foof_rejects_ev_correction(tmp_path):
     index_cfg = IndexConfig(run_path=str(tmp_path))
-    hessian_cfg = HessianConfig(method="mac", ev_correction=True)
+    hessian_cfg = HessianConfig(method="foof", ev_correction=True)
     with pytest.raises(ValueError, match="ev_correction=False"):
         approximate_hessians(index_cfg, hessian_cfg)

@@ -19,7 +19,7 @@ The difference between them is **what they do with the collected gradients**:
 - ``score`` **computes influence scores** by comparing gradients from one dataset to a pre-built query. Aggregation configuration may be used to compress a multi-row query index into one.
 
 The supporting command ``hessian`` computes Hessian approximations which can be passed into score or used with a gradient store at query time (``autocorrelation`` — the gradient second-moment
- — ``kfac``, ``tkfac``, ``shampoo``, or ``mac``, selected with the required ``--method`` flag).
+ — ``kfac``, ``tkfac``, ``shampoo``, or ``foof``, selected with the required ``--method`` flag).
 
 Pipeline
 --------
@@ -226,7 +226,7 @@ storing per-example gradients. The estimator is selected with the required
   ``GradientProcessor`` (normalizers + per-module hessian matrices).
 - ``kfac``, ``tkfac``, ``shampoo`` — factorised approximations, saved as sharded
   activation/gradient covariance matrices.
-- ``mac`` — ``kfac`` with the gradient covariance replaced by the identity, so
+- ``foof`` — ``kfac`` with the gradient covariance replaced by the identity, so
   fitting needs forward passes only; saved in the same layout.
 
 **What it produces**
@@ -240,7 +240,7 @@ A directory at ``run_path``. With ``--method autocorrelation``:
 - ``hessians_eigen.pth`` — eigendecompositions of hessians.
 - ``total_processed.pt`` — total number of samples processed.
 
-With ``--method kfac`` / ``tkfac`` / ``shampoo`` / ``mac``:
+With ``--method kfac`` / ``tkfac`` / ``shampoo`` / ``foof``:
 
 - ``config.yaml`` — the run's config, replayable with ``bergson <path>``.
 - ``total_processed.pt`` — total number of samples processed.
@@ -251,7 +251,7 @@ With ``--method kfac`` / ``tkfac`` / ``shampoo`` / ``mac``:
 
 **Key options**
 
-- ``--method autocorrelation``, ``kfac``, ``tkfac``, ``shampoo``, or ``mac`` (required): Hessian approximation method.
+- ``--method autocorrelation``, ``kfac``, ``tkfac``, ``shampoo``, or ``foof`` (required): Hessian approximation method.
 - ``--ev_correction``: additionally compute eigenvalue correction (KFAC family).
 - ``--hessian_dtype``: precision for the Hessian computation.
 
