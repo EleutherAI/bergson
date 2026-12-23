@@ -29,6 +29,7 @@ steps:
       score_cfg:
         batch_size: 1024
         query_batch_size: 64
+        query_rank: null
 
       preprocess_cfg:
         unit_normalize: false
