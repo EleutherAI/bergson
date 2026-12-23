@@ -908,20 +908,23 @@ class ScoreConfig(Serializable):
     capability (e.g. in influence functions). False for unrolled
     differentiation."""
 
-    token_influence: Literal["gradient", "output", "input_slope"] = "output"
+    token_influence: Literal["gradient", "output", "input", "input_slope"] = "output"
     """What each row scores with ``attribute_tokens``. ``output`` scores row
     ``t`` by the loss on token ``t + 1`` alone, the output token influence of
     Grosse et al. (2023). ``gradient`` scores row ``t`` by the per-token
     gradient at position ``t``, which is position ``t``'s effect on the loss of
     every later token. Both kinds of row sum to the per-example score, so
     without ``attribute_tokens`` or ``data.span_column`` the setting has no
-    effect and the gradient path scores each example. ``input_slope`` scores
-    row ``t`` by how the per-example score changes as token ``t``'s embedding
-    is scaled up, Grosse et al.'s Eq. 38. Its rows don't sum to the per-example
-    score, so it needs ``attribute_tokens``. ``output`` and ``input_slope``
-    cost one forward-mode pass per query column (``input_slope`` adds a
-    backward pass), so aggregate the query when you can, and need an
-    unprojected query and dot-product scoring."""
+    effect and the gradient path scores each example. ``input`` scores row
+    ``t`` by how much the per-example score drops when token ``t``'s embedding
+    is set to zero, Grosse et al.'s input token influence; ``input_slope``
+    by how it changes as the embedding is scaled up, their Eq. 38. Input rows
+    don't sum to the per-example score, so they need ``attribute_tokens``.
+    Every mode but ``gradient`` runs forward-mode passes once per query
+    column, so aggregate the query when you can, and needs an unprojected
+    query and dot-product scoring. ``output`` costs one such pass per batch,
+    ``input_slope`` adds a backward pass, and ``input`` reruns each document
+    from every token on, about ``T / 2`` passes for a ``T``-token document."""
 
     candidates: CandidateConfig = field(default_factory=CandidateConfig)
     """Score only the rows an earlier run ranked highest. The store then has one

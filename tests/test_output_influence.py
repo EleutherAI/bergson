@@ -37,11 +37,11 @@ def _dataset(tmp_path: Path) -> str:
     return path
 
 
-def _query(tmp_path: Path, model, dataset: str, num_queries: int) -> Path:
+def _query(tmp_path: Path, model, dataset: str, num_queries: int, **kwargs) -> Path:
     shapes = GradientCollector(
         model.base_model,
         data=Dataset.load_from_disk(dataset),
-        cfg=IndexConfig(run_path=str(tmp_path)),
+        cfg=IndexConfig(run_path=str(tmp_path), **kwargs),
     ).shapes()
     rng = torch.Generator().manual_seed(0)
     grads = {
@@ -58,7 +58,7 @@ def _score(
     name,
     dataset,
     query_path,
-    token_influence: Literal["gradient", "output", "input_slope"],
+    token_influence: Literal["gradient", "output", "input", "input_slope"],
     model=MODEL,
     **kwargs,
 ):
