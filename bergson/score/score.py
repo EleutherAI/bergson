@@ -2,6 +2,7 @@ import json
 import os
 import shutil
 from dataclasses import replace
+from functools import partial
 from pathlib import Path
 
 import numpy as np
@@ -33,16 +34,18 @@ from bergson.hessians.preconditioner import (
 )
 from bergson.process_grads import normalize_and_aggregate_grads
 from bergson.score.candidates import select_candidates
-from bergson.score.output_influence import (
-    check_output_influence_supported,
-    output_token_influence,
-    query_directions,
-)
+from bergson.score.input_influence import ATTENTION, input_token_influence
 from bergson.score.score_writer import (
     MemmapSequenceScoreWriter,
     MemmapTokenScoreWriter,
 )
 from bergson.score.scorer import Scorer
+from bergson.score.token_influence import (
+    check_token_influence_supported,
+    input_slope,
+    output_token_influence,
+    query_directions,
+)
 from bergson.spans import TOKEN_INFLUENCE_SHIFT, span_gather
 from bergson.utils.utils import (
     convert_precision_to_torch,
@@ -389,7 +392,7 @@ def score_worker(
         del kwargs["scorer"]
 
 
-def output_influence_worker(
+def token_influence_worker(
     rank: int,
     local_rank: int,
     world_size: int,
@@ -398,7 +401,8 @@ def output_influence_worker(
     preprocess_cfg: PreprocessConfig,
     ds: Dataset,
 ):
-    """Score every loss term in ``ds`` by its rate of change along the query."""
+    """Score every loss term or input token in ``ds`` by its rate of change
+    along the query."""
     if torch.cuda.is_available():
         torch.cuda.set_device(get_device_index(local_rank))
 
@@ -417,7 +421,12 @@ def output_influence_worker(
 
     span_column = index_cfg.data.span_column
     # The fused attention kernels don't implement forward-mode derivatives.
-    model, target_modules = setup_model_and_peft(index_cfg, attn_implementation="eager")
+    model, target_modules = setup_model_and_peft(
+        index_cfg,
+        attn_implementation=(
+            ATTENTION if score_cfg.token_influence == "input" else "eager"
+        ),
+    )
     # Dropout would give each query column its own random model.
     model.eval()
     # Saves the processor config beside the scores, as score_worker does.
@@ -455,7 +464,14 @@ def output_influence_worker(
         index_cfg.token_batch_size,
         max_batch_size=index_cfg.max_batch_size,
     )
-    for indices in tqdm(batches, desc="Scoring output token influence"):
+    influence_fn = {
+        "output": output_token_influence,
+        "input": partial(input_token_influence, window=score_cfg.input_window),
+        "input_slope": input_slope,
+    }[score_cfg.token_influence]
+    for indices in tqdm(
+        batches, desc=f"Scoring {score_cfg.token_influence} token influence"
+    ):
         batch = ds[indices]
         x, y, _, collection_mask = pad_and_tensor(
             batch["input_ids"],
@@ -463,13 +479,16 @@ def output_influence_worker(
             device=device,
             sync_max_len=False,
         )
-        rates, losses = output_token_influence(
+        rates, losses = influence_fn(
             model, x, y, directions, index_cfg, batch.get("advantage")
         )
         per_doc_losses[indices] = losses
-        # Row t of a ragged store is the loss on token t + 1.
-        rates = torch.cat([rates, rates.new_zeros(rates[:, :1].shape)], dim=1)
+        if score_cfg.token_influence == "output":
+            # Row t of a ragged store is the loss on token t + 1.
+            rates = torch.cat([rates, rates.new_zeros(rates[:, :1].shape)], dim=1)
         if index_cfg.attribute_tokens:
+            # A document's last input token feeds no loss term, so dropping
+            # its always-zero input row loses nothing.
             rates = rates[collection_mask]
         elif span_column is not None:
             index, valid = span_gather(
@@ -550,9 +569,21 @@ def score_dataset(
 
     # Per-example scores are the same either way, and the gradient path is cheaper.
     per_token = index_cfg.attribute_tokens or index_cfg.data.span_column is not None
-    output = score_cfg.token_influence == "output" and per_token
-    if output:
-        check_output_influence_supported(index_cfg, preprocess_cfg)
+    forward_mode = score_cfg.token_influence != "gradient" and (
+        per_token or score_cfg.token_influence != "output"
+    )
+    if score_cfg.input_window is not None and (
+        score_cfg.token_influence != "input" or score_cfg.input_window < 1
+    ):
+        raise ValueError(
+            "score_cfg.input_window needs token_influence='input' and must be "
+            f"at least 1, but it is {score_cfg.input_window} with "
+            f"token_influence={score_cfg.token_influence!r}."
+        )
+    if forward_mode:
+        check_token_influence_supported(
+            index_cfg, preprocess_cfg, score_cfg.token_influence
+        )
 
     processor = processor_for(index_cfg)
     processor.check_saved_projection(score_cfg.query_path, "The query")
@@ -580,7 +611,7 @@ def score_dataset(
 
     launch_distributed_run(
         "score",
-        output_influence_worker if output else score_worker,
+        token_influence_worker if forward_mode else score_worker,
         [index_cfg, score_cfg, preprocess_cfg, ds],
         dist_cfg,
     )

@@ -77,14 +77,33 @@ See ``examples/pretraining_scale_attribution/query_and_rerank.yaml``.
 Attribute Tokens
 ----------------
 
-With ``attribute_tokens``, ``score_cfg.token_influence`` on ``score`` or ``influence`` chooses what each per-token row scores. Both kinds of row sum to the per-example score.
+With ``attribute_tokens``, ``score_cfg.token_influence`` on ``score`` or ``influence`` chooses what each per-token row scores. ``output`` and ``gradient`` rows sum to the per-example score.
 
 * ``output`` (the default) scores row ``t`` by the loss on token ``t + 1`` alone, which is the term that loss masking removes. This is the output token influence of `Studying Large Language Model Generalization with Influence Functions <https://arxiv.org/abs/2308.03296>`_ (Grosse et al., 2023, Appendix B.1, Eq. 36). Rows without a label are zero.
 * ``gradient`` scores row ``t`` by the per-token gradient at position ``t``. This is the paper's simpler tokenwise attribution (Eq. 31). Row ``t`` is position ``t``'s effect on the loss of every later token, since later tokens attend to it, so it isn't the influence of any one token.
+* ``input`` scores row ``t`` by token ``t`` as an input: how much the per-example score drops when token ``t``'s embedding is set to zero. This is how the paper defines input token influence in the main text (Section 3.3).
+* ``input_slope`` scores row ``t`` by how fast the per-example score changes as token ``t``'s embedding is scaled up, the paper's first-order estimate of input token influence (Appendix B.1, Eq. 38).
 
 The paper estimates output token influence by moving the weights a small step along the query and comparing each token's loss before and after. Bergson computes the rate of change exactly instead, with one forward-mode pass (a Jacobian-vector product) per query column that covers every token in the batch, so aggregate the query when you can. Without ``attribute_tokens`` or ``data.span_column`` the setting has no effect: both give the same per-example scores, which the cheaper gradient path computes.
 
-``output`` needs an unprojected query (``projection_dim: 0``) and dot-product scoring, and doesn't support ``loss_fn: kl``, ``optimizer_state``, ``split_attention_modules``, quantized models, FSDP, or fused MoE experts. The fused attention kernels don't implement forward-mode derivatives, so the model is loaded with eager attention. The run saves ``data.hf`` with each example's loss, as the gradient path does, but not ``total_processed.pt``, which only Hessian fitting reads.
+``output`` and the input modes need an unprojected query (``projection_dim: 0``) and dot-product scoring, and don't support ``loss_fn: kl``, ``optimizer_state``, ``split_attention_modules``, quantized models, FSDP, or fused MoE experts. The fused attention kernels don't implement forward-mode derivatives, so ``output`` and ``input_slope`` load the model with eager attention. The run saves ``data.hf`` with each example's loss, as the gradient path does, but not ``total_processed.pt``, which only Hessian fitting reads.
+
+Input token influence
+~~~~~~~~~~~~~~~~~~~~~
+
+A prompt token has an input influence but no loss term, so the input modes can rank prompt tokens that ``output`` scores zero. Input rows don't sum to the per-example score, so they need ``attribute_tokens`` and don't support ``data.span_column``. A document's last token feeds no loss term, so its always-zero row is left out.
+
+The input modes trade accuracy for cost. For a ``T``-token document and each query column:
+
+* ``input_slope`` is the paper's first-order estimate: one forward-mode pass with a backward pass inside it, for a whole batch of documents.
+* ``input`` is exact: about ``T / 2`` forward-mode passes over the document.
+* ``input`` with ``score_cfg.input_window`` reruns only that many positions after each token and estimates the effect on the rest: about ``input_window`` forward-mode passes plus one backward pass, whatever the document's length. Its scores are usually close to ``input``'s.
+
+``input`` gives the same scores as setting each token's embedding to zero in turn and scoring the document again. Zeroing a token leaves every earlier position unchanged, so Bergson reruns only the positions from each token on, many tokens to a pass; ``token_batch_size`` caps the positions in each pass. It supports models whose every layer is attention through transformers' attention functions (Llama, Qwen, OLMo, Phi-3, GPT-2 and most other recent decoders), but not hybrids with convolution or state-space layers, attention logit soft-capping, rotary embeddings that rescale with the document's length (LongRoPE), or documents longer than a sliding attention window.
+
+With ``input_window``, how the rerun positions change each later position's attention is exact, and only the step from there to the loss is first-order. Peak memory still grows with the square of the document's length. On some models, such as Pythia, some of the window's scores come out infinite or NaN: this happens when zeroing a token moves a later position's attention almost entirely off the tokens it was reading. Check the scores for these values and leave those tokens out of anything you select from them.
+
+``input_slope`` needs about three times the memory of a gradient pass. Its rows are second derivatives, so rounding matters more than for the other modes; score in fp32 or wider.
 
 Span attribution
 ----------------

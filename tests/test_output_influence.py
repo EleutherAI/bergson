@@ -12,8 +12,8 @@ from transformers import AutoModelForCausalLM, GPTNeoXConfig, GPTNeoXForCausalLM
 from bergson.collector.gradient_collectors import GradientCollector
 from bergson.config import IndexConfig, PreprocessConfig, ScoreConfig
 from bergson.data import load_scores
-from bergson.score.output_influence import output_token_influence, query_directions
 from bergson.score.score import score_dataset
+from bergson.score.token_influence import output_token_influence, query_directions
 
 from .test_score import _write_query_index
 
@@ -37,11 +37,11 @@ def _dataset(tmp_path: Path) -> str:
     return path
 
 
-def _query(tmp_path: Path, model, dataset: str, num_queries: int) -> Path:
+def _query(tmp_path: Path, model, dataset: str, num_queries: int, **kwargs) -> Path:
     shapes = GradientCollector(
         model.base_model,
         data=Dataset.load_from_disk(dataset),
-        cfg=IndexConfig(run_path=str(tmp_path)),
+        cfg=IndexConfig(run_path=str(tmp_path), **kwargs),
     ).shapes()
     rng = torch.Generator().manual_seed(0)
     grads = {
@@ -58,8 +58,9 @@ def _score(
     name,
     dataset,
     query_path,
-    token_influence: Literal["gradient", "output"],
+    token_influence: Literal["gradient", "output", "input", "input_slope"],
     model=MODEL,
+    input_window: int | None = None,
     **kwargs,
 ):
     cfg = IndexConfig(run_path=str(tmp_path / name), model=model, **kwargs)
@@ -67,11 +68,12 @@ def _score(
     cfg.distributed.nproc_per_node = 1
     # Keep the advantage column.
     cfg.drop_columns = False
-    score_dataset(
-        cfg,
-        ScoreConfig(query_path=str(query_path), token_influence=token_influence),
-        PreprocessConfig(),
+    score_cfg = ScoreConfig(
+        query_path=str(query_path),
+        token_influence=token_influence,
+        input_window=input_window,
     )
+    score_dataset(cfg, score_cfg, PreprocessConfig())
     return load_scores(tmp_path / name)
 
 
