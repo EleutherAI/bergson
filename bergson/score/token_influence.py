@@ -4,7 +4,7 @@ import torch
 import torch.nn.functional as F
 from peft import PeftModel
 from torch import Tensor
-from torch.func import functional_call, jvp
+from torch.func import functional_call, grad, jvp
 from torch.overrides import TorchFunctionMode
 from transformers import PreTrainedModel
 
@@ -63,6 +63,13 @@ def check_token_influence_supported(
         "fsdp": index_cfg.fsdp,
         "moe_experts": bool(index_cfg.moe_experts),
         f"precision={index_cfg.precision!r}": index_cfg.precision in ("int4", "int8"),
+        # Input token rows don't sum to the per-example score.
+        "attribute_tokens=False": (
+            token_influence != "output" and not index_cfg.attribute_tokens
+        ),
+        "data.span_column": (
+            token_influence != "output" and index_cfg.data.span_column is not None
+        ),
     }
     found = [name for name, bad in unsupported.items() if bad]
     if found:
@@ -206,4 +213,55 @@ def output_token_influence(
             scores.append(result[1].float() * weights)
             # The losses themselves are the same for every query column.
             doc_losses = (result[0].float() * weights).sum(dim=1)
+    return torch.stack(scores, dim=-1), doc_losses
+
+
+def input_slope(
+    model: PreTrainedModel | PeftModel,
+    x: Tensor,
+    y: Tensor,
+    directions: list[tuple[Tensor, str, str | None, bool]],
+    cfg: IndexConfig,
+    advantage: list[float] | None = None,
+) -> tuple[Tensor, Tensor]:
+    """Return how fast each document's gradient dot product with each query
+    changes as each input token's embedding is scaled up, ``[N, S,
+    num_queries]``, and each document's loss, ``[N]``.
+
+    Entry ``t`` is the derivative of the query's rate along the weights with
+    respect to scaling position ``t``'s embedding by ``1 + eps``, the input
+    token influence of Grosse et al. (2023, Eq. 38), computed exactly with one
+    backward pass and one forward-mode pass per query instead of their finite
+    differences.
+    """
+    weights = loss_weights(y, cfg, advantage)
+    # In the model's dtype, every row would be rounded to it.
+    scale = torch.zeros(x.shape, device=x.device)
+
+    def loss(scale: Tensor, moved: dict[str, Tensor]) -> tuple[Tensor, Tensor]:
+        def scale_embeddings(module, args, output):
+            return (output * (1 + scale).unsqueeze(-1)).to(output.dtype)
+
+        hook = model.get_input_embeddings().register_forward_hook(scale_embeddings)
+        try:
+            logits = functional_call(model, moved, (x,)).logits[:, :-1].float()
+        finally:
+            hook.remove()
+        losses = token_losses(cfg.loss_fn, logits, y[:, 1:], cfg.label_smoothing)
+        losses = losses.float() * weights
+        return losses.sum(), losses.sum(dim=1).detach()
+
+    scores = []
+    doc_losses = weights.new_zeros(len(weights))
+    # Differentiating the forward-mode pass instead is wrong through
+    # F.layer_norm. torch.func.grad differentiates inside no_grad, which keeps
+    # the scores off the autograd graph of the unmoved parameters.
+    with torch.no_grad(), _NormTangentDtype():
+        for moved, direction in query_moves(model, directions):
+            result = jvp(
+                lambda m: grad(loss, has_aux=True)(scale, m), (moved,), (direction,)
+            )
+            # Each side is the scale gradient and the per-document losses.
+            doc_losses = result[0][1]
+            scores.append(result[1][0])
     return torch.stack(scores, dim=-1), doc_losses

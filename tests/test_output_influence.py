@@ -12,8 +12,8 @@ from transformers import AutoModelForCausalLM, GPTNeoXConfig, GPTNeoXForCausalLM
 from bergson.collector.gradient_collectors import GradientCollector
 from bergson.config import IndexConfig, PreprocessConfig, ScoreConfig
 from bergson.data import load_scores
-from bergson.score.token_influence import output_token_influence, query_directions
 from bergson.score.score import score_dataset
+from bergson.score.token_influence import output_token_influence, query_directions
 
 from .test_score import _write_query_index
 
@@ -58,7 +58,7 @@ def _score(
     name,
     dataset,
     query_path,
-    token_influence: Literal["gradient", "output"],
+    token_influence: Literal["gradient", "output", "input_slope"],
     model=MODEL,
     **kwargs,
 ):
