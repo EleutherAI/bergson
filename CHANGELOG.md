@@ -1,6 +1,14 @@
 # CHANGELOG
 
 
+## v2.11.3 (2026-12-23)
+
+### Bug Fixes
+
+- Keep norm tangents in the model dtype in ASTRA and unrolled Gauss-Newton
+  ([`1ca95cb`](https://github.com/EleutherAI/bergson/commit/1ca95cbb8d0b157e51bcb477660d3fdcb87a6618))
+
+
 ## v2.11.2 (2026-12-22)
 
 ### Bug Fixes
