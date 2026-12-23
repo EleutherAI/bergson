@@ -60,6 +60,7 @@ def _score(
     query_path,
     token_influence: Literal["gradient", "output", "input", "input_slope"],
     model=MODEL,
+    input_window: int | None = None,
     **kwargs,
 ):
     cfg = IndexConfig(run_path=str(tmp_path / name), model=model, **kwargs)
@@ -67,11 +68,12 @@ def _score(
     cfg.distributed.nproc_per_node = 1
     # Keep the advantage column.
     cfg.drop_columns = False
-    score_dataset(
-        cfg,
-        ScoreConfig(query_path=str(query_path), token_influence=token_influence),
-        PreprocessConfig(),
+    score_cfg = ScoreConfig(
+        query_path=str(query_path),
+        token_influence=token_influence,
+        input_window=input_window,
     )
+    score_dataset(cfg, score_cfg, PreprocessConfig())
     return load_scores(tmp_path / name)
 
 

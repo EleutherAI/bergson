@@ -2,6 +2,7 @@ import json
 import os
 import shutil
 from dataclasses import replace
+from functools import partial
 from pathlib import Path
 
 import numpy as np
@@ -465,7 +466,7 @@ def token_influence_worker(
     )
     influence_fn = {
         "output": output_token_influence,
-        "input": input_token_influence,
+        "input": partial(input_token_influence, window=score_cfg.input_window),
         "input_slope": input_slope,
     }[score_cfg.token_influence]
     for indices in tqdm(
@@ -571,6 +572,14 @@ def score_dataset(
     forward_mode = score_cfg.token_influence != "gradient" and (
         per_token or score_cfg.token_influence != "output"
     )
+    if score_cfg.input_window is not None and (
+        score_cfg.token_influence != "input" or score_cfg.input_window < 1
+    ):
+        raise ValueError(
+            "score_cfg.input_window needs token_influence='input' and must be "
+            f"at least 1, but it is {score_cfg.input_window} with "
+            f"token_influence={score_cfg.token_influence!r}."
+        )
     if forward_mode:
         check_token_influence_supported(
             index_cfg, preprocess_cfg, score_cfg.token_influence
