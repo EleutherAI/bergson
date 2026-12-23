@@ -900,6 +900,23 @@ class ScoreConfig(Serializable):
     """Precision (dtype) to convert the query and index gradients to before
     computing the scores. If "auto", the model's gradient dtype is used."""
 
+    query_rank: int | None = 32
+    """Rank of each module's query gradient, as Kronfluence's
+    ``query_gradient_low_rank``. After preconditioning, a module's ``[out, in]``
+    query gradient is replaced by its rank-``query_rank`` truncated SVD
+    ``L R``, computed in fp32 with the singular values folded into ``L``.
+    Training gradients are then dotted with the factors, so query memory and
+    scoring cost grow with ``(out + in) * query_rank`` instead of ``out * in``.
+    Modules with ``min(out, in) <= query_rank`` keep their full query gradient.
+    Applies only with a factored (K-FAC or EK-FAC) preconditioner, whose
+    unprojected gradients have a matrix shape, and not to
+    ``token_influence="output"``. ``None`` scores full query gradients."""
+
+    query_full_svd: bool = False
+    """Truncate query gradients with a full SVD (``torch.linalg.svd``) instead
+    of the randomized ``torch.svd_lowrank``, as Kronfluence's
+    ``use_full_svd``."""
+
     modules: list[str] = field(default_factory=list)
     """Modules to use for the query. If empty, all modules will be used."""
 

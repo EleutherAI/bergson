@@ -28,6 +28,7 @@ from bergson.distributed import (
 )
 from bergson.hessians.preconditioner import (
     DensePreconditioner,
+    FactoredPreconditioner,
     is_factored_hessian,
     load_preconditioner,
 )
@@ -42,7 +43,7 @@ from bergson.score.score_writer import (
     MemmapSequenceScoreWriter,
     MemmapTokenScoreWriter,
 )
-from bergson.score.scorer import Scorer
+from bergson.score.scorer import Scorer, low_rank_query
 from bergson.spans import TOKEN_INFLUENCE_SHIFT, span_gather
 from bergson.utils.utils import (
     convert_precision_to_torch,
@@ -154,6 +155,7 @@ def create_scorer(
     span_column: str | None = None,
     query_range: tuple[int, int] | None = None,
     num_queries_total: int | None = None,
+    low_rank: bool = True,
 ) -> Scorer:
     """Create a Scorer with MemmapScoreWriter for disk-based scoring.
 
@@ -169,6 +171,10 @@ def create_scorer(
     ``query_range`` scores only that row slice of the query set, writing its
     columns at the matching offset of the full-width (``num_queries_total``)
     score file.
+
+    With a factored preconditioner, ``score_cfg.query_rank`` replaces each
+    module's preconditioned query gradients by rank-``query_rank`` factors,
+    unless ``low_rank`` is False (callers that need ``query_grads_t``).
     """
     query_grads, query_preprocess_cfg = get_query_grads(score_cfg, query_range)
 
@@ -235,6 +241,27 @@ def create_scorer(
             "over all queries, which per-chunk passes would compute wrongly."
         )
 
+    query_low_rank = {}
+    if (
+        low_rank
+        and score_cfg.query_rank
+        and isinstance(preconditioner, FactoredPreconditioner)
+    ):
+        for m in score_cfg.modules:
+            # Eigenvector matrices may be row-sharded; their last dim is whole.
+            shape = (
+                preconditioner.eigen_g[m].shape[-1],
+                preconditioner.eigen_a[m].shape[-1],
+            )
+            assert shape[0] * shape[1] == query_grads[m].shape[1], (m, shape)
+            if min(shape) > score_cfg.query_rank:
+                query_low_rank[m] = low_rank_query(
+                    query_grads[m],
+                    shape,
+                    score_cfg.query_rank,
+                    score_cfg.query_full_svd,
+                )
+
     num_queries = len(query_grads[score_cfg.modules[0]])
     if score_cfg.score == "nearest":
         # 'nearest' maxes over all queries, producing a single column.
@@ -271,6 +298,7 @@ def create_scorer(
         attribute_tokens=attribute_tokens,
         index_transform=index_transform,
         query_offset=query_range[0] if query_range is not None else 0,
+        query_low_rank=query_low_rank,
     )
 
 
@@ -437,6 +465,7 @@ def output_influence_worker(
         ),
         attribute_tokens=index_cfg.attribute_tokens,
         span_column=span_column,
+        low_rank=False,  # query_directions needs the full query gradients
     )
     directions = query_directions(
         model,

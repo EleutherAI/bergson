@@ -112,9 +112,9 @@ def test_large_gradients_query(tmp_path: Path, dataset):
     )
 
     assert result.returncode == 0
-    assert (
-        "error" not in result.stderr.lower()
-    ), f"Error found in stderr: {result.stderr}"
+    assert "error" not in result.stderr.lower(), (
+        f"Error found in stderr: {result.stderr}"
+    )
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA not available")
@@ -499,12 +499,12 @@ def test_precondition_at_build_not_double_applied(tmp_path: Path, model, dataset
     no_precond = scored_query_grads(query_raw, "vanilla", None)
 
     # H^-1 must actually change the query — otherwise the test is vacuous.
-    assert not torch.allclose(
-        from_score, no_precond, atol=1e-3
-    ), "preconditioning is a no-op here; the equality check would be vacuous"
-    assert torch.allclose(
-        from_build, from_score, atol=1e-3, rtol=1e-3
-    ), "build-time vs score-time preconditioning differ — query was applied twice"
+    assert not torch.allclose(from_score, no_precond, atol=1e-3), (
+        "preconditioning is a no-op here; the equality check would be vacuous"
+    )
+    assert torch.allclose(from_build, from_score, atol=1e-3, rtol=1e-3), (
+        "build-time vs score-time preconditioning differ — query was applied twice"
+    )
 
 
 def _write_factored_hessian(
@@ -662,12 +662,12 @@ def test_score_factored_hessian_query_preconditioning(tmp_path: Path, dataset):
     from_score = scored_query_grads(q_raw, "raw", hessian_path)
     no_precond = scored_query_grads(q_raw, "vanilla", None)
 
-    assert not torch.allclose(
-        from_score, no_precond, atol=1e-4
-    ), "factored preconditioning is a no-op here; the equality check is vacuous"
-    assert torch.allclose(
-        from_reduce, from_score, atol=1e-4, rtol=1e-4
-    ), "reduce-time vs score-time factored preconditioning differ"
+    assert not torch.allclose(from_score, no_precond, atol=1e-4), (
+        "factored preconditioning is a no-op here; the equality check is vacuous"
+    )
+    assert torch.allclose(from_reduce, from_score, atol=1e-4, rtol=1e-4), (
+        "reduce-time vs score-time factored preconditioning differ"
+    )
 
 
 def test_score_uses_ev_correction(tmp_path: Path, dataset):
@@ -725,9 +725,9 @@ def test_score_uses_ev_correction(tmp_path: Path, dataset):
     expected = torch.cat(
         [ref[m].T.contiguous() for m in sorted(grad_sizes)], dim=0
     ).float()
-    assert torch.allclose(
-        corrected, expected, atol=1e-4, rtol=1e-4
-    ), "score ignored ev_correction: plain K-FAC eigenvalues were used"
+    assert torch.allclose(corrected, expected, atol=1e-4, rtol=1e-4), (
+        "score ignored ev_correction: plain K-FAC eigenvalues were used"
+    )
 
 
 def test_score_factored_hessian_index_transform(tmp_path: Path, dataset):
@@ -767,12 +767,12 @@ def test_score_factored_hessian_index_transform(tmp_path: Path, dataset):
     ref = half.apply({k: v.clone() for k, v in batch.items()})
 
     for m in grad_sizes:
-        assert torch.allclose(
-            got[m].cpu(), ref[m].cpu(), atol=1e-5
-        ), f"factored index transform disagrees with H^-1/2 on {m}"
-    assert not torch.allclose(
-        got["mod_a"].cpu(), batch["mod_a"], atol=1e-4
-    ), "index transform is the identity — factored branch was not selected"
+        assert torch.allclose(got[m].cpu(), ref[m].cpu(), atol=1e-5), (
+            f"factored index transform disagrees with H^-1/2 on {m}"
+        )
+    assert not torch.allclose(got["mod_a"].cpu(), batch["mod_a"], atol=1e-4), (
+        "index transform is the identity — factored branch was not selected"
+    )
 
 
 def test_score_factored_hessian_rejects_projection(tmp_path: Path):
@@ -929,3 +929,57 @@ def test_in_memory_collector_streams_to_scorer(tmp_path: Path, model, dataset):
     assert set(streamed) == set(queries)
 
     torch.testing.assert_close(writer.scores, make_scorer(writer).score(gradients))
+
+
+def test_low_rank_query_is_truncated_svd():
+    """Full-SVD factors rebuild the best rank-r approximation; randomized ones
+    rebuild a gradient whose rank is at most r exactly."""
+    from bergson.score.scorer import low_rank_query
+
+    torch.manual_seed(0)
+    grads = torch.randn(3, 12 * 10, dtype=torch.float64)
+    left, right = low_rank_query(grads, (12, 10), 4, full_svd=True)
+    assert left.shape == (3, 12, 4) and right.shape == (3, 4, 10)
+    U, S, Vh = torch.linalg.svd(grads.reshape(3, 12, 10).float(), full_matrices=False)
+    best = U[..., :4] @ torch.diag_embed(S[..., :4]) @ Vh[..., :4, :]
+    torch.testing.assert_close(left @ right, best, rtol=1e-4, atol=1e-4)
+
+    exact = (torch.randn(3, 12, 2) @ torch.randn(3, 2, 10)).flatten(1)
+    left, right = low_rank_query(exact, (12, 10), 4)
+    torch.testing.assert_close((left @ right).flatten(1), exact, rtol=1e-4, atol=1e-4)
+
+
+@pytest.mark.parametrize("kind", ["dense", "token", "example", "bias"])
+def test_low_rank_scores_match_rebuilt_queries(kind):
+    """Scoring with rank-r factors equals scoring with the full queries they
+    rebuild, for dense and outer-product training gradients."""
+    from bergson.gradients import OuterProductGradients
+    from bergson.score.scorer import low_rank_query
+
+    torch.manual_seed(0)
+    O, W, Q, r = 6, 5, 3, 2
+    left, right = low_rank_query(torch.randn(Q, O * W), (O, W), r, full_svd=True)
+    full = (left @ right).flatten(1)
+    if kind == "dense":
+        g = torch.randn(7, O * W)
+    elif kind == "token":
+        g = OuterProductGradients(g=torch.randn(7, O), a=torch.randn(7, W))
+    elif kind == "example":
+        g = OuterProductGradients(g=torch.randn(4, 9, O), a=torch.randn(4, 9, W))
+    else:
+        a = torch.randn(7, W)
+        a[:, -1] = 0
+        col = torch.zeros(W)
+        col[-1] = 1
+        g = OuterProductGradients(
+            g=torch.randn(7, O), a=a, bias=torch.randn(7, O), bias_col=col
+        )
+
+    def scorer(**kw):
+        return Scorer(
+            {"m": full}, ["m"], None, torch.device("cpu"), torch.float32, **kw
+        )
+
+    want = scorer().score({"m": g})
+    got = scorer(query_low_rank={"m": (left, right)}).score({"m": g})
+    torch.testing.assert_close(got, want, rtol=1e-4, atol=1e-4)

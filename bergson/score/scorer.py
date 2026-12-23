@@ -7,6 +7,27 @@ from bergson.gradients import OuterProductGradients
 from bergson.score.score_writer import ScoreWriter
 
 
+def low_rank_query(
+    grads: Tensor, shape: tuple[int, int], rank: int, full_svd: bool = False
+) -> tuple[Tensor, Tensor]:
+    """Rank-``rank`` factors of a module's query gradients, as Kronfluence's
+    ``query_gradient_low_rank``.
+
+    ``grads`` is ``[Q, out * in]``; returns ``left`` ``[Q, out, rank]`` and
+    ``right`` ``[Q, rank, in]`` with ``left @ right`` the truncated SVD of each
+    ``[out, in]`` gradient, singular values folded into ``left``. The SVD runs
+    in fp32, whatever the gradients' dtype.
+    """
+    mats = grads.reshape(len(grads), *shape).float()
+    if full_svd:
+        U, S, Vh = torch.linalg.svd(mats, full_matrices=False)
+        U, S, Vh = U[..., :rank], S[..., :rank], Vh[..., :rank, :]
+    else:
+        U, S, V = torch.svd_lowrank(mats, q=rank)
+        Vh = V.mT
+    return (U * S.unsqueeze(-2)).contiguous(), Vh.contiguous()
+
+
 class Scorer:
     """
     Scores training gradients against query gradients.
@@ -32,6 +53,7 @@ class Scorer:
         attribute_tokens: bool = False,
         index_transform: Callable[[dict[str, Tensor]], dict[str, Tensor]] | None = None,
         query_offset: int = 0,
+        query_low_rank: dict[str, tuple[Tensor, Tensor]] | None = None,
     ):
         """
         Initialize the scorer.
@@ -61,6 +83,10 @@ class Scorer:
             index gradients are used as-is.
         query_offset : int
             Position of this scorer's first query in the full query set.
+        query_low_rank : dict[str, tuple[Tensor, Tensor]] | None
+            Rank-``r`` factors ``(left [Q, out, r], right [Q, r, in])`` from
+            ``low_rank_query``, used in place of ``query_grads`` for the modules
+            they name.
         """
         self.device = device
         self.dtype = dtype
@@ -77,10 +103,15 @@ class Scorer:
         self._scores: Tensor | None = None
         self._sq_norm: Tensor | None = None
 
+        self.query_low_rank = {
+            m: (left.to(self.device, self.dtype), right.to(self.device, self.dtype))
+            for m, (left, right) in (query_low_rank or {}).items()
+        }
         # Pre-transposed for scoring: per-module [dim_m, n_queries]
         self.query_grads_t = {
             m: query_grads[m].to(device=self.device, dtype=self.dtype).T
             for m in modules
+            if m not in self.query_low_rank
         }
 
     def __call__(
@@ -105,7 +136,7 @@ class Scorer:
     def accumulate(self, name: str, g: Tensor | OuterProductGradients) -> None:
         """Add one module's gradients to the current batch; ``__call__`` finishes it."""
         assert self.streaming, "accumulate needs a scorer without index_transform"
-        if name not in self.query_grads_t:
+        if name not in self.query_grads_t and name not in self.query_low_rank:
             return
         self._scores, self._sq_norm = self._add_module(
             name, g, self._scores, self._sq_norm
@@ -124,7 +155,9 @@ class Scorer:
         if isinstance(g, OuterProductGradients) and g.per_example:
             g = _materialized(g)
 
-        if isinstance(g, OuterProductGradients):
+        if name in self.query_low_rank:
+            part = _low_rank_dot(g, *self.query_low_rank[name]).float()
+        elif isinstance(g, OuterProductGradients):
             part = g.dot(self.query_grads_t[name].T).float()
         else:
             part = (g @ self.query_grads_t[name]).float()
@@ -167,6 +200,43 @@ class Scorer:
             return scores.max(dim=-1, keepdim=True).values
 
         return scores
+
+
+def _low_rank_dot(
+    g: Tensor | OuterProductGradients, left: Tensor, right: Tensor
+) -> Tensor:
+    """Dot products ``[rows, Q]`` of gradients with rank-``r`` queries
+    ``left [Q, out, r] @ right [Q, r, in]``.
+
+    Outer-product gradients ``g ⊗ a`` (without an Adam divisor) are contracted
+    with the factors directly, ``sum_k (g . left_k)(right_k . a)`` per token,
+    which never forms an ``[out, in]`` matrix. Other gradients are dotted with
+    the rebuilt queries.
+    """
+    if isinstance(g, OuterProductGradients) and g.divisor is None:
+        # Contract a few rows at a time so the [rows, Q, r] products stay small.
+        n = max(
+            1,
+            2**28
+            // (
+                left.shape[0] * left.shape[2] * max(g.g[0].numel() // g.g.shape[-1], 1)
+            ),
+        )
+        parts = []
+        for i in range(0, len(g.g), n):
+            gl = torch.einsum("...o,qor->...qr", g.g[i : i + n], left)
+            ar = torch.einsum("...w,qrw->...qr", g.a[i : i + n], right)
+            part = (gl * ar).sum(-1)
+            parts.append(part.sum(1) if g.per_example else part)
+        out = torch.cat(parts)
+        if g.bias is not None:
+            col = torch.einsum("w,qrw->qr", g.bias_col.to(right.dtype), right)
+            out = out + (torch.einsum("no,qor->nqr", g.bias, left) * col).sum(-1)
+        return out
+    full = torch.bmm(left, right).flatten(1)
+    if isinstance(g, OuterProductGradients):
+        return g.dot(full)
+    return g @ full.T
 
 
 def _materialized(grads: Tensor | OuterProductGradients) -> Tensor:
