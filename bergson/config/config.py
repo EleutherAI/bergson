@@ -978,8 +978,7 @@ class HessianConfig(Serializable):
     """Config for reducing the gradients."""
 
     method: Literal["kfac", "tkfac", "shampoo", "foof", "autocorrelation"]
-    """Method for approximating the Hessian. ``foof`` is K-FAC with the gradient
-    covariance replaced by the identity, fitted with forward passes only."""
+    """Method for approximating the Hessian."""
 
     ev_correction: bool = False
     """Whether to additionally compute eigenvalue correction."""

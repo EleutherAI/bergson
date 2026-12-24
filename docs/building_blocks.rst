@@ -226,8 +226,7 @@ storing per-example gradients. The estimator is selected with the required
   ``GradientProcessor`` (normalizers + per-module hessian matrices).
 - ``kfac``, ``tkfac``, ``shampoo`` — factorised approximations, saved as sharded
   activation/gradient covariance matrices.
-- ``foof`` — ``kfac`` with the gradient covariance replaced by the identity, so
-  fitting needs forward passes only; saved in the same layout.
+- ``foof`` — ``kfac`` with an identity gradient covariance; forward passes only.
 
 **What it produces**
 

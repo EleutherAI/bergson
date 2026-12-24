@@ -1102,7 +1102,7 @@ def fwd_bwd_hessian_factory(
 ) -> Callable:
     def fwd_bwd_hessian(model, x: Tensor, y: Tensor, batch: dict):
         if hessian_cfg.method == "foof":
-            # FOOF only reads activations, so it skips the backward pass.
+            # Activations only.
             with torch.no_grad():
                 model(x)
             return None

@@ -1,5 +1,4 @@
-"""FOOF preconditions a module's gradient G as G (A + λI)^-1, with A the mean
-activation covariance and λ the damping times A's mean eigenvalue."""
+"""FOOF preconditions a gradient G as G (A + λI)^-1."""
 
 import pytest
 import torch
@@ -57,7 +56,6 @@ def test_foof_activation_covariances_match_kfac(tmp_path, model):
     assert got.keys() == expected.keys()
     torch.testing.assert_close(got, expected)
 
-    # One position per token after the first, as the activations are collected.
     num_positions = sum(len(d) - 1 for d in DOCS)
     for name, cov in load_sharded_covariances(foof / "gradient_sharded").items():
         eye = torch.eye(cov.shape[0], dtype=cov.dtype)
@@ -90,8 +88,7 @@ def test_foof_preconditions_with_the_damped_activation_inverse(tmp_path, model):
     got = preconditioner.apply(grads)
     for name in grads:
         g = got[name].double().view_as(expected[name])
-        # The eigenvalues carry an overall scale that does not depend on the
-        # module, so compare up to one constant.
+        # Equal up to a constant.
         scale = (g * expected[name]).sum() / (g * g).sum()
         torch.testing.assert_close(scale * g, expected[name], rtol=1e-4, atol=1e-6)
 
