@@ -1101,6 +1101,12 @@ def fwd_bwd_hessian_factory(
     index_cfg: IndexConfig, hessian_cfg: HessianConfig
 ) -> Callable:
     def fwd_bwd_hessian(model, x: Tensor, y: Tensor, batch: dict):
+        if hessian_cfg.method == "foof":
+            # Activations only.
+            with torch.no_grad():
+                model(x)
+            return None
+
         logits = model(x).logits[:, :-1]
         masks = y[:, 1:] != -100
         denoms = (

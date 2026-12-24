@@ -34,6 +34,7 @@ from bergson.hessians.eigenvectors import (
     eigendecompose_owned,
     save_uncorrected_eigenvalues,
 )
+from bergson.hessians.foof import FoofCollector
 from bergson.hessians.kfac import CovarianceCollector
 from bergson.hessians.shampoo import ShampooCollector
 from bergson.hessians.tkfac import TraceCovarianceCollector
@@ -49,6 +50,7 @@ from bergson.utils.worker_utils import (
 
 HESSIAN_APPROXIMATIONS = {
     "kfac": CovarianceCollector,
+    "foof": FoofCollector,
     "tkfac": TraceCovarianceCollector,
     "shampoo": ShampooCollector,
 }
@@ -156,6 +158,10 @@ def approximate_hessians(
             "EK-FAC (ev_correction=True) does not support gradient "
             f"projection; got index_cfg.projection_dim={index_cfg.projection_dim}. "
             "Set projection_dim=0."
+        )
+    if hessian_cfg.method == "foof" and hessian_cfg.ev_correction:
+        raise ValueError(
+            "FOOF has no gradient covariance to correct; set ev_correction=False."
         )
     if hessian_cfg.method == "autocorrelation" and hessian_cfg.checkpoint_interval:
         raise ValueError(
