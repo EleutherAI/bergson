@@ -36,10 +36,20 @@ def swap_parameters(
     original_params: dict[str, torch.nn.Parameter] = {}
     original_buffers: dict[str, torch.Tensor] = {}
 
+    # A tied parameter appears under several names; later names get the same tensor.
+    swapped_by_param: dict[torch.nn.Parameter, torch.Tensor] = {}
+
     try:
         for name, mod in module.named_modules():
             for p_name, param in mod.named_parameters(recurse=False):
                 full_name = f"{name}.{p_name}" if name else p_name
+                if param in swapped_by_param:
+                    original_params[full_name] = param
+                    if preserve_graph:
+                        mod._parameters[p_name] = swapped_by_param[param]  # type: ignore[assignment]
+                    else:
+                        mod.register_parameter(p_name, swapped_by_param[param])  # type: ignore[arg-type]
+                    continue
                 if full_name not in tensor_dict:
                     if strict and param.requires_grad:
                         raise ValueError(
@@ -63,6 +73,7 @@ def swap_parameters(
                     mod.register_parameter(p_name, swapped)
 
                 param_wrappers[full_name] = swapped
+                swapped_by_param[param] = swapped
 
         for name, mod in module.named_modules():
             for b_name, buffer in mod.named_buffers(recurse=False):

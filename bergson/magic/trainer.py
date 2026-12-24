@@ -369,13 +369,10 @@ class Trainer:
         """Convenience method for initializing the trainer and state."""
         # Create new tensor objects for the parameters and buffers to ensure that they
         # are not modified in place. Only trainable params go into the state; frozen
-        # params stay in the nn.Module.
+        # params stay in the nn.Module. A tied parameter is one entry, under its
+        # first name, so it gets one gradient and one optimizer state.
         params = shallow_copy(
-            {
-                k: v
-                for k, v in model.named_parameters(remove_duplicate=False)
-                if v.requires_grad
-            }
+            {k: v for k, v in model.named_parameters() if v.requires_grad}
         )
         buffers = shallow_copy(dict(model.named_buffers(remove_duplicate=False)))
         opt_state = optimizer.init(params)
@@ -390,12 +387,16 @@ class Trainer:
     ):
         # Move only trainable parameters to the meta device, leaving frozen params
         # on device so they don't need to be managed by TrainerState.
+        # A tied parameter appears in several modules; keep it one parameter.
+        meta: dict[nn.Parameter, nn.Parameter] = {}
         for mod in model.modules():
             for p_name, param in list(mod.named_parameters(recurse=False)):
                 if param.requires_grad:
-                    mod.register_parameter(
-                        p_name, nn.Parameter(param.data.to("meta"), requires_grad=True)
-                    )
+                    if param not in meta:
+                        meta[param] = nn.Parameter(
+                            param.data.to("meta"), requires_grad=True
+                        )
+                    mod.register_parameter(p_name, meta[param])
 
         self.model = model
         self.optimizer = optimizer
