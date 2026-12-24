@@ -863,10 +863,10 @@ def test_metagrad_step_matches_single_shot_under_dropout(dataset, device):
 
     # double_backward_batch_size must be ignored under dropout: re-splitting
     # would change the shapes the masks are drawn for and break the replay.
-    out = trainer.metagrad_step(
+    (out,) = trainer.metagrad_step(
         fwd_state,
         batch_mb,
-        bwd_state,
+        [bwd_state],
         stream.weights,
         grad_accum_steps=2,
         double_backward_batch_size=1,
