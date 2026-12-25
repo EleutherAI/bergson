@@ -151,4 +151,6 @@ When collecting MoE gradients a grouped-matmul kernel is disabled, reducing perf
 
 For programmatic usage, call ``bergson.expand_moe(model, "model.layers.*.mlp.experts")`` before building the Trainer.
 
+Models that keep each expert as its own module in an ``nn.ModuleList`` and run them from a ``moe()`` method, such as Nemotron-H, call an expert on the flattened tokens routed to it. Name the list in the same option, e.g. ``--moe_experts "model.layers.*.mixer.experts"``, and each expert's linear modules are collected under their own names, e.g. ``layers.1.mixer.experts.3.up_proj``. The layer's own linear projections, which it also calls on flattened tokens, are collected too.
+
 ``attribute_tokens`` is rejected because an expert's gradient rows are the tokens routed to it and do not line up with token positions. The router is untracked, being a 2D parameter rather than a module; on gpt-oss-20b it holds about 92K of 21B parameters.
