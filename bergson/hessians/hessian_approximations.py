@@ -361,7 +361,7 @@ def fit_factored_hessians(
             # Only the eigendecomposition reads the covariances kept in memory.
             collector.A_cov_dict.clear()
             collector.S_cov_dict.clear()
-        if isinstance(collector, CovarianceCollector):
+        if isinstance(collector, (CovarianceCollector, TraceCovarianceCollector)):
             num_positions = collector.num_positions
         _release_device_memory()
         _save_phase(path, "covariance", num_positions, settings, device)
