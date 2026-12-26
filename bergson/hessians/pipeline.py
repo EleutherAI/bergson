@@ -22,7 +22,7 @@ from ..score.score import score_dataset
 from ..utils.step_state import partial_path, prepare_step, promote_step
 from ..utils.worker_utils import validate_run_path
 from .apply_hessian import EkfacConfig, apply_worker
-from .astra import AstraPaths, astra_worker
+from .astra import AstraPaths, astra_worker, save_adam_preconditioner
 from .hessian_approximations import approximate_hessians
 
 
@@ -224,12 +224,23 @@ def _run_astra(
     shutil.copy(f"{init_path}/processor_config.yaml", part)
 
     checkpoints = Path(f"{out_path}.checkpoints")
+    hessian_path = f"{index_cfg.run_path}/hessian/{hessian_cfg.method}"
+    adam_preconditioner_path = None
+    if hessian_pipeline_cfg.astra.adam_optimizer_state:
+        adam_preconditioner_path = f"{out_path}.adam_preconditioner.safetensors"
+        save_adam_preconditioner(
+            index_cfg,
+            hessian_pipeline_cfg.astra,
+            hessian_path,
+            adam_preconditioner_path,
+        )
     paths = AstraPaths(
         query_path=query_path,
         init_path=init_path,
-        hessian_path=f"{index_cfg.run_path}/hessian/{hessian_cfg.method}",
+        hessian_path=hessian_path,
         run_path=str(part),
         checkpoint_path=str(checkpoints),
+        adam_preconditioner_path=adam_preconditioner_path,
     )
     launch_distributed_run(
         "astra",
@@ -246,3 +257,5 @@ def _run_astra(
     promote_step(out_path)
     if checkpoints.is_dir():
         shutil.rmtree(checkpoints)
+    if adam_preconditioner_path:
+        Path(adam_preconditioner_path).unlink()
