@@ -138,19 +138,19 @@ For RL rollouts, include advantages for a Dr. GRPO policy gradient, e.g. as logg
 Mixture-of-Experts Models
 -------------------------
 
-Gradients for fused MoE modules, which do not use ``nn.Linear``, can be collected using:
+We support gradient collection for models with fused MoE modules, which don't use ``nn.Linear``, and models where each expert is its own module in an ``nn.ModuleList`` that's called in an ``moe()`` method.
+
+To collect gradients for fused MoE modules, specify the fused modules' hookpoints, which are listed in ``model.named_modules()``, as a comma-separated list of globs:
 
 .. code-block:: bash
 
    bergson build <output_path> --model openai/gpt-oss-20b --dataset <dataset_name> \
        --moe_experts "model.layers.*.mlp.experts"
 
-The value is a comma-separated list of globs over ``model.named_modules()``. Collection runs on the base model, so the index names the new modules ``layers.0.mlp.experts.expert_3.gate_up_proj``, which ``filter_modules`` globs match like any other. See ``examples/tiny_method_demonstrations/moe_experts.yaml``.
+On-disk indices will then save expert gradients under full module names defined with respect to the base model, e.g. ``layers.0.mlp.experts.expert_3.gate_up_proj``. 
 
-When collecting MoE gradients a grouped-matmul kernel is disabled, reducing performance somewhat.
+See ``examples/tiny_method_demonstrations/moe_experts.yaml`` for an example that includes excluding specific experts using ``filter_modules``.
 
 For programmatic usage, call ``bergson.expand_moe(model, "model.layers.*.mlp.experts")`` before building the Trainer.
 
-Models that keep each expert as its own module in an ``nn.ModuleList`` and run them from a ``moe()`` method, such as Nemotron-H, call an expert on the flattened tokens routed to it. Name the list in the same option, e.g. ``--moe_experts "model.layers.*.mixer.experts"``, and each expert's linear modules are collected under their own names, e.g. ``layers.1.mixer.experts.3.up_proj``. The layer's own linear projections, which it also calls on flattened tokens, are collected too.
-
-``attribute_tokens`` is rejected because an expert's gradient rows are the tokens routed to it and do not line up with token positions. The router is untracked, being a 2D parameter rather than a module; on gpt-oss-20b it holds about 92K of 21B parameters.
+Expert gradient collection currently has several limitations. ``attribute_tokens`` is rejected because an expert's gradient rows are the tokens routed to it and do not line up with token positions. The router is untracked, being a 2D parameter rather than a module. And enabling MoE gradient collection currently disables a grouped-matmul kernel, which reduces performance somewhat.
