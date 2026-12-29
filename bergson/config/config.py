@@ -248,7 +248,8 @@ class ModelConfig(ABC):
     """HF Model kwargs for in the format 'arg1=val1,arg2=val2'."""
 
     moe_experts: str = ""
-    """Comma-separated globs naming MoE layers with fused expert parameters, e.g.
+    """Comma-separated globs naming the experts of MoE layers, a module with fused
+    expert parameters or an ``nn.ModuleList`` of experts, e.g.
     "model.layers.*.mlp.experts". Incompatible with ``attribute_tokens``."""
 
     logit_scale: float = 1.0

@@ -38,7 +38,7 @@ from bergson.gradients import (
     OuterProductGradients,
 )
 from bergson.hessians.preconditioner import FactoredPreconditioner
-from bergson.moe import ExpertLinear
+from bergson.moe import is_routed
 from bergson.spans import span_gather
 from bergson.utils.logger import get_logger
 from bergson.utils.peft import set_peft_enabled
@@ -498,12 +498,11 @@ class HookCollectorBase(ContextDecorator, ABC):
     def __enter__(self):
         """Register forward and backward hooks on all target modules."""
         if (self.attribute_tokens or self.attribute_spans) and any(
-            isinstance(self.model.get_submodule(name), ExpertLinear)
-            for name in self.target_info
+            is_routed(self.model.get_submodule(name)) for name in self.target_info
         ):
             raise ValueError(
-                "Per-token and per-span attribution are incompatible with fused "
-                "MoE experts."
+                "Per-token and per-span attribution are incompatible with MoE "
+                "experts."
             )
 
         for name in self.target_info:
