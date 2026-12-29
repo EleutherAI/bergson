@@ -1018,9 +1018,9 @@ class HessianConfig(Serializable):
     interrupted fit with ``--resume``; 0 disables saving."""
 
     local_factor_memory: float = 0.0
-    """Fraction of each GPU's memory a fit on multiple GPUs uses to keep some
-    module's factors on-device to avoid gathers and improve speed. Raise to
-    increase speed (0.2 is a reasonable value) and lower to reduce memory usage."""
+    """Sets the fraction of each GPU's memory a fit on multiple GPUs uses to keep some
+    module's factors on-device. Using a larger fraction improves speed but increases 
+    memory usage."""
 
 
 @dataclass
