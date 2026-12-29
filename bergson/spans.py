@@ -80,3 +80,39 @@ def span_gather(
     valid = positions < sizes[:, None]
     index = np.where(valid, lo[:, None] + positions, 0)
     return torch.from_numpy(index).to(device), torch.from_numpy(valid).to(device)
+
+
+def position_spans(index: Tensor, valid: Tensor, shape: torch.Size) -> Tensor:
+    """Invert :func:`span_gather`: the span holding each position of a
+    ``shape`` [N, S] batch, and -1 for a position in no span."""
+    span = torch.arange(len(index), device=index.device)
+    spans = index.new_full((shape.numel(),), -1)
+    spans[index[valid]] = span.unsqueeze(1).expand_as(index)[valid]
+    return spans.view(shape)
+
+
+def routed_span_gather(
+    spans: Tensor, positions: Tensor, num_spans: int
+) -> tuple[Tensor, Tensor]:
+    """:func:`span_gather` for an MoE expert, whose [N, width] rows are the
+    tokens routed to it rather than sequence positions.
+
+    ``positions`` holds each row's sequence position and -1 for padding, and
+    ``spans`` comes from :func:`position_spans`. Returns ``(index, valid)``
+    over the flattened rows, ``[num_spans, most rows in a span]``.
+    """
+    span = spans.gather(1, positions.clamp(min=0))
+    span = span.masked_fill(positions < 0, -1).flatten()
+    row = (span >= 0).nonzero().squeeze(1)
+    span, order = span[row].sort(stable=True)
+    row = row[order]
+
+    # Each row's column in its span: its rank among the span's rows.
+    sizes = torch.bincount(span, minlength=num_spans)
+    col = torch.arange(len(span), device=span.device) - (sizes.cumsum(0) - sizes)[span]
+
+    index = row.new_zeros(num_spans, max(int(sizes.max()), 1) if num_spans else 1)
+    valid = torch.zeros_like(index, dtype=torch.bool)
+    index[span, col] = row
+    valid[span, col] = True
+    return index, valid
