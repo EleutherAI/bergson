@@ -147,7 +147,7 @@ To collect gradients for fused MoE modules, specify the fused modules' hookpoint
    bergson build <output_path> --model openai/gpt-oss-20b --dataset <dataset_name> \
        --moe_experts "model.layers.*.mlp.experts"
 
-On-disk indices will then save expert gradients under full module names defined with respect to the base model, e.g. ``layers.0.mlp.experts.expert_3.gate_up_proj``. 
+On-disk indices will then save expert gradients under full module names defined with respect to the base model, e.g. ``layers.0.mlp.experts.expert_3.gate_up_proj``.
 
 See ``examples/tiny_method_demonstrations/moe_experts.yaml`` for an example that includes excluding specific experts using ``filter_modules``.
 
