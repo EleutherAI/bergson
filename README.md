@@ -107,6 +107,10 @@ We use [conventional commits](https://www.conventionalcommits.org/en/v1.0.0/) fo
 
 If you have multiple GPUs, you can run pytest in distributed mode: `pytest -n 8 --dist loadgroup`.
 
+Our philosophy for keeping the library up-to-date and usable on newer model architectures such as MoE transformers and looped transformers is 
+to make heavy use of agentic code with minimal human revision in "leaf node" files such as our standalone moe module, but to strongly encourage 
+human-written documentation. If you submit a feature we would really appreciate it if you could ensure its documentation is concise and not slop.
+
 # Citation
 
 If you found Bergson useful in your research, please cite us:
