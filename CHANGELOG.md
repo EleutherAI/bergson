@@ -1,6 +1,92 @@
 # CHANGELOG
 
 
+## v2.11.3 (2026-12-23)
+
+### Bug Fixes
+
+- Keep norm tangents in the model dtype in ASTRA and unrolled Gauss-Newton
+  ([`1ca95cb`](https://github.com/EleutherAI/bergson/commit/1ca95cbb8d0b157e51bcb477660d3fdcb87a6618))
+
+
+## v2.11.2 (2026-12-22)
+
+### Bug Fixes
+
+- Match the dense Attributor scores when FAISS is used with a Hessian
+  ([#632](https://github.com/EleutherAI/bergson/pull/632),
+  [`a8cb7c1`](https://github.com/EleutherAI/bergson/commit/a8cb7c164586ddc1c0b4018aff08f494ca6bba97))
+
+
+## v2.11.1 (2026-12-06)
+
+### Bug Fixes
+
+- Apply a dense Gram after a global projection again
+  ([#622](https://github.com/EleutherAI/bergson/pull/622),
+  [`f9fb6de`](https://github.com/EleutherAI/bergson/commit/f9fb6dec09dfb46b366279ebca7f66259643caf3))
+
+
+## v2.11.0 (2026-11-17)
+
+### Features
+
+- Resume an interrupted Hessian fit ([#617](https://github.com/EleutherAI/bergson/pull/617),
+  [`99fc121`](https://github.com/EleutherAI/bergson/commit/99fc121d18980ec786e66815d9233060530750ba))
+
+
+## v2.10.1 (2026-11-05)
+
+### Bug Fixes
+
+- Wait for gradient copies before the builder reads them
+  ([#615](https://github.com/EleutherAI/bergson/pull/615),
+  [`c5142ff`](https://github.com/EleutherAI/bergson/commit/c5142ff9616aec892ba9450a9b862743ee2719e7))
+
+
+## v2.10.0 (2026-11-05)
+
+### Documentation
+
+- Suggest lowering the learning rate to improve metasmoothness
+  ([#605](https://github.com/EleutherAI/bergson/pull/605),
+  [`7c9c4f3`](https://github.com/EleutherAI/bergson/commit/7c9c4f3e34d3506ebf1749bb995c19a5d9391d28))
+
+- The ASTRA paper's learning rate sweep ([#607](https://github.com/EleutherAI/bergson/pull/607),
+  [`a1774da`](https://github.com/EleutherAI/bergson/commit/a1774da77552bd2af2b09b3f696ffe693b7c07c9))
+
+### Features
+
+- Checkpoint and early-stop ASTRA solves ([#610](https://github.com/EleutherAI/bergson/pull/610),
+  [`b095e23`](https://github.com/EleutherAI/bergson/commit/b095e23cd1a7faf5e220a0b1420bba49fa9ab9f8))
+
+
+## v2.9.1 (2026-11-03)
+
+### Bug Fixes
+
+- Allow token budgets above the context length; cap documents per batch in auto_batch_size
+  ([#604](https://github.com/EleutherAI/bergson/pull/604),
+  [`5447f89`](https://github.com/EleutherAI/bergson/commit/5447f8958e62f62aec6185c3fba740d80e788844))
+
+
+## v2.9.0 (2026-11-02)
+
+### Features
+
+- Gnh-unroll (novel method) ([#546](https://github.com/EleutherAI/bergson/pull/546),
+  [`9c17a5a`](https://github.com/EleutherAI/bergson/commit/9c17a5ad1c38c7f24643489744075a9252b2fc8f))
+
+
+## v2.8.0 (2026-11-02)
+
+### Features
+
+- Hold ASTRA's factors on CPU to lower peak GPU memory
+  ([#594](https://github.com/EleutherAI/bergson/pull/594),
+  [`4ae5509`](https://github.com/EleutherAI/bergson/commit/4ae5509afda836fbaa151bc63e530ef08b6a68da))
+
+
 ## v2.7.0 (2026-10-31)
 
 ### Features

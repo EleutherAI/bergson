@@ -52,6 +52,8 @@ Results with 95% confidence intervals for GPT-2 finetuned on 4 epochs of the Wik
 
 `bergson approxunrolling` is an approximation of `bergson magic` that uses a handful of training checkpoints to run the multi-step SOURCE attribution pipeline. This is roughly equivalent to an influence function averaged over several checkpoints.
 
+`bergson gnh-unroll` is an alternative approximation of `bergson magic` that backpropagates through the training process, but considers only linear layers and replaces each step's Hessian with a Gauss-Newton matrix, enabling query batching and cheaper scoring.
+
 To build a train‑time gradient store, use our HF Trainer callback. This will incur a ~17% performance overhead.
 
 ### Attribute Post-Hoc
@@ -104,6 +106,10 @@ pyright
 We use [conventional commits](https://www.conventionalcommits.org/en/v1.0.0/) for releases.
 
 If you have multiple GPUs, you can run pytest in distributed mode: `pytest -n 8 --dist loadgroup`.
+
+Our philosophy for keeping the library up-to-date and usable on newer model architectures such as MoE transformers and looped transformers is 
+to make heavy use of agentic code with minimal human revision in "leaf node" files such as our standalone moe module, but to strongly encourage 
+human-written documentation. If you submit a feature we would really appreciate it if you could ensure its documentation is concise and not slop.
 
 # Citation
 

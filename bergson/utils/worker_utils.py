@@ -223,13 +223,16 @@ def setup_model_and_peft(
         with torch.device("meta"):
             model = AutoModelForCausalLM.from_config(config, dtype=dtype)
     else:
+        # Hub kernels, which recent transformers enables whenever `kernels` is
+        # installed, have no double backward, so MAGIC and Hessian-vector
+        # products would silently drop e.g. GPT-2's GELU curvature.
         model = AutoModelForCausalLM.from_pretrained(
             base_model_path,
             device_map=device_map,
             quantization_config=quantization_config,
             dtype=dtype,
             revision=cfg.revision,
-            **model_kwargs,
+            **{"use_kernels": False, **model_kwargs},
         )
     apply_logit_scale(model, getattr(cfg, "logit_scale", 1.0))
     loss_reduction = getattr(cfg, "loss_reduction", "mean")
@@ -403,14 +406,9 @@ def setup_data_pipeline(
         )
         return tokenized, len(ds)
 
+    # The budget is per batch: above the context length a batch holds several
+    # documents, each still cut to the context length
     max_token_bz = getattr(cfg, "token_batch_size", BIG_NUM)
-    if BIG_NUM > max_token_bz > max_model_length:
-        raise ValueError(
-            f"Token batch size {max_token_bz} exceeds model max length "
-            f"({max_model_length}). "
-            f"Use --token_batch_size {max_model_length} or smaller."
-        )
-
     max_length = min(max_model_length, max_token_bz)
     remove_columns = set(ds.column_names) if cfg.drop_columns else set()
     tokenize_cfg = data_cfg
