@@ -1,6 +1,21 @@
 # CHANGELOG
 
 
+## v2.12.0 (2026-12-29)
+
+### Bug Fixes
+
+- Use DTYPE_BY_PRIORITY in get_gradient_dtype
+  ([#644](https://github.com/EleutherAI/bergson/pull/644),
+  [`1fc1a4a`](https://github.com/EleutherAI/bergson/commit/1fc1a4a6267e728365b0545087d960ab08c8f06e))
+
+### Features
+
+- Support MoE experts held as a ModuleList (Nemotron-H)
+  ([#643](https://github.com/EleutherAI/bergson/pull/643),
+  [`8dbd9d9`](https://github.com/EleutherAI/bergson/commit/8dbd9d98d11c6c87ee60cf762a453088a7055c9c))
+
+
 ## v2.11.3 (2026-12-23)
 
 ### Bug Fixes
