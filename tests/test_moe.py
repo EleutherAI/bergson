@@ -3,7 +3,7 @@
 gpt-oss and Mixtral cover transposed vs not, biased vs not, and interleaved vs
 concatenated gate. Models are built from configs in-process to stay offline.
 
-``ListMoEModel`` covers experts kept in an ``nn.ModuleList``, as in Nemotron-H.
+``ListMoEModel`` covers experts kept in an ``nn.ModuleList``.
 """
 
 from types import SimpleNamespace
