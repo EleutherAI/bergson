@@ -104,7 +104,7 @@ class RoutedCounts:
         return self.routed().sum(2).amax(0).tolist()
 
 
-class ExpertSums(ABC, Generic[C]):
+class KfacExpertSums(ABC, Generic[C]):
     """Takes the rows of one MoE layer's experts from
     :func:`bergson.moe.batched_experts.run_experts`."""
 
@@ -221,7 +221,7 @@ def with_ones(x: Tensor) -> Tensor:
     return torch.cat([x, x.new_ones(*x.shape[:-1], 1)], dim=-1)
 
 
-class ExpertCovariances(ExpertSums["CovarianceCollector"]):
+class ExpertCovariances(KfacExpertSums["CovarianceCollector"]):
     """Adds the experts' covariances to a :class:`CovarianceCollector`'s."""
 
     def collected(self) -> Tensor | None:
@@ -268,7 +268,7 @@ class ExpertCovariances(ExpertSums["CovarianceCollector"]):
             )
 
 
-class ExpertCorrections(ExpertSums["LambdaCollector"]):
+class ExpertCorrections(KfacExpertSums["LambdaCollector"]):
     """Adds the experts' eigenvalue corrections to a :class:`LambdaCollector`'s."""
 
     def begin(
@@ -367,7 +367,7 @@ class ExpertCorrections(ExpertSums["LambdaCollector"]):
                 target.copy_(total)
 
 
-def attach_expert_sums(collector: C, sums: type[ExpertSums[C]]) -> set[str]:
+def attach_expert_sums(collector: C, sums: type[KfacExpertSums[C]]) -> set[str]:
     """Have the experts of the collector's MoE layers run in batches. Returns the
     target modules whose rows are summed there, which need no hooks."""
     attached = set()
