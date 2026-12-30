@@ -1,5 +1,6 @@
 from dataclasses import replace
 
+import numpy as np
 import pytest
 import torch
 from datasets import Dataset
@@ -19,7 +20,7 @@ from bergson.config import (
     QuerySetConfig,
     ScoreConfig,
 )
-from bergson.data import load_gradients
+from bergson.data import create_index, load_gradients
 from bergson.hessians.astra import Astra, AstraPaths, GaussNewtonProduct
 from bergson.hessians.pipeline import _run_astra, hessian_pipeline
 from bergson.utils.logger import get_logger
@@ -245,6 +246,24 @@ def test_cg_preconditions_one_module_at_a_time():
     assert call_sizes and all(sz == 1 for sz in call_sizes)
     assert len(call_sizes) >= len(astra.names) * 2
     assert all(torch.isfinite(v).all() for v in out.values())
+
+
+@pytest.mark.parametrize("solver", ["sgd", "cg"])
+def test_run_refines_a_float32_index_on_the_cpu(tmp_path, solver):
+    """The solvers update a solution in place after reading it from a float32
+    index onto the CPU, where it would otherwise share the read-only file's
+    memory."""
+    cfg = AstraConfig(num_steps=2, solver=solver, batch_size=3, lr=0.05)
+    astra, q = _tiny_astra(cfg)
+    sizes = {n: v.numel() for n, v in q.items()}
+    flat = torch.cat(list(q.values())).float().numpy()
+    for name in ("query", "init", "run"):
+        index = create_index(tmp_path / name, 1, sizes, np.float32)
+        index[0] = flat
+        index.flush()
+    astra.paths = AstraPaths(*(str(tmp_path / n) for n in ("query", "init", "", "run")))
+    astra.run(range(1))
+    assert not np.array_equal(load_gradients(tmp_path / "run")[0], flat)
 
 
 @pytest.fixture(scope="module")
