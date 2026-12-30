@@ -1,10 +1,13 @@
 import json
+import shutil
 
+import numpy as np
 import pytest
 import torch
 from datasets import Dataset
 from transformers import AutoModelForCausalLM, GPT2Config, GPT2LMHeadModel
 
+from bergson.approx_unrolling import approx_unrolling_math
 from bergson.approx_unrolling.approx_unrolling_math import average_checkpoints
 from bergson.approx_unrolling.pipeline import approx_unrolling_pipeline
 from bergson.config import (
@@ -17,11 +20,12 @@ from bergson.config import (
 )
 from bergson.data import load_gradients
 from bergson.hessians.astra import GaussNewtonProduct
+from bergson.hessians.pipeline import run_astra
 
 TOKENIZER = "EleutherAI/pythia-14m"
 
 
-def _checkpoints(root, seeds):
+def _checkpoints(root, seeds, dtype=torch.float32):
     config = GPT2Config(
         vocab_size=16, n_positions=8, n_embd=4, n_layer=1, n_head=2, n_inner=8
     )
@@ -29,20 +33,24 @@ def _checkpoints(root, seeds):
     for step, seed in enumerate(seeds, start=1):
         torch.manual_seed(seed)
         path = root / f"checkpoint-{10 * step}"
-        GPT2LMHeadModel(config).save_pretrained(path)
+        GPT2LMHeadModel(config).to(dtype).save_pretrained(path)
         paths.append(str(path))
     return paths
 
 
-def test_average_checkpoints(tmp_path):
-    paths = _checkpoints(tmp_path, [0, 1, 2])
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+def test_average_checkpoints(tmp_path, dtype):
+    paths = _checkpoints(tmp_path, [0, 1, 2], dtype)
     average_checkpoints(paths, tmp_path / "averaged")
 
-    models = [AutoModelForCausalLM.from_pretrained(p) for p in paths]
-    averaged = AutoModelForCausalLM.from_pretrained(tmp_path / "averaged")
+    models = [
+        AutoModelForCausalLM.from_pretrained(p, dtype=torch.float32) for p in paths
+    ]
+    averaged = AutoModelForCausalLM.from_pretrained(tmp_path / "averaged", dtype="auto")
     for name, p in averaged.named_parameters():
         expected = sum(dict(m.named_parameters())[name] for m in models) / 3
-        torch.testing.assert_close(p, expected)
+        assert p.dtype == dtype
+        torch.testing.assert_close(p, expected.to(dtype))
 
 
 def test_astra_source_rejects_the_adam_variant(tmp_path):
@@ -61,9 +69,10 @@ def test_astra_source_rejects_the_adam_variant(tmp_path):
         )
 
 
-def test_astra_source_solves_the_damped_segment_hessians(tmp_path):
+def test_astra_source_solves_the_damped_segment_hessians(tmp_path, monkeypatch):
     """Each segment's query solves ``(G + 1 / (lr K)) x = q`` with ``G`` the
-    Gauss-Newton Hessian at the mean of the segment's checkpoint weights."""
+    Gauss-Newton Hessian at the mean of the segment's checkpoint weights. A
+    restarted run solves only the segments without a solution."""
     paths = _checkpoints(tmp_path, [0, 1, 2, 3])
     ids = torch.randint(16, (6, 8), generator=torch.Generator().manual_seed(0))
     data = Dataset.from_dict({"input_ids": ids.tolist()})
@@ -79,22 +88,20 @@ def test_astra_source_solves_the_damped_segment_hessians(tmp_path):
         precision="fp32",
         token_batch_size=64,
     )
-    approx_unrolling_pipeline(
-        index_cfg,
-        HessianConfig(method="kfac", ev_correction=True),
-        ApproxUnrollingConfig(
-            checkpoints=paths,
-            segments=2,
-            lr_list=lrs,
-            step_size_list=steps,
-            momentum=0.0,
-            query=QuerySetConfig(
-                dataset=str(tmp_path / "data"), split="train[:2]", aggregation="none"
-            ),
-            # Full-batch CG reaches the exact solution
-            astra=AstraConfig(num_steps=100, solver="cg", batch_size=len(data)),
+    hessian_cfg = HessianConfig(method="kfac", ev_correction=True)
+    unrolling_cfg = ApproxUnrollingConfig(
+        checkpoints=paths,
+        segments=2,
+        lr_list=lrs,
+        step_size_list=steps,
+        momentum=0.0,
+        query=QuerySetConfig(
+            dataset=str(tmp_path / "data"), split="train[:2]", aggregation="none"
         ),
+        # Full-batch CG reaches the exact solution
+        astra=AstraConfig(num_steps=100, solver="cg", batch_size=len(data)),
     )
+    approx_unrolling_pipeline(index_cfg, hessian_cfg, unrolling_cfg)
     assert (run / "scores").exists()
 
     with open(run / "query" / "info.json") as f:
@@ -131,3 +138,17 @@ def test_astra_source_solves_the_damped_segment_hessians(tmp_path):
         solved = load_gradients(run / f"segment_{l}" / "query_grad_segment")
         actual = torch.from_numpy(solved.copy()).double()
         assert (actual - expected).norm() / expected.norm() < 1e-3
+
+    refined = []
+
+    def record(index_cfg, query_path, init_path, out_path, *args, **kwargs):
+        refined.append(out_path)
+        run_astra(index_cfg, query_path, init_path, out_path, *args, **kwargs)
+
+    monkeypatch.setattr(approx_unrolling_math, "run_astra", record)
+    unsolved = run / "segment_1" / "query_grad_segment"
+    before = load_gradients(unsolved).copy()
+    shutil.rmtree(unsolved)
+    approx_unrolling_pipeline(index_cfg, hessian_cfg, unrolling_cfg)
+    assert refined == [str(unsolved)]
+    np.testing.assert_allclose(load_gradients(unsolved), before, rtol=1e-3)

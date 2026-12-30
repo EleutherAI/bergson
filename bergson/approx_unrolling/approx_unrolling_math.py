@@ -28,7 +28,7 @@ from bergson.hessians.apply_hessian import EkfacApplicator, EkfacConfig, apply_w
 from bergson.hessians.pipeline import run_astra
 from bergson.score.score import score_dataset
 from bergson.score.score_writer import save_sequence_scores, save_token_scores
-from bergson.utils.step_state import partial_path, promote_step
+from bergson.utils.step_state import partial_path, prepare_step, promote_step
 
 from ..training.trainer import LR_HISTORY_FILENAME
 from .train_cfg_io import lr_history_path
@@ -286,25 +286,26 @@ def walk_query_phase2(
 
 
 def average_checkpoints(checkpoints: list[str], out_path: Path) -> None:
-    """Save the mean of the checkpoints' floating-point weights to ``out_path``."""
-    model = AutoModelForCausalLM.from_pretrained(checkpoints[0], dtype=torch.float32)
-    total = {k: v.clone() for k, v in model.state_dict().items()}
-    for ckpt in checkpoints[1:]:
-        other = AutoModelForCausalLM.from_pretrained(ckpt, dtype=torch.float32)
-        for k, v in other.state_dict().items():
-            if v.is_floating_point():
+    """Save the mean of the checkpoints' floating-point weights to ``out_path``,
+    in the checkpoints' dtype. The mean is accumulated in fp32."""
+    total: dict[str, Tensor] = {}
+    model = None
+    for ckpt in checkpoints:
+        # Free the previous checkpoint before loading the next
+        model = None
+        model = AutoModelForCausalLM.from_pretrained(ckpt, dtype="auto")
+        for k, v in model.state_dict().items():
+            if not v.is_floating_point():
+                continue
+            if k in total:
                 total[k] += v
-        del other
-    model.load_state_dict(
-        {
-            k: v / len(checkpoints) if v.is_floating_point() else v
-            for k, v in total.items()
-        }
-    )
-    part = partial_path(out_path)
-    if part.exists():
-        shutil.rmtree(part)
-    model.save_pretrained(part)
+            else:
+                total[k] = v.to(torch.float32, copy=True)
+    assert model is not None, "each segment has >= 1 checkpoint"
+    for k, v in model.state_dict().items():
+        if k in total:
+            v.copy_(total[k].div_(len(checkpoints)))
+    model.save_pretrained(partial_path(out_path))
     promote_step(out_path)
 
 
@@ -319,12 +320,20 @@ def walk_query_phase2_astra(
     """Phase 2 of ASTRA-SOURCE: solve ``(G_l + 1 / (lr K)_l) x = query_grad_l``
     with ASTRA, ``G_l`` the Gauss-Newton Hessian at the mean of segment ``l``'s
     checkpoint weights, starting from the segment's damped EKFAC inverse. The
-    step size is ``astra_cfg.lr / (lr K)_l``."""
+    step size is ``astra_cfg.lr / (lr K)_l``.
+
+    Outputs that already exist are reused unless ``index_cfg.overwrite`` is set."""
     base = Path(index_cfg.run_path)
+    resume = not index_cfg.overwrite
     query_grad_segment_paths: list[Path] = []
 
     for l, ckpts in enumerate(segment_checkpoints):
         segment_dir = base / f"segment_{l}"
+        dst = segment_dir / "query_grad_segment"
+        query_grad_segment_paths.append(dst)
+        if not prepare_step(dst, resume=resume):
+            continue
+
         hessian_path = segment_dir / method
         damping = 1.0 / lr_times_steps_per_segment[l]
         inversion_cfg = InversionConfig(
@@ -332,29 +341,31 @@ def walk_query_phase2_astra(
         )
 
         init_path = segment_dir / "query_grad_segment_init"
-        launch_distributed_run(
-            "apply_hessian",
-            apply_worker,
-            [
-                EkfacConfig(
-                    hessian_method_path=str(hessian_path),
-                    gradient_path=str(query_grad_paths[l]),
-                    run_path=str(init_path),
-                    ev_correction=True,
-                ),
-                inversion_cfg,
-            ],
-            index_cfg.distributed,
-        )
+        if prepare_step(init_path, resume=resume):
+            launch_distributed_run(
+                "apply_hessian",
+                apply_worker,
+                [
+                    EkfacConfig(
+                        hessian_method_path=str(hessian_path),
+                        gradient_path=str(query_grad_paths[l]),
+                        run_path=str(partial_path(init_path)),
+                        ev_correction=True,
+                    ),
+                    inversion_cfg,
+                ],
+                index_cfg.distributed,
+            )
+            promote_step(init_path)
 
         model_path = segment_dir / "averaged_model"
-        average_checkpoints(ckpts, model_path)
+        if prepare_step(model_path, resume=resume):
+            average_checkpoints(ckpts, model_path)
 
         astra_index_cfg = deepcopy(index_cfg)
         astra_index_cfg.model = str(model_path)
         astra_index_cfg.tokenizer = index_cfg.tokenizer or index_cfg.model
         astra_index_cfg.projection_dim = 0
-        dst = segment_dir / "query_grad_segment"
         run_astra(
             astra_index_cfg,
             str(query_grad_paths[l]),
@@ -365,7 +376,6 @@ def walk_query_phase2_astra(
             replace(astra_cfg, lr=astra_cfg.lr * damping),
             ev_correction=True,
         )
-        query_grad_segment_paths.append(dst)
 
     return query_grad_segment_paths
 
