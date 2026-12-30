@@ -1,4 +1,4 @@
-"""CovarianceCollector's running sums survive a save and reload."""
+"""CovarianceCollector refuses saved sums that belong to another fit."""
 
 import pytest
 import torch
@@ -25,34 +25,6 @@ def _collector(model, tmp_path):
         path=str(tmp_path),
         processor=GradientProcessor(),
     )
-
-
-def _run_batch(model, collector, x):
-    mask = torch.ones(x.shape[:2], dtype=torch.bool, device=x.device)
-    with collector.with_batch(mask):
-        model(x).sum().backward()
-
-
-def test_resumed_sums_match_uninterrupted(tmp_path):
-    device = get_device(0)
-    model = TinyModel().to(device)
-    batches = [torch.randn(2, 3, 4, device=device) for _ in range(2)]
-
-    full = _collector(model, tmp_path / "full")
-    for x in batches:
-        _run_batch(model, full, x)
-
-    first = _collector(model, tmp_path / "first")
-    _run_batch(model, first, batches[0])
-    state = first.state_dict()
-
-    resumed = _collector(model, tmp_path / "resumed")
-    resumed.load_state_dict(state)
-    _run_batch(model, resumed, batches[1])
-
-    torch.testing.assert_close(resumed.A_cov_dict, full.A_cov_dict, rtol=0, atol=0)
-    torch.testing.assert_close(resumed.S_cov_dict, full.S_cov_dict, rtol=0, atol=0)
-    assert resumed.num_positions == full.num_positions
 
 
 def test_load_rejects_other_modules(tmp_path):

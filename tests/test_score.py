@@ -104,6 +104,8 @@ def test_large_gradients_query(tmp_path: Path, dataset):
             "--truncation",
             "--token_batch_size",
             "256",
+            "--nproc_per_node",
+            "1",
         ),
         cwd=tmp_path,
         env=bergson_env(),

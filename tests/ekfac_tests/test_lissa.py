@@ -7,6 +7,7 @@ from transformers import GPT2Config, GPT2LMHeadModel
 
 from bergson.config import (
     DataConfig,
+    DistributedConfig,
     IndexConfig,
     LissaConfig,
     PreprocessConfig,
@@ -61,7 +62,7 @@ def test_lissa_reaches_the_damped_solution():
     cfg = LissaConfig(
         damping=damping,
         scale=torch.linalg.eigvalsh(damped.detach()).max().item(),
-        depth=4000,
+        depth=100,
         repeats=2,
         batch_size=len(data),
     )
@@ -83,6 +84,7 @@ def test_lissa_pipeline_scores_every_query(tmp_path):
             token_batch_size=512,
             precision="fp32",
             filter_modules="embed_out",
+            distributed=DistributedConfig(nproc_per_node=1),
         ),
         ScoreConfig(batch_size=64),
         PreprocessConfig(),

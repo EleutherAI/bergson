@@ -109,6 +109,8 @@ def test_auto_batch_size_build(tmp_path: Path, extra: list[str]):
                 "--token_batch_size",
                 "512",
                 "--auto_batch_size",
+                "--nproc_per_node",
+                "1",
                 *extra,
             ),
             cwd=tmp_path,

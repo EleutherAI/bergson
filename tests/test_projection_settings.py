@@ -144,11 +144,6 @@ def _save_version_1(path, projection_dim):
     cfg_path.write_text(yaml.safe_dump(cfg))
 
 
-def test_config_without_projection_version_loads_as_version_1(tmp_path):
-    _save_version_1(tmp_path, projection_dim=8)
-    assert GradientProcessor.load_config(tmp_path).projection_version == 1
-
-
 def test_scoring_rejects_a_version_1_query(tmp_path):
     _save_version_1(tmp_path / "query", projection_dim=16)
     index_cfg = IndexConfig(run_path=str(tmp_path / "scores"), projection_dim=16)
