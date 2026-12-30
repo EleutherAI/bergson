@@ -184,11 +184,12 @@ def hessian_pipeline(
 
     # ── Step 4: Score training examples ───────────────────────────────────
     print("Step 4/4: Scoring training data against transformed query...")
-    if not _step_complete(scores_path, resume):
+    if not _step_complete(scores_path, resume, resumable=True):
         score_index_cfg = deepcopy(index_cfg)
         score_index_cfg.run_path = scores_path
         score_cfg.query_path = transformed_query_path
         score_cfg.higher_is_better = True
+        score_cfg.resume = resume
         if precondition_index:
             preprocess_cfg = replace(
                 preprocess_cfg,

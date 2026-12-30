@@ -903,6 +903,9 @@ class ScoreConfig(Serializable):
     """Precision (dtype) to convert the query and index gradients to before
     computing the scores. If "auto", the model's gradient dtype is used."""
 
+    resume: bool = False
+    """Continue an interrupted run, skipping the documents it already scored."""
+
     modules: list[str] = field(default_factory=list)
     """Modules to use for the query. If empty, all modules will be used."""
 

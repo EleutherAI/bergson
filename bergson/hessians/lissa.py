@@ -196,11 +196,12 @@ def lissa_pipeline(
             promote_step(solution_path)
 
     print("Step 3/3: Scoring training data against the LiSSA solutions...")
-    if not _step_complete(scores_path, resume):
+    if not _step_complete(scores_path, resume, resumable=True):
         score_index_cfg = deepcopy(index_cfg)
         score_index_cfg.run_path = scores_path
         score_cfg.query_path = solution_path
         score_cfg.higher_is_better = True
+        score_cfg.resume = resume
         _validate(score_index_cfg)
         save_run_config(
             Score(score_cfg, score_index_cfg, preprocess_cfg),

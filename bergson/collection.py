@@ -1,3 +1,4 @@
+import numpy as np
 from datasets import Dataset
 from transformers import PreTrainedModel
 
@@ -19,6 +20,7 @@ def collect_gradients(
     attention_cfgs: dict[str, AttentionConfig] | None = None,
     scorer: Scorer | None = None,
     preprocess_cfg: PreprocessConfig | None = None,
+    saved_losses: np.ndarray | None = None,
 ):
     """
     Compute gradients using the hooks specified in the GradientCollector.
@@ -33,6 +35,7 @@ def collect_gradients(
         preprocess_cfg=preprocess_cfg or PreprocessConfig(),
         attention_cfgs=attention_cfgs or {},
         filter_modules=cfg.filter_modules,
+        saved_losses=saved_losses,
     )
 
     computer = CollectorComputer(

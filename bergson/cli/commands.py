@@ -340,7 +340,8 @@ class Score(Serializable):
         if self.index_cfg.projection_dim != 0:
             print(f"Using a projection dimension of {self.index_cfg.projection_dim}. ")
 
-        validate_run_path(self.index_cfg)
+        if not self.score_cfg.resume or Path(self.index_cfg.run_path).exists():
+            validate_run_path(self.index_cfg)
         save_run_config(self, self.index_cfg.partial_run_path)
         score_dataset(self.index_cfg, self.score_cfg, self.preprocess_cfg)
 
