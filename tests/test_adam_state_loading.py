@@ -209,7 +209,7 @@ def test_load_factored_gpt2_conv1d_orientation(tmp_path):
     """
     from transformers.pytorch_utils import Conv1D
 
-    model = AutoModelForCausalLM.from_pretrained("sshleifer/tiny-gpt2")
+    model = AutoModelForCausalLM.from_pretrained("hf-internal-testing/tiny-random-gpt2")
     opt_state = _create_fake_factored_optimizer_state(model)
     opt_path = tmp_path / "optimizer.pt"
     torch.save(opt_state, opt_path)
@@ -667,9 +667,9 @@ def test_load_peft_hf_two_group_checkpoint(tmp_path):
     mapping must be reconstructed group-aware. bias="lora_only" interleaves
     trainable (no-decay) biases with the (decay) LoRA weights, which breaks
     the old positional convention."""
-    # tiny-gpt2's Conv1D layers have biases, so bias="lora_only" yields
+    # tiny-random-gpt2's Conv1D layers have biases, so bias="lora_only" yields
     # trainable (no-decay) bias params.
-    base = AutoModelForCausalLM.from_pretrained("sshleifer/tiny-gpt2")
+    base = AutoModelForCausalLM.from_pretrained("hf-internal-testing/tiny-random-gpt2")
     model = get_peft_model(
         base,
         LoraConfig(

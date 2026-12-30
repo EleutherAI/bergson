@@ -441,7 +441,7 @@ def test_callback_normalizers_match_offline_orientation(tmp_path: Path):
     from transformers.pytorch_utils import Conv1D
 
     model = AutoModelForCausalLM.from_pretrained(
-        "sshleifer/tiny-gpt2", dtype=torch.float32
+        "hf-internal-testing/tiny-random-gpt2", dtype=torch.float32
     )
     data = {"input_ids": [[1, 2, 3, 4, 5]] * 4}
     data["labels"] = data["input_ids"]
@@ -491,7 +491,7 @@ def test_callback_normalizers_match_offline_orientation(tmp_path: Path):
 def test_scale_by_lr_matches_adam_update(tmp_path: Path):
     """``scale_by_lr`` makes the normalizer produce ``lr * g / sqrt(v)``."""
     model = AutoModelForCausalLM.from_pretrained(
-        "sshleifer/tiny-gpt2", dtype=torch.float32
+        "hf-internal-testing/tiny-random-gpt2", dtype=torch.float32
     )
     data = {"input_ids": [[1, 2, 3, 4, 5]] * 4}
     data["labels"] = data["input_ids"]
@@ -500,7 +500,7 @@ def test_scale_by_lr_matches_adam_update(tmp_path: Path):
     def run(scale_by_lr: bool):
         torch.manual_seed(0)
         m = AutoModelForCausalLM.from_pretrained(
-            "sshleifer/tiny-gpt2", dtype=torch.float32
+            "hf-internal-testing/tiny-random-gpt2", dtype=torch.float32
         )
         args = TrainingArguments(
             output_dir=str(tmp_path / f"out_{scale_by_lr}"),

@@ -1,8 +1,9 @@
-"""gpt-oss checkpoints store their expert weights quantized. transformers
-dequantizes them to bf16 whatever dtype the rest of the model is loaded in."""
+"""gpt-oss checkpoints store their expert weights quantized. bergson has
+transformers dequantize them, to bf16 whatever dtype the rest of the model is
+loaded in."""
 
 import torch
-from transformers import AutoModelForCausalLM, PreTrainedModel
+from transformers import AutoModelForCausalLM, Mxfp4Config, PreTrainedModel
 
 from bergson.config import IndexConfig
 from bergson.utils.worker_utils import setup_model_and_peft
@@ -20,7 +21,10 @@ def load(tmp_path, moe_experts=""):
     model, _ = setup_model_and_peft(cfg)
     assert isinstance(model, PreTrainedModel)
     reference = AutoModelForCausalLM.from_pretrained(
-        MODEL, dtype=torch.float32, use_kernels=False
+        MODEL,
+        dtype=torch.float32,
+        use_kernels=False,
+        quantization_config=Mxfp4Config(dequantize=True),
     )
     return model, reference.to(model.device)
 
@@ -37,7 +41,7 @@ def test_quantized_experts_keep_their_weights(tmp_path):
 def test_expanded_bf16_experts_match_transformers(tmp_path):
     model, reference = load(tmp_path, moe_experts="model.layers.*.mlp.experts")
     dtypes = {param.dtype for param in model.parameters()}
-    assert dtypes == {torch.bfloat16, torch.float32}
+    assert dtypes == {param.dtype for param in reference.parameters()}
 
     torch.manual_seed(0)
     ids = torch.randint(1, 1000, (4, 24), device=model.device)
