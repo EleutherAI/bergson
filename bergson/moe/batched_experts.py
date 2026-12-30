@@ -150,6 +150,12 @@ class ExpertSums(Protocol):
     layer: ExpertLayer
     has_targets: bool
     """Whether any of the layer's modules has rows to sum."""
+    saved_outputs: list[Tensor]
+    """The experts' outputs from passes that will be run again."""
+
+    def will_rerun(self) -> bool:
+        """Whether this is the first of a checkpointed layer's two passes."""
+        ...
 
     def collected(self) -> Tensor | None:
         """Mask [N*S] of the tokens to sum, or None for all of them."""
@@ -157,8 +163,8 @@ class ExpertSums(Protocol):
 
     def begin(self, documents: Tensor, experts: Tensor, summed: Tensor | None) -> Any:
         """Count the (token, expert) pairs, given each one's document and expert
-        and whether to sum it, or None to sum them all. The counts'
-        ``group_sizes`` are the same on every rank."""
+        and whether to sum it, or None to sum them all. If the layer has targets,
+        the counts' ``group_sizes`` are the same on every rank."""
         ...
 
     def add(
@@ -208,9 +214,12 @@ class ExpertsFunction(torch.autograd.Function):
         sums: ExpertSums,
         routing: Routing,
         counts: Any,
+        saved: list[Tensor],
     ) -> Tensor:
         ctx.save_for_backward(hidden_states, weights)
         ctx.sums, ctx.routing, ctx.counts = sums, routing, counts
+        if saved:
+            return saved.pop()
         layer = sums.layer
         out = hidden_states.new_zeros(hidden_states.shape[0], layer.features("down")[1])
         for experts, _ in layer.group(routing.sizes):
@@ -266,7 +275,7 @@ class ExpertsFunction(torch.autograd.Function):
 
             sums.add("up", experts, x, g_up, ctx.counts)
             sums.add("down", experts, activated.detach(), g_down, ctx.counts)
-        return grad_hidden, grad_weights, None, None, None
+        return grad_hidden, grad_weights, None, None, None, None
 
 
 def run_experts(
@@ -279,20 +288,34 @@ def run_experts(
 ) -> Tensor:
     """Run every expert on the tokens of ``hidden_states`` [N*S, hidden] routed to
     it, giving ``sums`` its rows in the backward pass. ``expert``, ``token`` and
-    ``weights`` describe each (token, expert) pair, sorted by expert then token."""
+    ``weights`` describe each (token, expert) pair, sorted by expert then token.
+
+    A checkpointed layer's experts run in its first pass only. Its second pass takes
+    their output from the first, and only prepares the backward pass, which runs
+    them again itself."""
     # The backward pass gives ``sums`` its rows, so it has to reach this layer
     if sums.has_targets:
         hidden_states = start_gradient(hidden_states)
     seq_len = hidden_states.shape[0] // num_examples
     collected = sums.collected()
     summed = None if collected is None else collected[token]
-    counts = sums.begin(token // seq_len, expert, summed)
+    # Counting communicates, and only the backward pass reads the counts
+    counts = None
+    if torch.is_grad_enabled():
+        counts = sums.begin(token // seq_len, expert, summed)
     if summed is not None:
         order = (expert * 2 + ~summed).argsort(stable=True)
         token, weights = token[order], weights[order]
     with torch.no_grad():
         sizes = torch.bincount(expert, minlength=len(sums.layer.projections["up"]))
         routing = Routing(token, sizes.cumsum(0) - sizes, sizes.tolist())
-    out = ExpertsFunction.apply(hidden_states, weights, sums, routing, counts)
+    # A layer that runs several times reruns its last pass first
+    saved = []
+    if torch.is_grad_enabled() and sums.saved_outputs:
+        saved = [sums.saved_outputs.pop()]
+    out = ExpertsFunction.apply(hidden_states, weights, sums, routing, counts, saved)
     assert isinstance(out, Tensor)
+    if sums.will_rerun():
+        # The rest of the layer could change its input in place
+        sums.saved_outputs.append(out.clone())
     return out

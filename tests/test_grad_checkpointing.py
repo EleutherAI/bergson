@@ -8,6 +8,7 @@ import torch
 from datasets import Dataset
 from transformers import AutoModelForCausalLM, NemotronHConfig, PreTrainedModel
 
+import bergson.hessians.expert_sums as expert_sums
 from bergson import GradientProcessor, collect_gradients
 from bergson.collector.grad_checkpointing import grad_checkpointing
 from bergson.config import HessianConfig, IndexConfig
@@ -15,6 +16,7 @@ from bergson.data import load_module_gradients
 from bergson.hessians.hessian_approximations import fit_factored_hessians
 from bergson.hessians.kfac import CovarianceCollector
 from bergson.moe import expand_moe
+from bergson.moe.batched_experts import ExpertLayer
 from bergson.utils.utils import get_device, get_layer_list
 from tests.ekfac_tests.test_module_ownership import full_matrices
 from tests.test_moe import PATTERN, build_model
@@ -157,3 +159,42 @@ def test_first_run_keeps_no_activations(tmp_path: Path):
 
     assert saved[True] < saved[False] / 4
     assert all("forward" not in vars(layer) for layer in get_layer_list(model))
+
+
+def test_experts_run_no_more_often(tmp_path: Path, monkeypatch):
+    """Checkpointed experts run as often as others, and only the second run of a
+    layer with experts to fit counts its rows on every rank."""
+    projections, gathers = [], []
+    project, counts = ExpertLayer.project, expert_sums.RoutedCounts
+
+    def counted_project(self, *args):
+        projections.append(args[0])
+        return project(self, *args)
+
+    def counted_counts(*args, gather=True):
+        gathers.append(gather)
+        return counts(*args, gather=gather)
+
+    monkeypatch.setattr(ExpertLayer, "project", counted_project)
+    monkeypatch.setattr(expert_sums, "RoutedCounts", counted_counts)
+    x = torch.arange(12, device=get_device(0)).view(2, 6)
+
+    runs = {}
+    for checkpointing in (False, True):
+        projections.clear(), gathers.clear()
+        model = network("mixtral")
+        expert = "layers.1.mlp.experts.expert_0.gate_up_proj"
+        collector = CovarianceCollector(
+            model=model.base_model,
+            path=str(tmp_path),
+            dtype=torch.float64,
+            target_modules={"layers.0.self_attn.q_proj", expert},
+        )
+        with (
+            grad_checkpointing(model, collector, checkpointing),
+            collector.with_batch(torch.ones_like(x, dtype=torch.bool)),
+        ):
+            model.base_model(x).last_hidden_state.sum().backward()
+        assert sorted(gathers) == [False, True]
+        runs[checkpointing] = len(projections)
+    assert runs[True] == runs[False]
