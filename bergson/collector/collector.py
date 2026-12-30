@@ -1,11 +1,12 @@
 import functools
+import inspect
 import math
 import os
 from abc import ABC, abstractmethod
 from contextlib import ContextDecorator, nullcontext
 from dataclasses import astuple, dataclass, field
 from fnmatch import fnmatchcase
-from typing import Callable, Iterator, Literal, Mapping, Optional
+from typing import Any, Callable, Iterator, Literal, Mapping, Optional
 
 import torch
 import torch.distributed as dist
@@ -14,6 +15,7 @@ import torch.nn.functional as F
 from datasets import Dataset
 from jaxtyping import Float
 from peft import PeftModel
+from peft.tuners.tuners_utils import BaseTunerLayer
 from torch import Tensor
 from torch.profiler import (
     ProfilerActivity,
@@ -1053,6 +1055,53 @@ def token_losses(
     ).reshape_as(labels)
 
 
+LOSS_CHUNK_NUMEL = 1 << 27
+"""Logits the loss and its gradient are computed on at once (512 MB in fp32)."""
+
+
+def labeled_logits(model, x: Tensor, y: Tensor) -> tuple[Tensor, Tensor]:
+    """Logits ``[batch, positions, vocab]`` and next-token labels ``[batch,
+    positions]`` at the positions where any document of the batch has a label.
+
+    The other positions have no loss, so models that take ``logits_to_keep`` skip
+    their output layer there."""
+    labels = y[:, 1:]
+    base: Any = model.get_base_model() if isinstance(model, PeftModel) else model
+    # A collector hooks an output layer with an adapter, and needs every position
+    adapted = isinstance(base.get_output_embeddings(), BaseTunerLayer)
+    if adapted or "logits_to_keep" not in inspect.signature(base.forward).parameters:
+        return model(x).logits[:, :-1], labels
+
+    keep = (labels != -100).any(0).nonzero().squeeze(-1)
+    return model(x, logits_to_keep=keep).logits, labels[:, keep]
+
+
+def backward_in_chunks(
+    logits: Tensor,
+    labels: Tensor,
+    weights: Tensor | float,
+    loss_fn: Callable[[Tensor, Tensor], Tensor],
+) -> Tensor:
+    """Backpropagate the sum of every document's loss times its weight, and return
+    the unweighted losses ``[batch]``.
+
+    ``loss_fn`` maps logits and labels to per-token losses. It runs on a few
+    positions at a time, as its softmax and gradient each take as much memory as
+    the logits it is given."""
+    step = max(1, LOSS_CHUNK_NUMEL // (logits.size(0) * logits.size(-1)))
+    gradient = torch.empty_like(logits)
+    losses = []
+    for start in range(0, logits.size(1), step):
+        chunk = slice(start, start + step)
+        part = logits[:, chunk].detach().requires_grad_(True)
+        part_losses = loss_fn(part, labels[:, chunk])
+        loss = (part_losses.sum(1) * weights).sum()
+        (gradient[:, chunk],) = torch.autograd.grad(loss, part)
+        losses.append(part_losses.detach())
+    logits.backward(gradient)
+    return torch.cat(losses, dim=1).sum(1)
+
+
 def fwd_bwd_factory(cfg: IndexConfig) -> Callable:
     """
     Create a forward/backward function based on the configuration.
@@ -1076,33 +1125,37 @@ def fwd_bwd_factory(cfg: IndexConfig) -> Callable:
     """
 
     def fwd_bwd(model, x: Tensor, y: Tensor, batch: dict):
-        logits = model(x).logits[:, :-1]
-        masks = y[:, 1:] != -100
+        logits, labels = labeled_logits(model, x, y)
+        masks = labels != -100
         denoms = (
             masks.sum(dim=1, dtype=model.dtype) if cfg.loss_reduction == "mean" else 1.0
         )
+        advantage = 1.0
+        if "advantage" in batch:
+            advantage = torch.tensor(batch["advantage"], device=logits.device)
 
         if cfg.loss_fn == "kl":
             with torch.inference_mode():
                 set_peft_enabled(model, False)
-                ref_lps = torch.log_softmax(model(x).logits[:, :-1], dim=-1)
+                ref_lps = torch.log_softmax(labeled_logits(model, x, y)[0], dim=-1)
                 set_peft_enabled(model, True)
 
             ft_lps = torch.log_softmax(logits, dim=-1)
 
             # Compute average KL across all unmasked tokens
             kls = torch.sum(ft_lps.exp() * (ft_lps - ref_lps), dim=-1)
-            losses = torch.sum(kls * masks, dim=-1) / denoms
-            if "advantage" in batch:
-                losses *= torch.tensor(batch["advantage"], device=losses.device)
-
+            losses = torch.sum(kls * masks, dim=-1) / denoms * advantage
+            losses.sum().backward()
         else:
-            losses = token_losses(cfg.loss_fn, logits, y[:, 1:], cfg.label_smoothing)
-            losses = losses.sum(1) / denoms
-            if "advantage" in batch:
-                losses *= torch.tensor(batch["advantage"], device=losses.device)
-
-        losses.sum().backward()
+            weights = advantage / denoms
+            losses = weights * backward_in_chunks(
+                logits,
+                labels,
+                weights,
+                lambda logits, labels: token_losses(
+                    cfg.loss_fn, logits, labels, cfg.label_smoothing
+                ),
+            )
         model.zero_grad()
 
         return losses
@@ -1120,38 +1173,34 @@ def fwd_bwd_hessian_factory(
                 model(x)
             return None
 
-        logits = model(x).logits[:, :-1]
-        masks = y[:, 1:] != -100
-        denoms = (
-            masks.sum(dim=1, dtype=model.dtype)
-            if index_cfg.loss_reduction == "mean"
-            else 1.0
-        )
-        if hessian_cfg.use_dataset_labels:
-            losses = token_losses(index_cfg.loss_fn, logits, y[:, 1:])
-        else:
+        def loss_fn(logits: Tensor, labels: Tensor) -> Tensor:
+            if hessian_cfg.use_dataset_labels:
+                return token_losses(index_cfg.loss_fn, logits, labels)
+
             with torch.no_grad():
                 probs = F.softmax(logits, dim=-1)
                 sampled_tokens = torch.multinomial(
                     probs.reshape(-1, probs.size(-1)),
                     num_samples=1,
                     replacement=True,
-                ).reshape_as(y[:, 1:])
+                ).reshape_as(labels)
+                del probs
                 # Only positions with a dataset label get a loss, as with
                 # use_dataset_labels; padding would otherwise reach real
                 # positions through attention.
-                sampled_tokens = sampled_tokens.masked_fill(~masks, -100)
-            losses = F.cross_entropy(
-                logits.reshape(-1, logits.size(-1)),
-                sampled_tokens.flatten(),
-                reduction="none",
-            ).reshape_as(y[:, 1:])
-        losses = losses.sum(1)
+                sampled_tokens = sampled_tokens.masked_fill(labels == -100, -100)
+            return token_losses("ce", logits, sampled_tokens)
 
+        logits, labels = labeled_logits(model, x, y)
+        denoms = (
+            (labels != -100).sum(dim=1, dtype=model.dtype)
+            if index_cfg.loss_reduction == "mean"
+            else 1.0
+        )
         # A document's gradient outer product estimates the Hessian of its
         # summed loss; dividing the gradient by sqrt(denoms) rather than denoms
         # gives the Hessian of its mean loss, which is 1/denoms times smaller.
-        (losses / denoms**0.5).sum().backward()
+        losses = backward_in_chunks(logits, labels, denoms**-0.5, loss_fn)
         model.zero_grad()
 
         return losses / denoms
