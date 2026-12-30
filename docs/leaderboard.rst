@@ -21,6 +21,9 @@ Indicative performance of data attribution methods in the finetuning regime.
    * - Unrolled Gauss-Newton
      - 0.084 [0.072, 0.096]
      - 0.819 [0.806, 0.829]
+   * - ASTRA-SOURCE (Adam)
+     - 0.077 [0.066, 0.090]
+     - 0.702 [0.683, 0.718]
    * - EKFAC + CG
      - 0.077 [0.066, 0.089]
      - 0.685 [0.664, 0.702]
@@ -211,6 +214,9 @@ Eigenvalue-corrected Shampoo
 
 SOURCE
    SOURCE uses a weighted combination of Hessian approximations fit on different segments of the training trajectory, so it may perform relatively better in longer or multi-phase training runs.
+
+ASTRA-SOURCE
+   ASTRA-SOURCE refines each segment's EKFAC solve in SOURCE with ASTRA. Its learning rate was chosen by a small grid search against the ASTRA objective on held-out queries.
 
 TrackStar
    TrackStar is a highly efficient method that can more readily scale to pretraining via a reusable compressed gradient store. Presumably it's designed to be used as the first stage of a data search pipeline that eventually uses a more powerful influence function to re-rank the top-k items.

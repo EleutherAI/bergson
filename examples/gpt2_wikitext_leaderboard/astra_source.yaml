@@ -1,0 +1,61 @@
+# ASTRA-SOURCE (Wang et al. 2025) for the 1_magic.yaml model: the
+# Adam-preconditioned SOURCE of source.yaml with each segment's EKFAC solve
+# refined by ASTRA. The step size was chosen on held-out queries
+# (`test[50:60]`) from 3e-3, 1e-3, 3e-4, 1e-4, 3e-5 and 1e-5 by the lowest
+# mean final / |step-0| objective.
+# LDS: examples/gpt2_wikitext_leaderboard/lds_from_bank.py --sign loss.
+
+# Run with `bergson examples/gpt2_wikitext_leaderboard/astra_source.yaml`
+
+run_path: runs/compare_wikitext/astra_source_adam
+steps:
+  - approxunrolling:
+      index_cfg:
+        run_path: runs/compare_wikitext/astra_source_adam
+        model: runs/compare_wikitext/interval/exported/checkpoint-72
+        overwrite: false
+        precision: fp32
+        # GPT-2's max context length is 1024.
+        token_batch_size: 1024
+        # GPT-2 uses an nn.Linear for its LM head.
+        filter_modules: "lm_head"
+        distributed:
+          nproc_per_node: 8
+          nnode: 1
+        data:
+          dataset: EleutherAI/bergson-wikitext-512-chunks
+          split: "train"
+          chunk_length: 0
+
+      hessian_cfg:
+        method: kfac
+        hessian_dtype: fp32
+        ev_correction: true
+
+      approx_unrolling_cfg:
+        checkpoints:
+          - runs/compare_wikitext/interval/checkpoints/step_12.ckpt
+          - runs/compare_wikitext/interval/checkpoints/step_24.ckpt
+          - runs/compare_wikitext/interval/checkpoints/step_36.ckpt
+          - runs/compare_wikitext/interval/checkpoints/step_48.ckpt
+          - runs/compare_wikitext/interval/checkpoints/step_60.ckpt
+          - runs/compare_wikitext/interval/checkpoints/step_72.ckpt
+        segments: 3
+        use_adam_preconditioner: true
+        query:
+          dataset: EleutherAI/bergson-wikitext-512-chunks
+          split: "test[0:50]"
+          chunk_length: 0
+          # One score column per query, for per-query LDS.
+          aggregation: none
+        astra:
+          num_steps: 300
+          lr: 1.0e-4
+          momentum: 0.9
+          batch_size: 16
+          micro_batch_size: 8
+          lr_decay: 0.9
+          lr_decay_interval: 100
+          # The mean number of loss terms per training chunk, since the
+          # losses are summed over tokens.
+          adam_loss_scale: 511

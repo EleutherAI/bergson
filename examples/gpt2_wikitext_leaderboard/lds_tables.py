@@ -25,6 +25,7 @@ LABELS = {
     "trak_ens": "TRAK (8-model ensemble)",
     "source": "SOURCE",
     "source_adam": "SOURCE (Adam)",
+    "astra_source_adam": "ASTRA-SOURCE (Adam)",
     "trackstar_p16": "TrackStar (no optimizer correction, projection 16)",
     "trackstar_adam_p16": "TrackStar (Adam, projection 16)",
     "trackstar_p32": "TrackStar (no optimizer correction, projection 32)",

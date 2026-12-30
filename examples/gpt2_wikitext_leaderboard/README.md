@@ -13,6 +13,7 @@ Every method scores the same 50 test chunks (`test[0:50]`). We report the QLD an
 | MAGIC (per-query) | 0.100 | [0.090, 0.112] | 0.931 | [0.925, 0.936] | 0.933 | 0.804 | 0.970 | 50/50 |
 | Unrolled Gauss-Newton | 0.084 | [0.072, 0.096] | 0.819 | [0.806, 0.829] | 0.829 | 0.651 | 0.912 | 50/50 |
 | MAGIC (cross-seed) | 0.098 | [0.087, 0.110] | 0.829 | [0.815, 0.840] | 0.836 | 0.658 | 0.932 | 50/50 |
+| ASTRA-SOURCE (Adam) | 0.077 | [0.066, 0.090] | 0.702 | [0.683, 0.718] | 0.704 | 0.524 | 0.847 | 50/50 |
 | EKFAC + CG | 0.077 | [0.066, 0.089] | 0.685 | [0.664, 0.702] | 0.699 | 0.457 | 0.805 | 50/50 |
 | EKFAC + ASTRA | 0.076 | [0.064, 0.089] | 0.605 | [0.581, 0.625] | 0.614 | 0.201 | 0.811 | 50/50 |
 | Eigenvalue-corrected Shampoo + ASTRA | 0.072 | [0.061, 0.085] | 0.625 | [0.604, 0.643] | 0.644 | 0.095 | 0.805 | 49/50 |
@@ -55,6 +56,8 @@ KFAC is `kfac.yaml`: the Kronecker factors and damping of `ekfac.yaml` without t
 EKFAC + ASTRA takes queries 15 and 44 from the lr 1e-6 step of `ekfac_astra.yaml` (`ekfac_astra_scores.yaml`).
 
 The ASTRA lr should be tuned on the query.
+
+ASTRA-SOURCE (Adam) is `astra_source.yaml`: the SOURCE (Adam) row with each segment's EKFAC solve refined by 300 ASTRA steps (momentum 0.9, 16 chunks per step, step size decayed by 0.9 every 100 steps). Its step size 1e-4 has the lowest mean final / |step-0| ASTRA objective on the held-out queries `test[50:60]` among 3e-3, 1e-3, 3e-4, 1e-4, 3e-5 and 1e-5; the three larger values diverged on some held-out queries. On the 50 scored queries every solve ended below its starting objective.
 
 LiSSA is `lissa.yaml`, the influence function of Bae et al. (2022): each query's damped Gauss-Newton Hessian inverse `(G + 0.01 I)^-1 q`, estimated by LiSSA with the paper's Transformer settings (5,000 terms, 5 repeats) on fresh 8-chunk batches, with each chunk's loss the mean over its tokens as in the paper; the scale 50 is the smallest of the paper's grid (10 to 500) that stays bounded over 5,000 terms (10 and 25 diverge on some queries). At depth 5,000 the estimates have not fully converged: their norm still changes by 5.8% (median) over the last 500 terms. It ran 25.4 h on 8 A40s.
 
@@ -105,6 +108,7 @@ bergson examples/gpt2_wikitext_leaderboard/shampoo.yaml
 bergson examples/gpt2_wikitext_leaderboard/trackstar.yaml       # projection 16/32/64
 bergson examples/gpt2_wikitext_leaderboard/trackstar_adam.yaml  # projection 16/32/64
 bergson examples/gpt2_wikitext_leaderboard/source.yaml          # plain and Adam-preconditioned
+bergson examples/gpt2_wikitext_leaderboard/astra_source.yaml    # Adam-preconditioned SOURCE refined by ASTRA
 for i in 0 1 2 3; do bergson examples/gpt2_wikitext_leaderboard/trak_ensemble/train_s$i.yaml; done           # eight 50%-subset models
 bergson examples/gpt2_wikitext_leaderboard/trak.yaml                # scores the eight subset models and averages them
 bergson examples/gpt2_wikitext_leaderboard/gradient_cosine.yaml # full and projected gradients
@@ -126,11 +130,11 @@ python examples/gpt2_wikitext_leaderboard/lds_from_bank.py --validation runs/com
 for m in ekfac lissa ekfac_astra_cg ekfac_astra_exact_replication ekfac_astra kfac kfac_psift ekfac_psift shampoo trackstar_p16 trackstar_p32 trackstar_p64 trackstar_adam_p16 trackstar_adam_p32 trackstar_adam_p64 gradient_cosine gradient_cosine_projected gradient_dot; do python examples/gpt2_wikitext_leaderboard/lds_from_bank.py --sign grad --scores runs/compare_wikitext/$m/scores --bank runs/compare_wikitext/random --out runs/compare_wikitext/lds_$m.json; done
 python examples/gpt2_wikitext_leaderboard/lds_from_bank.py --sign grad --scores runs/compare_wikitext/trak/scores --bank runs/compare_wikitext/random --out runs/compare_wikitext/lds_trak_ens.json
 for b in bm25 semantic qwen3 sae activation activation_ekfac activation_ekfac_p64 llm_judge; do python examples/gpt2_wikitext_leaderboard/lds_from_bank.py --sign loss --scores runs/compare_wikitext/baselines/${b}_scores/scores --bank runs/compare_wikitext/random --out runs/compare_wikitext/lds_$b.json; done
-for m in unrolled_gauss_newton source source_adam; do python examples/gpt2_wikitext_leaderboard/lds_from_bank.py --sign loss --scores runs/compare_wikitext/$m/scores --bank runs/compare_wikitext/random --out runs/compare_wikitext/lds_$m.json; done
+for m in unrolled_gauss_newton source source_adam astra_source_adam; do python examples/gpt2_wikitext_leaderboard/lds_from_bank.py --sign loss --scores runs/compare_wikitext/$m/scores --bank runs/compare_wikitext/random --out runs/compare_wikitext/lds_$m.json; done
 python examples/gpt2_wikitext_leaderboard/qld_from_filters.py runs/compare_wikitext runs/compare_wikitext/random
 python examples/gpt2_wikitext_leaderboard/lds_tables.py runs/compare_wikitext
 ```
 
 ## Notes
 
-EKFAC, KFAC, Eigenvalue-corrected Shampoo, TRAK, TrackStar and gradient dot-product scores are influence-signed (higher = proponent) and MAGIC and SOURCE loss-signed, hence `--sign`; the baseline scripts already write loss-signed matrices (negated similarity), so their score directories need no sign flip. `filters/` reuses the bank's random retrains as the matched control.
+EKFAC, KFAC, Eigenvalue-corrected Shampoo, TRAK, TrackStar and gradient dot-product scores are influence-signed (higher = proponent) and MAGIC, SOURCE and ASTRA-SOURCE loss-signed, hence `--sign`; the baseline scripts already write loss-signed matrices (negated similarity), so their score directories need no sign flip. `filters/` reuses the bank's random retrains as the matched control.
