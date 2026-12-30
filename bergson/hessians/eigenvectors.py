@@ -16,7 +16,6 @@ from bergson.hessians.expert_sums import ExpertCorrections, attach_expert_sums
 from bergson.hessians.sharded_computation import (
     BackgroundSaves,
     OwnerGathers,
-    ShardedMul,
     assign_module_owners,
     gather_batch_shapes,
     local_modules,
@@ -83,14 +82,19 @@ def fair_distribute_by_cost(
     return result
 
 
-def rotate_documents(grads: Tensor, eigen_g: Tensor, eigen_a: Tensor) -> Tensor:
+def rotate_documents(
+    grads: Tensor, eigen_g: Tensor | None, eigen_a: Tensor | None
+) -> Tensor:
     """``eigen_g^T @ G @ eigen_a`` for each document's gradient ``G`` in
-    ``grads`` [N, O, I], as two matrix products that each read their
-    eigenvectors once for all the documents."""
+    ``grads`` [N, O, I], as matrix products that each read their eigenvectors
+    once for all the documents. A side given as None is left as it is."""
     n, o, i = grads.shape
-    left = eigen_g.mT @ grads.transpose(0, 1).reshape(o, n * i)  # [O, N I]
-    left = left.view(o, n, i).transpose(0, 1).reshape(n * o, i)  # [N O, I]
-    return (left @ eigen_a).view(n, o, i)
+    if eigen_g is not None:
+        left = eigen_g.mT @ grads.transpose(0, 1).reshape(o, n * i)  # [O, N I]
+        grads = left.view(o, n, i).transpose(0, 1)
+    if eigen_a is not None:
+        grads = (grads.reshape(n * o, i) @ eigen_a).view(n, o, i)
+    return grads
 
 
 @dataclass(kw_only=True)
@@ -144,7 +148,6 @@ class LambdaCollector(HookCollectorBase):
 
     def setup(self) -> None:
         """Load eigenvectors and initialize storage."""
-        self.shard_computer = ShardedMul()
         self.device = get_device(self.rank)
 
         eigen_src = self.eigen_path or self.path
@@ -152,8 +155,8 @@ class LambdaCollector(HookCollectorBase):
         # Initialize accumulators
         self.eigenvalue_corrections = {}
         self.transformed_a_cache = {}
-        # Activations of modules that send their gradients, apart from the rotated
-        # ones because an earlier batch's rows may still be on their way.
+        # Activations rotated in the backward pass, apart from the ones sent to be
+        # rotated because an earlier batch's rows may still be on their way.
         self.a_cache: dict[str, Tensor] = {}
         self.correction_shapes = {
             name: (out_dim, in_dim + collect_bias)
@@ -330,42 +333,47 @@ class LambdaCollector(HookCollectorBase):
         if module._collect_bias:
             a = torch.cat([a, a.new_ones(*a.shape[:-1], 1)], dim=-1)  # [N, S, I+1]
 
-        if self.owners is not None and name in self.local:
-            self.transformed_a_cache[name] = a.to(self.dtype) @ self.eigen_a[name]
-            return
-        if self.owners is not None and self._sends_gradients(module):
-            # Kept for the backward hook; autograd holds this tensor already
+        if self.owners is None or name in self.local or self._sends_gradients(module):
+            # Kept for the backward hook, which rotates it or the gradient
             self.a_cache[name] = a
             return
-        if self.owners is not None:
-            self._send_rotated(
-                module,
-                a,
-                self.eigen_a,
-                lambda rotated: self.transformed_a_cache.__setitem__(name, rotated),
-            )
-            return
+        self._send_rotated(
+            module,
+            a,
+            self.eigen_a,
+            lambda rotated: self.transformed_a_cache.__setitem__(name, rotated),
+        )
 
-        # Transform: a @ eigen_a
-        transformed = self.shard_computer._matmul(
-            vector_nsa=a.to(self.dtype), matrix_cb=self.eigen_a[name]
-        )  # shape [N, S, I]
+    def _correction(self, name: str, a: Tensor, g: Tensor) -> Tensor:
+        """Every document's rotated gradient, squared and summed [O, I], from its
+        activations ``a`` [N, S, I] and gradients ``g`` [N, S, O].
 
-        # Cache for use in backward pass
-        self.transformed_a_cache[name] = transformed
+        Rotating a side's S rows before they are multiplied together costs S D^2,
+        and rotating that side of the [O, I] product instead O I D, so the
+        activations are rotated first when S < O, and the gradients when S < I."""
+        eigen_a, eigen_g = self.eigen_a[name], self.eigen_g[name]
+        rows, out_dim, in_dim = a.shape[1], g.shape[2], a.shape[2]
+        a, g = a.to(self.dtype), g.to(self.dtype)
+        a_first, g_first = rows <= out_dim, rows <= in_dim
+        if a_first:
+            a = a @ eigen_a
+        if g_first:
+            g = g @ eigen_g
+        rotated = rotate_documents(
+            torch.bmm(g.mT, a),
+            None if g_first else eigen_g,
+            None if a_first else eigen_a,
+        )
+        return rotated.square_().sum(0)
 
     def backward_hook(self, module: nn.Module, g: Tensor) -> None:
         """Transform gradients and compute eigenvalue corrections."""
         name = assert_type(str, module._name)
         # g shape: [N, S, O]
 
-        if self.owners is not None and name in self.local:
-            rotated_a = self.transformed_a_cache.pop(name)
-            rotated_g = g.to(self.dtype) @ self.eigen_g[name]
+        if name in self.local:
             self.eigenvalue_corrections[name].add_(
-                (torch.einsum("N S I, N S O -> N O I", rotated_a, rotated_g) ** 2).sum(
-                    dim=0
-                )
+                self._correction(name, self.a_cache.pop(name), g)
             )
             return
         if self.owners is not None and self._sends_gradients(module):
@@ -401,32 +409,15 @@ class LambdaCollector(HookCollectorBase):
             self._send_rotated(module, g, self.eigen_g, correct)
             return
 
-        # Transform: g @ eigen_g
-        transformed_g = self.shard_computer._matmul(
-            vector_nsa=g.to(self.dtype), matrix_cb=self.eigen_g[name]
-        )  # shape [N, S, O]
-
-        # Compute outer product: sum_n (transformed_a_n^T @ transformed_g_n)
-        # Einstein notation: [N, S, I] x [N, S, O] -> [N, O, I]
-        transformed_grad_shard = torch.einsum(
-            "N S I, N S O -> N O I", self.transformed_a_cache[name], transformed_g
-        )
-
-        # Square and sum over batch
-        transformed_grad = (transformed_grad_shard**2).sum(dim=0)
-
-        if name in self.local:
-            self.eigenvalue_corrections[name].add_(transformed_grad)
-            return
-
         # Summed on the CPU, past the device's budget
+        correction = self._correction(name, self.a_cache.pop(name), g)
         if name not in self.eigenvalue_corrections:
-            self.eigenvalue_corrections[name] = transformed_grad.to(device="cpu")
+            self.eigenvalue_corrections[name] = correction.to(device="cpu")
         else:
             self.eigenvalue_corrections[name] = self.eigenvalue_corrections[name].to(
                 device=self.device
             )
-            self.eigenvalue_corrections[name].add_(transformed_grad)
+            self.eigenvalue_corrections[name].add_(correction)
             self.eigenvalue_corrections[name] = self.eigenvalue_corrections[name].to(
                 device="cpu", non_blocking=False
             )

@@ -325,14 +325,26 @@ class ExpertCorrections(KfacExpertSums["LambdaCollector"]):
             return
         collector, device = self.collector, a.device
 
-        def rotate(x: Tensor, eigenvectors: dict[str, Tensor]) -> Tensor:
+        # Rotating R activation rows costs R I^2, and rotating D documents' [O, I]
+        # gradients instead D O I^2. Likewise R O^2 or D I O^2 for the gradient rows.
+        rows, num_nonzero = counts.sum(1).tolist(), counts.count_nonzero(1).tolist()
+        a_first = [r <= d * g.shape[2] for r, d in zip(rows, num_nonzero)]
+        g_first = [r <= d * a.shape[2] for r, d in zip(rows, num_nonzero)]
+
+        def rotate(
+            x: Tensor, eigenvectors: dict[str, Tensor], first: list[bool]
+        ) -> Tensor:
             """The rows of every name after each other, without the padding."""
-            rows = zip(names, x.to(collector.dtype), counts.sum(1).tolist())
+            x = x.to(collector.dtype)
             return torch.cat(
-                [x_i[:size] @ eigenvectors[name] for name, x_i, size in rows]
+                [
+                    x_i[:size] @ eigenvectors[name] if rotated else x_i[:size]
+                    for name, x_i, size, rotated in zip(names, x, rows, first)
+                ]
             )
 
-        a, g = rotate(a, collector.eigen_a), rotate(g, collector.eigen_g)
+        a = rotate(a, collector.eigen_a, a_first)
+        g = rotate(g, collector.eigen_g, g_first)
         sizes = counts.flatten()
         starts = sizes.cumsum(0) - sizes
         in_dim, out_dim, num_documents = a.shape[1], g.shape[1], counts.shape[1]
@@ -349,9 +361,9 @@ class ExpertCorrections(KfacExpertSums["LambdaCollector"]):
             column = torch.arange(longest, device=device)
             real = column < sizes[documents].to(device).unsqueeze(1)
             first = starts[documents].to(device).unsqueeze(1)
-            rows = torch.where(real, first + column, 0)
-            g_rows = g[rows].masked_fill_(~real.unsqueeze(-1), 0)
-            gradients = torch.bmm(g_rows.mT, a[rows]).unbind()  # [O, I] each
+            index = torch.where(real, first + column, 0)
+            g_rows = g[index].masked_fill_(~real.unsqueeze(-1), 0)
+            gradients = torch.bmm(g_rows.mT, a[index]).unbind()  # [O, I] each
 
             # A call may write to each total once, so a module's documents go in
             # different calls.
@@ -359,6 +371,10 @@ class ExpertCorrections(KfacExpertSums["LambdaCollector"]):
             seen: Counter[int] = Counter()
             for document, gradient in zip(documents, gradients):
                 module = document // num_documents
+                if not g_first[module]:
+                    gradient = collector.eigen_g[names[module]].mT @ gradient
+                if not a_first[module]:
+                    gradient = gradient @ collector.eigen_a[names[module]]
                 if seen[module] == len(calls):
                     calls.append({})
                 calls[seen[module]][module] = gradient
