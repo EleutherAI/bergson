@@ -12,6 +12,7 @@ from torch import Tensor
 from tqdm import tqdm
 
 from bergson.collector.collector import HookCollectorBase
+from bergson.hessians.expert_sums import ExpertCorrections, attach_expert_sums
 from bergson.hessians.sharded_computation import (
     BackgroundSaves,
     OwnerGathers,
@@ -268,6 +269,15 @@ class LambdaCollector(HookCollectorBase):
                 *collection_mask.shape, device=collection_mask.device
             )
         return self
+
+    def batch_experts(self) -> set[str]:
+        batched = attach_expert_sums(self, ExpertCorrections)
+        if self.owners is None:
+            for name in batched - self.eigenvalue_corrections.keys():
+                self.eigenvalue_corrections[name] = torch.zeros(
+                    self.correction_shapes[name], dtype=self.dtype
+                )
+        return batched
 
     def _send_rotated(
         self,
