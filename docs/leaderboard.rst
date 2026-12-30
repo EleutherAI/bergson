@@ -121,67 +121,73 @@ Per-token attribution scores, which attribute each training token's loss term, e
 
 .. list-table::
    :header-rows: 1
-   :widths: 50 50
+   :widths: 50 25 25
 
    * - Method
      - Proponent QLD [95% CI]
+     - LDS [95% CI]
    * - MAGIC
      - 1.375 [1.348, 1.403]
+     -
    * - Unrolled Gauss-Newton
      - 1.178 [1.145, 1.211]
+     -
    * - EKFAC + CG
      - 1.014 [0.986, 1.043]
+     -
    * - Eigenvalue-corrected Shampoo
      - 0.922 [0.887, 0.957]
+     -
    * - SOURCE (Adam, EKFAC)
      - 0.908 [0.877, 0.942]
+     -
    * - EKFAC + ASTRA
      - 0.907 [0.863, 0.943]
+     -
    * - LiSSA (Gauss-Newton Hessian)
      - 0.880 [0.850, 0.912]
+     -
    * - EKFAC
      - 0.863 [0.833, 0.894]
+     -
    * - KFAC
      - 0.786 [0.758, 0.815]
+     -
    * - BM25
      - 0.677 [0.650, 0.704]
+     -
    * - EKFAC (training gradient)
      - 0.669 [0.643, 0.695]
-   * - EKFAC (training gradient, base model factors)
-     - 0.545 [0.516, 0.574]
-   * - TrackStar (no optimizer correction, projection 64)
-     - 0.492 [0.467, 0.517]
-   * - Gradient cosine similarity
-     - 0.217 [0.206, 0.229]
-   * - Gradient dot product (training gradient)
-     - 0.124 [0.116, 0.132]
-   * - TRAK (8-model ensemble)
-     - 0.119 [0.112, 0.125]
-   * - Activation similarity (activation covariance preconditioner)
-     - 0.073 [0.056, 0.092]
-   * - Gemma Scope 2 SAE feature similarity
-     - 0.047 [0.037, 0.058]
-   * - Activation similarity
-     - 0.028 [0.018, 0.039]
-   * - Qwen3-Embedding-8B semantic search
-     - 0.008 [0.006, 0.010]
-
-The training gradient rows score each position by its training gradient (``token_influence: gradient``) rather than by the loss on the next token. The base model factors row fits the EKFAC factors on GPT-2 before fine-tuning and scores the fine-tuned model's query and training gradients with them. Their LDS, from the per-token scores summed over each training chunk:
-
-.. list-table::
-   :header-rows: 1
-   :widths: 50 50
-
-   * - Method
-     - LDS [95% CI]
-   * - EKFAC (training gradient)
      - 0.454 [0.426, 0.479]
    * - EKFAC (training gradient, base model factors)
+     - 0.545 [0.516, 0.574]
      - 0.337 [0.306, 0.364]
+   * - TrackStar (no optimizer correction, projection 64)
+     - 0.492 [0.467, 0.517]
+     -
+   * - Gradient cosine similarity
+     - 0.217 [0.206, 0.229]
+     -
    * - Gradient dot product (training gradient)
+     - 0.124 [0.116, 0.132]
      - 0.156 [0.130, 0.180]
+   * - TRAK (8-model ensemble)
+     - 0.119 [0.112, 0.125]
+     -
+   * - Activation similarity (activation covariance preconditioner)
+     - 0.073 [0.056, 0.092]
+     -
+   * - Gemma Scope 2 SAE feature similarity
+     - 0.047 [0.037, 0.058]
+     -
+   * - Activation similarity
+     - 0.028 [0.018, 0.039]
+     -
+   * - Qwen3-Embedding-8B semantic search
+     - 0.008 [0.006, 0.010]
+     -
 
-The per-token scores of the EKFAC (training gradient) and gradient dot product (training gradient) rows sum to the EKFAC and gradient dot product document scores, so their LDS is those rows'.
+The training gradient rows score each position by its training gradient (``token_influence: gradient``) rather than by the loss on the next token, and their LDS is from the per-token scores summed over each training chunk. The per-token scores of the EKFAC (training gradient) and gradient dot product (training gradient) rows sum to the EKFAC and gradient dot product document scores, so their LDS is those rows'. The base model factors row fits the EKFAC factors on GPT-2 before fine-tuning and scores the fine-tuned model's query and training gradients with them.
 
 Configs and per-query statistics are in `examples/gpt2_wikitext_leaderboard/tokens <https://github.com/EleutherAI/bergson/tree/main/examples/gpt2_wikitext_leaderboard/tokens>`_.
 
