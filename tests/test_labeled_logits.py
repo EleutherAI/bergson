@@ -104,3 +104,14 @@ def test_output_layer_runs_at_labeled_positions(model, adapted):
     cfg = IndexConfig(run_path="unused")
     fwd_bwd_factory(cfg)(model, X, Y, {})
     assert seen == [X.shape[1] if adapted else LABELED_POSITIONS]
+
+
+@pytest.mark.parametrize("use_dataset_labels", [True, False])
+def test_batch_without_labels_has_no_loss(model, use_dataset_labels):
+    y = torch.full_like(Y, -100)
+    cfg = IndexConfig(run_path="unused")
+    hessian_cfg = HessianConfig(method="kfac", use_dataset_labels=use_dataset_labels)
+    for fwd_bwd in (fwd_bwd_factory(cfg), fwd_bwd_hessian_factory(cfg, hessian_cfg)):
+        losses, grad = embedding_gradient(model, lambda: fwd_bwd(model, X, y, {}))
+        assert losses.tolist() == [0.0, 0.0]
+        assert not grad.any()
