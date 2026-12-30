@@ -513,12 +513,20 @@ class HookCollectorBase(ContextDecorator, ABC):
         if positions is None:
             return self._current_spans
 
-        index, valid = self._current_spans
-        if self._current_position_spans is None:
+        holding = assert_type(Tensor, self.current_position_spans())
+        return routed_span_gather(holding, positions, len(self._current_spans[0]))
+
+    def current_position_spans(self) -> Tensor | None:
+        """The span holding each position [N, S] of the batch, -1 for a position in
+        no span, or None unless ``attribute_spans``."""
+        if self.attribute_spans and self._current_position_spans is None:
+            assert self._current_spans is not None, "Span grouping missing for batch"
             mask = self._current_collection_mask
             assert mask is not None, "Collection mask missing for batch"
-            self._current_position_spans = position_spans(index, valid, mask.shape)
-        return routed_span_gather(self._current_position_spans, positions, len(index))
+            self._current_position_spans = position_spans(
+                *self._current_spans, mask.shape
+            )
+        return self._current_position_spans
 
     def __enter__(self):
         """Register forward and backward hooks on all target modules."""

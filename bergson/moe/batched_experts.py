@@ -3,7 +3,8 @@
 Calling one module per expert projection costs a pair of hooks and several small
 GPU kernels for each, over a thousand times a layer in models with 512 experts.
 Collectors that only need sums over the rows an expert sees, such as K-FAC's
-covariances, get those rows here from many experts at once instead.
+covariances or a document's gradient, get those rows here from many experts at
+once instead.
 """
 
 from dataclasses import dataclass
@@ -155,10 +156,13 @@ class ExpertSums(Protocol):
         """Mask [N*S] of the tokens to sum, or None for all of them."""
         ...
 
-    def begin(self, documents: Tensor, experts: Tensor, summed: Tensor | None) -> Any:
-        """Count the (token, expert) pairs, given each one's document and expert
-        and whether to sum it, or None to sum them all. The counts'
-        ``group_sizes`` are the same on every rank."""
+    def begin(
+        self, documents: Tensor, tokens: Tensor, experts: Tensor, summed: Tensor | None
+    ) -> Any:
+        """Count the (token, expert) pairs, given each one's document, its index
+        into the batch's N*S tokens, its expert and whether to sum it, or None to
+        sum them all. If ``add`` communicates, the counts' ``group_sizes`` must be
+        the same on every rank."""
         ...
 
     def add(
@@ -235,7 +239,8 @@ class ExpertsFunction(torch.autograd.Function):
         grad_hidden = torch.zeros_like(hidden_states)
         grad_weights = torch.zeros_like(weights)
 
-        # Every rank takes the same groups, even those it has no rows for.
+        # Ranks that exchange rows take the same groups, even those they have no
+        # rows for.
         for experts, _ in layer.group(ctx.counts.group_sizes()):
             pair, real = routing.rows(experts)
             token = routing.token[pair]
@@ -286,7 +291,7 @@ def run_experts(
     seq_len = hidden_states.shape[0] // num_examples
     collected = sums.collected()
     summed = None if collected is None else collected[token]
-    counts = sums.begin(token // seq_len, expert, summed)
+    counts = sums.begin(token // seq_len, token, expert, summed)
     if summed is not None:
         order = (expert * 2 + ~summed).argsort(stable=True)
         token, weights = token[order], weights[order]
