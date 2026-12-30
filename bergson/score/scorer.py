@@ -6,6 +6,9 @@ from torch import Tensor
 from bergson.gradients import OuterProductGradients
 from bergson.score.score_writer import ScoreWriter
 
+STACKED_QUERIES_NUMEL = 1 << 24
+"""Most query gradient entries to stack for scoring several modules at once."""
+
 
 class Scorer:
     """
@@ -110,6 +113,36 @@ class Scorer:
         self._scores, self._sq_norm = self._add_module(
             name, g, self._scores, self._sq_norm
         )
+
+    @property
+    def accumulating(self) -> bool:
+        """Whether any module has been added to the current batch."""
+        return self._scores is not None
+
+    @torch.inference_mode()
+    def accumulate_modules(self, names: list[str], grads: Tensor) -> None:
+        """:meth:`accumulate` for several modules' gradients [names, rows, dim]."""
+        assert self.streaming, "accumulate needs a scorer without index_transform"
+        scored = [i for i, name in enumerate(names) if name in self.query_grads_t]
+        if not scored:
+            return
+
+        # One product per module is faster than a few large ones in a batch
+        step = STACKED_QUERIES_NUMEL // self.query_grads_t[names[scored[0]]].numel()
+        if step < 16:
+            for i in scored:
+                self.accumulate(names[i], grads[i])
+            return
+
+        for start in range(0, len(scored), step):
+            part = scored[start : start + step]
+            g = grads[part].to(self.device, self.dtype, non_blocking=True)
+            queries = torch.stack([self.query_grads_t[names[i]] for i in part])
+            scores = torch.bmm(g, queries).float().sum(0)
+            self._scores = scores if self._scores is None else self._scores.add_(scores)
+            if self.unit_normalize:
+                n = g.float().pow(2).sum(dim=(0, 2))
+                self._sq_norm = n if self._sq_norm is None else self._sq_norm.add_(n)
 
     def _add_module(
         self,

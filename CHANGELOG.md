@@ -1,6 +1,33 @@
 # CHANGELOG
 
 
+## v2.18.0 (2026-12-30)
+
+### Features
+
+- Adam support for ASTRA-SOURCE ([#672](https://github.com/EleutherAI/bergson/pull/672),
+  [`11559bb`](https://github.com/EleutherAI/bergson/commit/11559bbaf101515d4a8b955403dfa362fb454fae))
+
+
+## v2.17.0 (2026-12-30)
+
+### Bug Fixes
+
+- Load stored buffers under FSDP ([#668](https://github.com/EleutherAI/bergson/pull/668),
+  [`7ab126b`](https://github.com/EleutherAI/bergson/commit/7ab126bab837a41d9107ca725601e8aa54d81046))
+
+### Features
+
+- ASTRA-SOURCE ([#606](https://github.com/EleutherAI/bergson/pull/606),
+  [`957fd7f`](https://github.com/EleutherAI/bergson/commit/957fd7f19acdceb30b43420e332a5a93e262078b))
+
+### Performance Improvements
+
+- Run MoE experts in batches when building and scoring gradients
+  ([#669](https://github.com/EleutherAI/bergson/pull/669),
+  [`11d1e93`](https://github.com/EleutherAI/bergson/commit/11d1e93237dca97ce2256651060a411c3547f119))
+
+
 ## v2.16.2 (2026-12-30)
 
 ### Bug Fixes

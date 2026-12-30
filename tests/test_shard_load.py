@@ -177,7 +177,14 @@ def test_fsdp_ranks_load_only_their_slices(tmp_path, monkeypatch):
     monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "")
     torch.manual_seed(0)
     model_path = str(tmp_path / "model")
-    AutoModelForCausalLM.from_config(nemotron_h_config()).save_pretrained(model_path)
+    saved = AutoModelForCausalLM.from_config(nemotron_h_config())
+    # The router's correction bias is a stored buffer. The weights are large enough
+    # for the experts it picks to change the logits.
+    moe = saved.get_submodule("model.layers.1.mixer")
+    with torch.no_grad():
+        for tensor in [*moe.parameters(), *moe.buffers()]:
+            tensor.normal_()
+    saved.save_pretrained(model_path)
 
     world_size = 2
     with socket.socket() as s:

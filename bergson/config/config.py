@@ -942,90 +942,6 @@ class ScoreConfig(Serializable):
 
 
 @dataclass
-class ApproxUnrollingConfig(Serializable):
-    """Config for approximate unrolling of the influence function."""
-
-    checkpoints: list[str] = field(default_factory=list)
-    """List of training checkpoint paths (HF model ids or local dirs) to use for
-    approximating."""
-
-    model_path: str | None = None
-    """Path to the model used for the training checkpoints."""
-
-    segments: int = 3
-    """Number of segments to split the training trajectory into for approximation.
-    Must divide len(checkpoints)."""
-
-    lr: float = 1e-5
-    """Learning rate to use for the approximate unrolling optimization."""
-
-    lr_list: list[float] = field(default_factory=list)
-    """Per-segment average LR; length must == segments. If empty,
-    inferred from the training run's log_history.json."""
-
-    step_size_list: list[int] = field(default_factory=list)
-    """Per-segment optimizer step count; length must == segments. If
-    empty, inferred from per-checkpoint step counts."""
-
-    momentum: float | None = None
-    """SGD heavy-ball momentum beta; scales lr*steps by 1/(1-beta) (Bae et al.
-    2024, App. D.2). When ``None`` it's derived from the run if present or set
-    to 0.0."""
-
-    use_adam_preconditioner: bool = False
-    """Optimizer-preconditioned SOURCE (Bae et al. 2024, App. C): set when the
-    run was trained with Adam/AdamW. Needs each checkpoint dir's
-    ``optimizer.pt``."""
-
-    inversion_cfg: InversionConfig = field(default_factory=InversionConfig)
-    """Inversion for the Adam SOURCE variant's EK-FAC inverse - the SGD
-    variant has no inversion."""
-
-    query: QuerySetConfig = field(default_factory=QuerySetConfig)
-    """Query dataset and aggregation; gradients are computed at the final
-    checkpoint. ``none`` produces one score column per query."""
-
-    query_batch_size: int | None = None
-    """Batch size for per-segment query scoring (see
-    ScoreConfig.query_batch_size)."""
-
-
-@dataclass
-class HessianConfig(Serializable):
-    """Config for reducing the gradients."""
-
-    method: Literal["kfac", "tkfac", "shampoo", "foof", "autocorrelation"]
-    """Method for approximating the Hessian."""
-
-    ev_correction: bool = False
-    """Whether to additionally compute eigenvalue correction."""
-
-    hessian_dtype: Literal["bf16", "fp16", "fp32", "fp64"] = "fp32"
-    """Precision (dtype) for Hessian-approximation accumulation: the covariance
-    collectors and the EK-FAC eigenvalue-correction (lambda) collector both
-    accumulate in this dtype. Eigendecomposition always runs internally in
-    fp64 and stores results in this dtype."""
-
-    use_dataset_labels: bool = False
-    """Whether to use dataset labels for Hessian (empirical Fisher) approximation.
-    If false, labels are sampled from the model's predictions at the positions
-    that have a dataset label."""
-
-    module_partitions: int = 1
-    """Fit the factored methods in this many module groups, one pass per group,
-    merging the shard files afterwards; raise it when the factors do not fit."""
-
-    checkpoint_interval: int = 0
-    """Documents between saves of the fit's running sums. Enables resuming an
-    interrupted fit with ``--resume``; 0 disables saving."""
-
-    local_factor_memory: float = 0.0
-    """Sets the fraction of each GPU's memory a fit on multiple GPUs uses to keep some
-    module's factors on-device. Using a larger fraction improves speed but increases
-    memory usage."""
-
-
-@dataclass
 class AstraConfig(Serializable):
     """Refine a Kronecker-factored approximate Hessian's
     inverse-Hessian-vector products with ASTRA
@@ -1109,6 +1025,145 @@ class AstraConfig(Serializable):
     val_batch_size: int = 0
     """Fixed validation batch size for SGD iterate selection (``keep_best``) and
     early stopping. When 0, uses each step's training batch."""
+
+    adam_optimizer_state: str = ""
+    """Optimizer state of a training run that used Adam or AdamW, given as
+    ``IndexConfig.optimizer_state`` is. When set, each weight's damping is
+    ``adam_loss_scale * (sqrt(v_hat) + eps) * (1 / adam_lr_times_steps +
+    adam_weight_decay)``, from the state's bias-corrected second moments
+    ``v_hat``, in place of ``inversion_cfg``'s damping, and the solve starts
+    from the factored solution with that damping. Needs
+    ``adam_lr_times_steps``.
+
+    A damping of one over the learning rate times the steps is that of plain
+    SGD. Adam steps each weight by ``lr / (sqrt(v_hat) + eps)`` times its
+    gradient, so with ``M = diag(sqrt(v_hat) + eps)`` and
+    ``Ht = M^-1/2 H M^-1/2`` a training gradient moves the final weights by
+    ``M^-1/2 (I - exp(-lr K Ht)) Ht^-1 M^-1/2`` times it after ``K`` steps
+    (Bae et al. 2024, https://arxiv.org/abs/2405.12186, App. C). Replacing
+    ``(1 - exp(-s t)) / s`` by ``1 / (s + 1 / t)`` gives
+    ``(H + M / (lr K))^-1``."""
+
+    adam_lr_times_steps: float = 0.0
+    """The training run's learning rate summed over its optimizer steps."""
+
+    adam_weight_decay: float | None = None
+    """AdamW's weight decay, which adds ``adam_weight_decay * (sqrt(v_hat) +
+    eps)`` to the damping. When ``None``, ASTRA-SOURCE takes it from the bergson
+    run the checkpoints came from, if any; otherwise it is 0."""
+
+    adam_loss_scale: float = 1.0
+    """The loss ASTRA takes the Hessian of, over the loss the optimizer was
+    given. ``v_hat`` is on the scale of the optimizer's gradients, so the
+    damping is multiplied by this. For an optimizer given the mean loss over
+    a batch's tokens it is about 1 with ``loss_reduction`` ``mean`` and the
+    mean number of tokens in a document with ``sum``."""
+
+    def __post_init__(self):
+        if self.adam_optimizer_state and self.adam_lr_times_steps <= 0:
+            raise ValueError("adam_optimizer_state needs adam_lr_times_steps > 0.")
+
+    def adam_damping_scale(self) -> float:
+        """The factor on ``sqrt(v_hat) + eps`` that gives each weight's damping."""
+        return self.adam_loss_scale * (
+            1 / self.adam_lr_times_steps + (self.adam_weight_decay or 0.0)
+        )
+
+
+@dataclass
+class ApproxUnrollingConfig(Serializable):
+    """Config for approximate unrolling of the influence function."""
+
+    checkpoints: list[str] = field(default_factory=list)
+    """List of training checkpoint paths (HF model ids or local dirs) to use for
+    approximating."""
+
+    model_path: str | None = None
+    """Path to the model used for the training checkpoints."""
+
+    segments: int = 3
+    """Number of segments to split the training trajectory into for approximation.
+    Must divide len(checkpoints)."""
+
+    lr: float = 1e-5
+    """Learning rate to use for the approximate unrolling optimization."""
+
+    lr_list: list[float] = field(default_factory=list)
+    """Per-segment average LR; length must == segments. If empty,
+    inferred from the training run's log_history.json."""
+
+    step_size_list: list[int] = field(default_factory=list)
+    """Per-segment optimizer step count; length must == segments. If
+    empty, inferred from per-checkpoint step counts."""
+
+    momentum: float | None = None
+    """SGD heavy-ball momentum beta; scales lr*steps by 1/(1-beta) (Bae et al.
+    2024, App. D.2). When ``None`` it's derived from the run if present or set
+    to 0.0."""
+
+    use_adam_preconditioner: bool = False
+    """Optimizer-preconditioned SOURCE (Bae et al. 2024, App. C): set when the
+    run was trained with Adam/AdamW. Needs each checkpoint dir's
+    ``optimizer.pt``."""
+
+    inversion_cfg: InversionConfig = field(default_factory=InversionConfig)
+    """Inversion for the Adam SOURCE variant's EK-FAC inverse - the SGD
+    variant and ASTRA-SOURCE have no use for it."""
+
+    query: QuerySetConfig = field(default_factory=QuerySetConfig)
+    """Query dataset and aggregation; gradients are computed at the final
+    checkpoint. ``none`` produces one score column per query."""
+
+    query_batch_size: int | None = None
+    """Batch size for per-segment query scoring (see
+    ScoreConfig.query_batch_size)."""
+
+    astra: AstraConfig = field(default_factory=AstraConfig)
+    """ASTRA-SOURCE (Wang et al. 2025, App. C) when ``num_steps > 0``: each
+    segment's ``(1 - exp(-lr K G)) G^-1`` becomes ``(G + 1 / (lr K))^-1``, solved
+    by ASTRA at the mean of the segment's checkpoint weights. ``astra.lr``
+    multiplies each segment's damping ``1 / (lr K)`` to give its step size.
+
+    With ``use_adam_preconditioner`` the damping is ``M / (lr K)``, plus
+    ``astra.adam_weight_decay * M``, for ``M = diag(sqrt(v_hat) + eps)`` from
+    the segment's mean second moments. It is multiplied by
+    ``astra.adam_loss_scale``, and ``astra.lr`` multiplies its mean over the
+    weights to give the step size."""
+
+
+@dataclass
+class HessianConfig(Serializable):
+    """Config for reducing the gradients."""
+
+    method: Literal["kfac", "tkfac", "shampoo", "foof", "autocorrelation"]
+    """Method for approximating the Hessian."""
+
+    ev_correction: bool = False
+    """Whether to additionally compute eigenvalue correction."""
+
+    hessian_dtype: Literal["bf16", "fp16", "fp32", "fp64"] = "fp32"
+    """Precision (dtype) for Hessian-approximation accumulation: the covariance
+    collectors and the EK-FAC eigenvalue-correction (lambda) collector both
+    accumulate in this dtype. Eigendecomposition always runs internally in
+    fp64 and stores results in this dtype."""
+
+    use_dataset_labels: bool = False
+    """Whether to use dataset labels for Hessian (empirical Fisher) approximation.
+    If false, labels are sampled from the model's predictions at the positions
+    that have a dataset label."""
+
+    module_partitions: int = 1
+    """Fit the factored methods in this many module groups, one pass per group,
+    merging the shard files afterwards; raise it when the factors do not fit."""
+
+    checkpoint_interval: int = 0
+    """Documents between saves of the fit's running sums. Enables resuming an
+    interrupted fit with ``--resume``; 0 disables saving."""
+
+    local_factor_memory: float = 0.0
+    """Sets the fraction of each GPU's memory a fit on multiple GPUs uses to keep some
+    module's factors on-device. Using a larger fraction improves speed but increases
+    memory usage."""
 
 
 @dataclass

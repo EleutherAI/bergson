@@ -13,14 +13,21 @@ import torch
 import torch.distributed as dist
 import torch.multiprocessing as mp
 import torch.nn as nn
+from datasets import Dataset
 
 import bergson.hessians.expert_sums as expert_sums
 import bergson.moe.batched_experts as batched_experts
+import bergson.moe.expand as expand
+import bergson.score.scorer as scorer
 from bergson.collector.collector import HookCollectorBase
+from bergson.collector.gradient_collectors import GradientCollector
+from bergson.config import DataConfig, IndexConfig
 from bergson.gradients import GradientProcessor
 from bergson.hessians.eigenvectors import LambdaCollector
 from bergson.hessians.kfac import CovarianceCollector, add_gram
 from bergson.moe import expand_moe, expert_layers
+from bergson.score.score_writer import ScoreWriter
+from bergson.spans import span_gather
 from bergson.utils.utils import get_device
 from tests.ekfac_tests.test_module_ownership import full_matrices
 from tests.test_moe import (
@@ -216,6 +223,115 @@ def test_batched_experts_match_hooks_across_ranks(
     mp.spawn(fit, args=(1, port, str(hooks), family, 0, False), nprocs=1)
     mp.spawn(fit, args=(RANKS, port, str(ranks), family, local_bytes), nprocs=RANKS)
     assert_same_fits(hooks, ranks, RANKS)
+
+
+class RecordingWriter(ScoreWriter):
+    def __init__(self, written: dict[str, torch.Tensor]):
+        self.written = written
+
+    def __call__(self, indices, scores, query_offset=0):
+        self.written["scores"] = scores
+
+    def flush(self):
+        pass
+
+
+def collect(
+    family: str,
+    batched: bool,
+    scored: bool = False,
+    spans: bool = False,
+    target_modules: set[str] | None = None,
+    **processor_kwargs,
+) -> dict[str, torch.Tensor]:
+    """Every module's gradients of a batch of documents or spans, or their scores
+    against random queries."""
+    model = network(family)
+    x, mask = token_batches(0)[1 if target_modules else 0]
+    documents = [ids[: int(n) + 1].tolist() for ids, n in zip(x, mask.sum(1))]
+    starts = [[0, 1] for _ in documents]
+    collector = GradientCollector(
+        model=model,
+        cfg=IndexConfig(
+            run_path="unused",
+            data=DataConfig(span_column="starts" if spans else None),
+        ),
+        data=Dataset.from_dict({"input_ids": documents, "starts": starts}),
+        processor=GradientProcessor(**processor_kwargs),
+        target_modules=target_modules,
+        skip_index=True,
+    )
+    if not batched:
+        collector.batch_experts = set
+
+    gathered = None
+    if spans:
+        batch = {"input_ids": documents, "starts": starts}
+        gathered = span_gather(batch, "starts", x.shape[1])
+    written = {}
+    if scored:
+        generator = torch.Generator().manual_seed(2)
+        queries = {
+            name: torch.randn(5, shape.numel(), generator=generator).double()
+            for name, shape in collector.shapes().items()
+        }
+        collector.scorer = scorer.Scorer(
+            queries,
+            list(queries),
+            RecordingWriter(written),
+            torch.device("cpu"),
+            torch.float64,
+            unit_normalize=True,
+        )
+
+    with collector.with_batch(mask, gathered):
+        (model(input_ids=x).logits ** 2).sum().backward()
+    if scored:
+        losses = torch.zeros(len(documents))
+        collector.process_batch(list(range(len(documents))), losses=losses)
+        return written
+    collector._collect_unrouted(len(documents))
+    return dict(collector.mod_grads)
+
+
+@pytest.mark.parametrize(
+    "kwargs",
+    [
+        dict(),
+        dict(projection_dim=4),
+        dict(projection_dim=16, projection_target="global"),
+        dict(scored=True),
+        dict(scored=True, projection_dim=4, spans=True),
+    ],
+    ids=str,
+)
+@pytest.mark.parametrize("family", ["gpt_oss", "list"])
+def test_batched_gradients_match_hooks(monkeypatch, family: str, kwargs: dict):
+    kwargs = dict(kwargs, include_bias=family == "gpt_oss")
+    expected = collect(family, batched=False, **kwargs)
+    for max_elements in (batched_experts.MAX_ELEMENTS, 64):
+        for module in (batched_experts, expert_sums):
+            monkeypatch.setattr(module, "MAX_ELEMENTS", max_elements)
+        monkeypatch.setattr(scorer, "STACKED_QUERIES_NUMEL", max_elements)
+        actual = collect(family, batched=True, **kwargs)
+        assert actual.keys() == expected.keys()
+        for name in expected:
+            torch.testing.assert_close(actual[name], expected[name], msg=name)
+    assert any(v.any() for v in expected.values())
+
+
+@pytest.mark.parametrize("scored", [False, True])
+def test_experts_without_tokens_have_zero_gradients(monkeypatch, scored: bool):
+    name = "layers.0.mixer.experts.0.up_proj"
+    routed_pairs = expand.routed_pairs
+
+    def skip_first(*args):
+        expert, token, weights = routed_pairs(*args)
+        return expert[expert > 0], token[expert > 0], weights[expert > 0]
+
+    monkeypatch.setattr(expand, "routed_pairs", skip_first)
+    out = collect("list", batched=True, scored=scored, target_modules={name})
+    assert out and not any(v.any() for v in out.values())
 
 
 def test_part_of_a_layer_can_be_fitted(tmp_path: Path):
