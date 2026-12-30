@@ -1,11 +1,12 @@
-"""Sum K-FAC's covariances and eigenvalue corrections over the rows of many MoE
-experts at once."""
+"""Sum K-FAC's covariances and eigenvalue corrections, or documents' gradients, over
+the rows of many MoE experts at once."""
 
 from __future__ import annotations
 
+import math
 from abc import ABC, abstractmethod
 from collections import Counter
-from typing import TYPE_CHECKING, Callable, Generic, TypeVar
+from typing import TYPE_CHECKING, Callable, Generic, Iterator, Literal, TypeVar
 
 import torch
 import torch.distributed as dist
@@ -21,10 +22,11 @@ from bergson.moe.batched_experts import (
 )
 
 if TYPE_CHECKING:
+    from bergson.collector.gradient_collectors import GradientCollector
     from bergson.hessians.eigenvectors import LambdaCollector
     from bergson.hessians.kfac import CovarianceCollector
 
-C = TypeVar("C", bound="CovarianceCollector | LambdaCollector")
+C = TypeVar("C", bound="CovarianceCollector | LambdaCollector | GradientCollector")
 
 
 def runs(starts: Tensor, sizes: Tensor, total: int) -> Tensor:
@@ -58,9 +60,30 @@ def add_grams(outs: list[Tensor], x: Tensor, block: int = 1024) -> None:
         )
 
 
+def document_gradients(
+    a: Tensor, g: Tensor, starts: Tensor, sizes: Tensor
+) -> Iterator[tuple[list[int], Tensor]]:
+    """Yield the gradients [k, O, I] of a few documents at a time, with their
+    indices. Document ``i`` sums the outer products of the ``sizes[i]`` rows of
+    ``g`` [R, O] and ``a`` [R, I] from ``starts[i]``, and is skipped if it has
+    none. ``starts`` and ``sizes`` are on the CPU."""
+    device, out_dim, in_dim = a.device, g.shape[1], a.shape[1]
+    for documents, longest in group_by_size(
+        sizes.tolist(),
+        max(1, MAX_ELEMENTS // (out_dim * in_dim)),
+        MAX_ELEMENTS // max(out_dim, in_dim),
+    ):
+        column = torch.arange(longest, device=device)
+        real = column < sizes[documents].to(device).unsqueeze(1)
+        first = starts[documents].to(device).unsqueeze(1)
+        index = torch.where(real, first + column, 0)
+        g_rows = g[index].masked_fill_(~real.unsqueeze(-1), 0)
+        yield documents, torch.bmm(g_rows.mT, a[index])
+
+
 class RoutedCounts:
     """Every rank's number of rows to sum for each expert and document,
-    [ranks, experts, documents]."""
+    [ranks, experts, documents]. Only this rank's if not ``gather``."""
 
     def __init__(
         self,
@@ -68,6 +91,7 @@ class RoutedCounts:
         experts: Tensor,
         summed: Tensor | None,
         shape: tuple[int, int],
+        gather: bool = True,
     ):
         num_experts, num_documents = shape
         # The rows that aren't summed are counted in a last column.
@@ -79,7 +103,7 @@ class RoutedCounts:
         )
         self.rank, world_size, self.work = 0, 1, None
         self.gathered = local
-        if dist.is_initialized():
+        if gather and dist.is_initialized():
             self.rank, world_size = dist.get_rank(), dist.get_world_size()
             self.gathered = local.new_empty(world_size * len(local))
             # Read in the backward pass, so the forward pass needn't wait for it
@@ -104,7 +128,7 @@ class RoutedCounts:
         return self.routed().sum(2).amax(0).tolist()
 
 
-class KfacExpertSums(ABC, Generic[C]):
+class CollectorExpertSums(ABC, Generic[C]):
     """Takes the rows of one MoE layer's experts from
     :func:`bergson.moe.batched_experts.run_experts`."""
 
@@ -122,7 +146,7 @@ class KfacExpertSums(ABC, Generic[C]):
 
     @abstractmethod
     def begin(
-        self, documents: Tensor, experts: Tensor, summed: Tensor | None
+        self, documents: Tensor, tokens: Tensor, experts: Tensor, summed: Tensor | None
     ) -> RoutedCounts: ...
 
     def add(
@@ -226,7 +250,7 @@ def with_ones(x: Tensor) -> Tensor:
     return torch.cat([x, x.new_ones(*x.shape[:-1], 1)], dim=-1)
 
 
-class ExpertCovariances(KfacExpertSums["CovarianceCollector"]):
+class ExpertCovariances(CollectorExpertSums["CovarianceCollector"]):
     """Adds the experts' covariances to a :class:`CovarianceCollector`'s."""
 
     def collected(self) -> Tensor | None:
@@ -234,7 +258,7 @@ class ExpertCovariances(KfacExpertSums["CovarianceCollector"]):
         return None if mask is None else mask.flatten()
 
     def begin(
-        self, documents: Tensor, experts: Tensor, summed: Tensor | None
+        self, documents: Tensor, tokens: Tensor, experts: Tensor, summed: Tensor | None
     ) -> RoutedCounts:
         # Covariances sum over positions, whichever documents they are in.
         shape = (len(self.layer.names["up"]), 1)
@@ -273,11 +297,11 @@ class ExpertCovariances(KfacExpertSums["CovarianceCollector"]):
             )
 
 
-class ExpertCorrections(KfacExpertSums["LambdaCollector"]):
+class ExpertCorrections(CollectorExpertSums["LambdaCollector"]):
     """Adds the experts' eigenvalue corrections to a :class:`LambdaCollector`'s."""
 
     def begin(
-        self, documents: Tensor, experts: Tensor, summed: Tensor | None
+        self, documents: Tensor, tokens: Tensor, experts: Tensor, summed: Tensor | None
     ) -> RoutedCounts:
         num_documents = getattr(self.layer.router, NUM_EXAMPLES_ATTR)
         if self.collector.owners is not None:
@@ -347,29 +371,18 @@ class ExpertCorrections(KfacExpertSums["LambdaCollector"]):
         g = rotate(g, collector.eigen_g, g_first)
         sizes = counts.flatten()
         starts = sizes.cumsum(0) - sizes
-        in_dim, out_dim, num_documents = a.shape[1], g.shape[1], counts.shape[1]
+        num_documents = counts.shape[1]
 
         # One process keeps some modules' corrections on the CPU, and adds to them
         # on the device, which is faster.
         saved = [collector.eigenvalue_corrections[name] for name in names]
         totals = [total.to(device) for total in saved]
-        for documents, longest in group_by_size(
-            sizes.tolist(),
-            max(1, MAX_ELEMENTS // (out_dim * in_dim)),
-            MAX_ELEMENTS // max(out_dim, in_dim),
-        ):
-            column = torch.arange(longest, device=device)
-            real = column < sizes[documents].to(device).unsqueeze(1)
-            first = starts[documents].to(device).unsqueeze(1)
-            index = torch.where(real, first + column, 0)
-            g_rows = g[index].masked_fill_(~real.unsqueeze(-1), 0)
-            gradients = torch.bmm(g_rows.mT, a[index]).unbind()  # [O, I] each
-
+        for documents, gradients in document_gradients(a, g, starts, sizes):
             # A call may write to each total once, so a module's documents go in
             # different calls.
             calls: list[dict[int, Tensor]] = []
             seen: Counter[int] = Counter()
-            for document, gradient in zip(documents, gradients):
+            for document, gradient in zip(documents, gradients.unbind()):
                 module = document // num_documents
                 if not g_first[module]:
                     gradient = collector.eigen_g[names[module]].mT @ gradient
@@ -388,7 +401,63 @@ class ExpertCorrections(KfacExpertSums["LambdaCollector"]):
                 target.copy_(total)
 
 
-def attach_expert_sums(collector: C, sums: type[KfacExpertSums[C]]) -> set[str]:
+class ExpertGradients(CollectorExpertSums["GradientCollector"]):
+    """Gives a :class:`GradientCollector` the experts' gradients for every document,
+    or for every span with ``attribute_spans``."""
+
+    def collected(self) -> Tensor | None:
+        spans = self.collector.current_position_spans()
+        return None if spans is None else spans.flatten() >= 0
+
+    def begin(
+        self, documents: Tensor, tokens: Tensor, experts: Tensor, summed: Tensor | None
+    ) -> RoutedCounts:
+        num_documents = getattr(self.layer.router, NUM_EXAMPLES_ATTR)
+        spans = self.collector.current_position_spans()
+        if spans is not None:
+            assert self.collector._current_spans is not None
+            documents = spans.flatten()[tokens]
+            num_documents = len(self.collector._current_spans[0])
+        shape = (len(self.layer.names["up"]), num_documents)
+        # Ranks collect their own gradients, from different numbers of batches.
+        return RoutedCounts(documents, experts, summed, shape, gather=False)
+
+    def add_rows(
+        self, names: list[str], a: Tensor, g: Tensor, counts: Tensor, rank: int
+    ) -> None:
+        collector, counts = self.collector, counts[rank]
+        if collector.per_module_projection_dim is not None:
+            a, g = self.project(names, a, "right"), self.project(names, g, "left")
+
+        # Rows are ordered by document within each name.
+        width, num_documents = a.shape[1], counts.shape[1]
+        starts = counts.cumsum(1) - counts + torch.arange(len(names))[:, None] * width
+        a, g = a.flatten(0, 1), g.flatten(0, 1)
+        shape = (num_documents, g.shape[1], a.shape[1])
+        step = max(1, MAX_ELEMENTS // math.prod(shape))
+        for i in range(0, len(names), step):
+            part = slice(i, i + step)
+            grads = a.new_zeros(len(names[part]) * num_documents, *shape[1:])
+            for documents, gradients in document_gradients(
+                a, g, starts[part].flatten(), counts[part].flatten()
+            ):
+                grads[torch.tensor(documents, device=grads.device)] = gradients
+            collector.collect_experts(names[part], grads.view(-1, *shape))
+
+    def project(
+        self, names: list[str], x: Tensor, role: Literal["left", "right"]
+    ) -> Tensor:
+        """The rows [names, width, D] times each name's projection matrix."""
+        p = self.collector.per_module_projection_dim
+        assert p is not None
+        matrices = [
+            self.collector.projection(name, p, x.shape[2], role, x.device, x.dtype)
+            for name in names
+        ]
+        return torch.bmm(x, torch.stack(matrices).mT)
+
+
+def attach_expert_sums(collector: C, sums: type[CollectorExpertSums[C]]) -> set[str]:
     """Have the experts of the collector's MoE layers run in batches. Returns the
     target modules whose rows are summed there, which need no hooks."""
     attached = set()

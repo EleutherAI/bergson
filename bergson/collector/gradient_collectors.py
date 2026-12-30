@@ -13,6 +13,7 @@ from bergson.builder import Builder
 from bergson.collector.collector import HookCollectorBase
 from bergson.config import IndexConfig, PreprocessConfig
 from bergson.gradients import OuterProductGradients
+from bergson.hessians.expert_sums import ExpertGradients, attach_expert_sums
 from bergson.hessians.preconditioner import (
     FactoredPreconditioner,
     is_factored_hessian,
@@ -66,6 +67,7 @@ class GradientCollector(HookCollectorBase):
 
         self.attribute_tokens = self.cfg.attribute_tokens
         self.span_column = self.cfg.data.span_column
+        self._batched: set[str] = set()
 
         if self.cfg.attribute_tokens or self.attribute_spans:
             assert (
@@ -114,12 +116,21 @@ class GradientCollector(HookCollectorBase):
         else:
             self.builder = None
 
+    def batch_experts(self) -> set[str]:
+        # Normalizers and attention heads are only handled for one module at a time.
+        if self.processor.normalizers or self.attention_cfgs:
+            return set()
+        self._batched = attach_expert_sums(self, ExpertGradients)
+        return self._batched
+
     @HookCollectorBase.split_attention_heads
     def backward_hook(self, module: nn.Module, g: Float[Tensor, "N S O"]):
         """Compute the per-sample gradient and store it for the index."""
         name: str = module._name  # type: ignore[assignment]
-        grads = self._module_gradient(module, g)
+        self.collect(name, self._module_gradient(module, g))
 
+    def collect(self, name: str, grads: OuterProductGradients | Tensor) -> None:
+        """Project, score or store one module's per-sample gradients."""
         if self.accumulate_global_projection(name, grads):
             return
 
@@ -141,11 +152,47 @@ class GradientCollector(HookCollectorBase):
         else:
             self.mod_grads[name] = P.to(dtype=self.save_dtype)
 
+    def collect_experts(self, names: list[str], grads: Tensor) -> None:
+        """Project, score or store the per-sample gradients [names, N, O, I] of
+        several modules."""
+        if self.processor.projection_target == "global":
+            for name, grad in zip(names, grads.unbind()):
+                self.collect(name, grad)
+            return
+
+        P = grads.flatten(2).clamp_(self.lo, self.hi)
+        if self.scorer is not None and self.scorer.streaming:
+            self.scorer.accumulate_modules(names, P.to(dtype=self.save_dtype))
+            return
+
+        if self.save_index and self.preprocess_cfg.aggregation == "none":
+            P = P.to(device="cpu", dtype=self.save_dtype, non_blocking=True)
+        self.mod_grads.update(zip(names, P.to(dtype=self.save_dtype).unbind()))
+
+    def _collect_unrouted(self, num_documents: int) -> None:
+        """Collect zero gradients for the experts no token was routed to, which are
+        only needed if the batch's modules are kept apart or nothing was collected."""
+        unrouted = sorted(self._batched - self.mod_grads.keys())
+        if self.processor.projection_target == "global":
+            unrouted = [] if "gradients" in self.mod_grads else unrouted[:1]
+        elif self.scorer is not None and self.scorer.streaming:
+            unrouted = [] if self.scorer.accumulating else unrouted[:1]
+        if self._current_spans is not None:
+            num_documents = len(self._current_spans[0])
+
+        p = self.per_module_projection_dim
+        for name in unrouted:
+            _, (o, i), collect_bias = self.target_info[name]
+            shape = (p, p) if p is not None else (o, i + collect_bias)
+            zeros = torch.zeros(num_documents, *shape, dtype=self.save_dtype)
+            self.collect(name, zeros.to(self.per_doc_losses.device))
+
     def process_batch(self, indices: list[int], **kwargs):
         """Process collected gradients for a batch and update losses."""
         losses = kwargs.get("losses")
         assert losses is not None, "losses must be provided in kwargs"
 
+        self._collect_unrouted(len(indices))
         self.finalize_global_projection()
 
         if self.builder:
