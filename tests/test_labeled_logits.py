@@ -36,7 +36,6 @@ def embedding_gradient(model, run):
     def keep_grad(_module, _args, out):
         out.register_hook(lambda g: grads.append(g.clone()))
 
-    model.get_input_embeddings().requires_grad_(True)
     handle = model.get_input_embeddings().register_forward_hook(keep_grad)
     result = run()
     handle.remove()

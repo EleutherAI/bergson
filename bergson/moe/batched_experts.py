@@ -15,6 +15,8 @@ from torch import Tensor
 from torch.autograd.function import once_differentiable
 from torch.func import functional_call
 
+from bergson.utils.utils import start_gradient
+
 # Set by a collector on the module that routes an MoE layer's tokens, to have its
 # experts run by run_experts.
 EXPERT_SUMS_ATTR = "_bergson_expert_sums"
@@ -146,6 +148,8 @@ class ExpertSums(Protocol):
     """Takes an MoE layer's rows from :func:`run_experts`."""
 
     layer: ExpertLayer
+    has_targets: bool
+    """Whether any of the layer's modules has rows to sum."""
 
     def collected(self) -> Tensor | None:
         """Mask [N*S] of the tokens to sum, or None for all of them."""
@@ -276,6 +280,9 @@ def run_experts(
     """Run every expert on the tokens of ``hidden_states`` [N*S, hidden] routed to
     it, giving ``sums`` its rows in the backward pass. ``expert``, ``token`` and
     ``weights`` describe each (token, expert) pair, sorted by expert then token."""
+    # The backward pass gives ``sums`` its rows, so it has to reach this layer
+    if sums.has_targets:
+        hidden_states = start_gradient(hidden_states)
     seq_len = hidden_states.shape[0] // num_examples
     collected = sums.collected()
     summed = None if collected is None else collected[token]

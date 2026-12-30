@@ -121,12 +121,12 @@ def get_gradient_dtype(model) -> torch.dtype:
     If multiple dtypes are found, return the first present dtype in
     [torch.float64, torch.float32, torch.float16, torch.bfloat16].
     """
-    dtypes = set()
-    for p in model.parameters():
-        if p.requires_grad and p.dtype.is_floating_point:
-            dtypes.add(p.dtype)
+    floating = [p for p in model.parameters() if p.dtype.is_floating_point]
+    # A frozen model, as the loader returns it, takes gradients in any of them
+    trainable = [p for p in floating if p.requires_grad] or floating
+    dtypes = {p.dtype for p in trainable}
 
-    assert len(dtypes) > 0, "No trainable parameters found"
+    assert len(dtypes) > 0, "No floating-point parameters found"
 
     if len(dtypes) == 1:
         return dtypes.pop()
@@ -271,3 +271,11 @@ def dist_device_id(rank: int = 0) -> torch.device | None:
     if not torch.cuda.is_available():
         return None
     return torch.device(get_device(rank))
+
+
+def start_gradient(x: Tensor) -> Tensor:
+    """Return ``x``, or a copy that requires grad if ``x`` doesn't and gradients
+    are on, so that a backward pass reaches whatever is computed from it."""
+    if x.requires_grad or not torch.is_grad_enabled() or not x.is_floating_point():
+        return x
+    return x + torch.zeros((), dtype=x.dtype, device=x.device, requires_grad=True)

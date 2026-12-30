@@ -46,7 +46,7 @@ from bergson.moe.batched_experts import EXPERT_SUMS_ATTR, ExpertLayer
 from bergson.spans import position_spans, routed_span_gather, span_gather
 from bergson.utils.logger import get_logger
 from bergson.utils.peft import set_peft_enabled
-from bergson.utils.utils import assert_type
+from bergson.utils.utils import assert_type, start_gradient
 
 
 @dataclass
@@ -133,6 +133,7 @@ class HookCollectorBase(ContextDecorator, ABC):
         self._current_collection_mask: Tensor | None = None
         self._current_spans: tuple[Tensor, Tensor] | None = None
         self._current_position_spans: Tensor | None = None
+        self._started: dict[int, tuple[Tensor, Tensor]] = {}
         self.hooks_paused = False
 
         # Discover target modules using the static method
@@ -487,6 +488,7 @@ class HookCollectorBase(ContextDecorator, ABC):
         self._current_collection_mask = collection_mask
         self._current_spans = spans
         self._current_position_spans = None
+        self._started.clear()
         return self
 
     def collection_mask(self, module: nn.Module) -> Tensor | None:
@@ -536,6 +538,9 @@ class HookCollectorBase(ContextDecorator, ABC):
             layer._collect_bias = self.target_info[name][2]  # type: ignore[attr-defined]
 
             # Register hooks
+            start_hook = layer.register_forward_pre_hook(self._start_gradient)
+            self._fwd_hooks.append(start_hook)
+
             fwd_hook = layer.register_forward_hook(self._process_input)
             self._fwd_hooks.append(fwd_hook)
 
@@ -553,6 +558,19 @@ class HookCollectorBase(ContextDecorator, ABC):
         """Have MoE experts run in batches that sum their rows without hooks, for
         collectors that support it. Returns the names of the modules covered."""
         return set()
+
+    def _start_gradient(self, module: nn.Module, inp: tuple):
+        """Internal forward pre-hook that has the backward pass reach ``module``
+        when nothing before it requires grad, so it runs no further back."""
+        x = inp[0]
+        if x.requires_grad or not torch.is_grad_enabled():
+            return None
+
+        # Modules that take the same input keep taking the same tensor
+        held = self._started.get(id(x))
+        if held is None or held[0] is not x:
+            held = self._started[id(x)] = (x, start_gradient(x))
+        return (held[1], *inp[1:])
 
     def _process_input(self, module: nn.Module, inp: tuple, _):
         """Internal forward hook that extracts input and delegates to subclass."""
@@ -593,6 +611,7 @@ class HookCollectorBase(ContextDecorator, ABC):
             h.remove()
         self._fwd_hooks.clear()
         self._bwd_hooks.clear()
+        self._started.clear()
 
         return False
 

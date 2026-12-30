@@ -111,6 +111,11 @@ class KfacExpertSums(ABC, Generic[C]):
     def __init__(self, layer: ExpertLayer, collector: C):
         self.layer = layer
         self.collector = collector
+        self.has_targets = any(
+            name in collector.target_info
+            for names in layer.names.values()
+            for name in names
+        )
 
     def collected(self) -> Tensor | None:
         return None

@@ -8,10 +8,11 @@ from typing import TYPE_CHECKING, Any, Iterator
 import torch
 import torch.nn as nn
 from peft import PeftModel
+from torch import Tensor
 from torch.utils.checkpoint import checkpoint
 from transformers import Cache, PreTrainedModel
 
-from bergson.utils.utils import get_layer_list
+from bergson.utils.utils import get_layer_list, start_gradient
 
 if TYPE_CHECKING:
     from bergson.collector.collector import HookCollectorBase
@@ -28,10 +29,24 @@ def grad_checkpointing(
         yield
         return
 
-    def checkpointed(forward, *args, **kwargs):
+    collected = {collector.model.get_submodule(name) for name in collector.target_info}
+
+    def checkpointed(forward, collects, *args, **kwargs):
         # A pass without gradients, such as a FOOF fit's, never comes back
         if not torch.is_grad_enabled():
             return forward(*args, **kwargs)
+
+        tensors = [a for a in (*args, *kwargs.values()) if isinstance(a, Tensor)]
+        if not any(t.requires_grad for t in tensors):
+            # Nor does the backward pass come back to a layer before the first
+            # one with a module to collect
+            if not collects:
+                return forward(*args, **kwargs)
+            if args:
+                args = (start_gradient(args[0]), *args[1:])
+            else:
+                first = next(k for k, v in kwargs.items() if isinstance(v, Tensor))
+                kwargs[first] = start_gradient(kwargs[first])
 
         # The second run would add its keys and values to the cache again
         kwargs = {k: None if isinstance(v, Cache) else v for k, v in kwargs.items()}
@@ -50,7 +65,8 @@ def grad_checkpointing(
     layers: nn.ModuleList = get_layer_list(model)  # type: ignore[arg-type]
     replaced = [vars(layer).get("forward") for layer in layers]
     for layer in layers:
-        layer.forward = partial(checkpointed, layer.forward)
+        collects = any(module in collected for module in layer.modules())
+        layer.forward = partial(checkpointed, layer.forward, collects)
     try:
         yield
     finally:
