@@ -8,8 +8,9 @@
 #
 # Run with `bergson examples/tiny_method_demonstrations/moe_experts.yaml`
 #
-# Confirm the experts are tracked. Each gate_up_proj is [2*32, 8] = 512 and each
-# down_proj [8, 32] = 256, which covers every weight in the fused parameters:
+# Confirm the experts are tracked. Each gate_up_proj is [2*32, 32] = 2048 and
+# each down_proj [32, 32] = 1024, which covers every weight in the fused
+# parameters:
 #
 #   python -c "
 #   import json
@@ -29,7 +30,7 @@ steps:
         moe_experts: "model.layers.*.mlp.experts"
         # Store raw gradients, so grad_sizes reports each expert's weight count.
         projection_dim: 0
-        # This model's 201088 x 8 embedding matrix would dwarf every other
+        # This model's 201088 x 32 embedding matrix would dwarf every other
         # module in the index.
         filter_modules: "lm_head"
         token_batch_size: 2048
