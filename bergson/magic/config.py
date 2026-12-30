@@ -20,6 +20,13 @@ class MagicConfig(ValidationConfig):
     under any split; ignored under dropout (``train_mode``), where the replay
     must reuse the forward's micro-batches."""
 
+    queries_per_backward: int = 1
+    """With ``query.aggregation`` ``none``, how many queries share one backward
+    pass: each replayed training step and each traced step's forward runs once
+    for all of them, so an extra query costs only its own VJPs. Each query
+    holds its own parameter- and optimizer-state-sized cotangents on the
+    device."""
+
     attribute_tokens: bool = False
     """Whether to compute attribution scores per token (instead of per sequence);
     the same toggle as ``IndexConfig.attribute_tokens``."""
@@ -53,6 +60,8 @@ class MagicConfig(ValidationConfig):
                 "leave-k-out retrains would remove a document from one epoch only. "
                 "Validate the summed scores/ in a separate run."
             )
+        if self.queries_per_backward < 1:
+            raise ValueError("queries_per_backward must be at least 1.")
         if self.query.aggregation == "none" and self.query.contrast is not None:
             raise ValueError(
                 "query.contrast subtracts one aggregated query from another; "

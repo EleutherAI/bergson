@@ -388,3 +388,108 @@ def test_unsupervised_batch_loss_is_zero():
     """A batch with no supervised token scores 0 rather than 0/0."""
     logits, labels = torch.randn(2, 8, 32), torch.full((2, 8), -100)
     assert weighted_causal_lm_ce(logits, labels) == 0
+
+
+def _scores_by_group(run_path, queries_per_backward, grad_accum_steps, save_mode):
+    """Per-query scores on a 3-step trajectory, `queries_per_backward` at a time."""
+    model = _model()
+    optimizer = torchopt.adamw(1e-4, betas=(0.95, 0.975), eps_root=1e-2)
+    trainer, fwd_state = Trainer.initialize(model, optimizer)
+    stream = DataStream(_equal_length_docs(6), batch_size=2, device="cpu")
+    query_ds = _equal_length_docs(3, start=100)
+    ckpts = f"{run_path}/checkpoints"
+    fwd_state = trainer.train(
+        fwd_state,
+        stream,
+        inplace=True,
+        save_dir=ckpts,
+        save_mode=save_mode,
+        grad_accum_steps=grad_accum_steps,
+    )
+    run_cfg = MagicConfig(
+        run_path=run_path,
+        query=QuerySetConfig(aggregation="none"),
+        queries_per_backward=queries_per_backward,
+        grad_accum_steps=grad_accum_steps,
+        save_mode=save_mode,
+    )
+    run_cfg.query.prompt_column = "input_ids"
+    stream.requires_grad = True
+    return compute_per_query_magic_scores(
+        trainer,
+        ckpts,
+        stream,
+        fwd_state,
+        model,
+        query_ds,
+        num_query_docs=len(query_ds),
+        run_cfg=run_cfg,
+        world_size=1,
+        global_rank=0,
+        padding=Padding(),
+    )
+
+
+@pytest.mark.parametrize("grad_accum_steps", [1, 2])
+@pytest.mark.parametrize("save_mode", ["sqrt", "log"])
+def test_shared_backward_matches_one_query_at_a_time(
+    tmp_path, grad_accum_steps, save_mode
+):
+    """Queries sharing a backward pass get the scores of separate passes."""
+    separate = _scores_by_group(tmp_path / "one", 1, grad_accum_steps, save_mode)
+    # Groups of two and one: both a shared pass and a lone query.
+    shared = _scores_by_group(tmp_path / "two", 2, grad_accum_steps, save_mode)
+    assert not torch.allclose(separate[:, 0], separate[:, 1])
+    torch.testing.assert_close(shared, separate, atol=1e-7, rtol=1e-5)
+
+
+def test_backward_state_round_trips_for_several_queries(tmp_path):
+    """Resume files hold every query's state; one-query files load as before."""
+    model = _model()
+    trainer, fwd_state = Trainer.initialize(model, torchopt.adamw(1e-4))
+    opt = [
+        torch.randn_like(b)
+        for b in tree_iter(fwd_state.opt_state)
+        if isinstance(b, torch.Tensor) and b.is_floating_point()
+    ]
+    states = [
+        BackwardState(
+            {k: torch.randn_like(v) for k, v in fwd_state.params.items()},
+            [o * (i + 1) for o in opt],
+            torch.randn(4),
+        )
+        for i in range(2)
+    ]
+    ckpt_dir = tmp_path / "ckpts"
+    (ckpt_dir / "step_0.ckpt").mkdir(parents=True)
+    (ckpt_dir / "step_0.ckpt" / ".metadata").touch()
+    ckpt_list = [(0, str(ckpt_dir / "step_0.ckpt"))]
+
+    path = str(tmp_path / "state.pt")
+    trainer.save_backward_state(states, path, 0, 3)
+    loaded, _, expected_idx, last_idx = trainer.load_backward_state(
+        path, ckpt_list, "cpu", main=True
+    )
+    assert (len(loaded), expected_idx, last_idx) == (2, 0, 3)
+    for a, b in zip(loaded, states):
+        assert all(
+            torch.equal(a.param_grads[k], b.param_grads[k]) for k in a.param_grads
+        )
+        assert all(torch.equal(x, y) for x, y in zip(a.opt_grads, b.opt_grads))
+        assert torch.equal(a.weight_grads, b.weight_grads)
+
+    # The single-state layout written before several queries could share a pass.
+    one = states[0]
+    torch.save(
+        {
+            "expected_idx": 0,
+            "last_idx": 3,
+            "param_grads": one.param_grads,
+            "opt_grads": one.opt_grads,
+            "weight_grads": one.weight_grads,
+        },
+        path,
+    )
+    loaded, *_ = trainer.load_backward_state(path, ckpt_list, "cpu", main=True)
+    assert len(loaded) == 1
+    assert torch.equal(loaded[0].weight_grads, one.weight_grads)
