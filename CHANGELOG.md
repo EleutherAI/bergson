@@ -1,6 +1,25 @@
 # CHANGELOG
 
 
+## v2.13.1 (2026-12-30)
+
+### Bug Fixes
+
+- Load quantized gpt-oss experts and stop test hangs on macOS
+  ([#646](https://github.com/EleutherAI/bergson/pull/646),
+  [`afff3c6`](https://github.com/EleutherAI/bergson/commit/afff3c6d5c80cd1feb816667628038ac373b76ba))
+
+- Opt-in ASTRA best-iterate selection, CG CPU offload, and damping docs
+  ([#647](https://github.com/EleutherAI/bergson/pull/647),
+  [`c6d9975`](https://github.com/EleutherAI/bergson/commit/c6d9975453adfc07709b46fe3f2984a262a14ce8))
+
+### Performance Improvements
+
+- Faster EKFAC fits of LoRA models on several GPUs
+  ([#608](https://github.com/EleutherAI/bergson/pull/608),
+  [`01ad990`](https://github.com/EleutherAI/bergson/commit/01ad990cc685aa72b5b9788daa659338070d1e00))
+
+
 ## v2.13.0 (2026-12-30)
 
 ### Features
