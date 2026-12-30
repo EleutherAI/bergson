@@ -3,7 +3,7 @@
 import torch
 from datasets import Dataset
 
-from bergson.magic.data_stream import Padding, pad_dataset_to_batch_size
+from bergson.training.data_stream import Padding, pad_dataset_to_batch_size
 
 
 def test_pad_rows_get_a_separate_document():

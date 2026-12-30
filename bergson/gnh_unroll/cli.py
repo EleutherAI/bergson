@@ -31,9 +31,9 @@ from ..magic.cli import (
     save_scores,
     shuffled_epochs,
 )
-from ..magic.data_stream import DataStream, Padding, pad_dataset_to_batch_size
-from ..magic.fsdp import full_state_dict
-from ..magic.trainer import Trainer, TrainerState, prepare_trainer, write_lr_history
+from ..training.data_stream import DataStream, Padding, pad_dataset_to_batch_size
+from ..training.fsdp import full_state_dict
+from ..training.trainer import Trainer, TrainerState, prepare_trainer, write_lr_history
 from ..utils.logging import wandb_log_fn
 from ..utils.utils import dist_backend, dist_device_id, get_device, get_device_index
 from ..utils.worker_utils import setup_data_pipeline

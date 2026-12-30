@@ -21,7 +21,7 @@ from bergson.approx_unrolling.train_cfg_io import (
 )
 from bergson.config.config import ApproxUnrollingConfig, TrainingConfig
 from bergson.config.config_io import save_run_config
-from bergson.magic.trainer import LR_HISTORY_FILENAME, write_lr_history
+from bergson.training.trainer import LR_HISTORY_FILENAME, write_lr_history
 
 
 def _run_dir(tmp_path, **overrides):
@@ -238,8 +238,8 @@ def test_dcp_tolerates_optimizer_state_inside_the_checkpoint(tmp_path):
     from datasets import Dataset
     from transformers import AutoConfig, AutoModelForCausalLM
 
-    from bergson.magic.data_stream import DataStream
-    from bergson.magic.trainer import Trainer
+    from bergson.training.data_stream import DataStream
+    from bergson.training.trainer import Trainer
     from bergson.utils.trainer_export import OPTIMIZER_STATE_FILE
 
     config = AutoConfig.from_pretrained("EleutherAI/pythia-14m")
@@ -296,8 +296,8 @@ def test_trainer_writes_optimizer_state_inside_each_checkpoint(tmp_path):
     from datasets import Dataset
     from transformers import AutoConfig, AutoModelForCausalLM
 
-    from bergson.magic.data_stream import DataStream
-    from bergson.magic.trainer import Trainer
+    from bergson.training.data_stream import DataStream
+    from bergson.training.trainer import Trainer
     from bergson.utils.load_from_optimizer import load_optimizer
     from bergson.utils.trainer_export import (
         sorted_dcp_checkpoints,
@@ -391,8 +391,8 @@ def test_export_checkpoints_end_to_end(tmp_path):
     from datasets import Dataset
     from transformers import AutoConfig, AutoModelForCausalLM
 
-    from bergson.magic.data_stream import DataStream
-    from bergson.magic.trainer import Trainer
+    from bergson.training.data_stream import DataStream
+    from bergson.training.trainer import Trainer
     from bergson.utils.load_from_optimizer import load_optimizer
     from bergson.utils.trainer_export import (
         EXPORT_DIRNAME,

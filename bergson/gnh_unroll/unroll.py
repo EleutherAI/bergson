@@ -25,9 +25,9 @@ from torch import Tensor, nn
 from torch.func import functional_call, jvp, vjp, vmap
 
 from ..data import sorted_checkpoints
-from ..magic.data_stream import DataStream
-from ..magic.grad_accum import loss_denom
-from ..magic.trainer import Trainer, TrainerState
+from ..training.data_stream import DataStream
+from ..training.grad_accum import loss_denom
+from ..training.trainer import Trainer, TrainerState
 from ..utils.forward_ad import NormTangentDtype
 
 

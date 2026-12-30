@@ -23,7 +23,7 @@ from bergson.distributed import grad_tree
 from bergson.magic import BackwardState, DataStream, Trainer
 from bergson.magic.cli import compute_per_query_magic_scores, compute_query_gradients
 from bergson.magic.config import MagicConfig
-from bergson.magic.data_stream import (
+from bergson.training.data_stream import (
     Padding,
     mask_padded_rows,
     pad_dataset_to_batch_size,

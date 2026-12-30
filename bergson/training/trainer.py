@@ -542,7 +542,7 @@ class Trainer:
 
         Equivalent to the single-shot ``step(trace=True)`` + ``autograd.grad``
         in :meth:`backward`, with peak memory bounded to one micro-batch — see
-        :func:`bergson.magic.grad_accum.microbatch_step_vjp` for how. Takes
+        :func:`bergson.training.grad_accum.microbatch_step_vjp` for how. Takes
         one backward state per query, all sharing the step's forward graphs.
         ``fwd_state`` must be detached and marked ``requires_grad``;
         ``data_weights`` must require grad.
@@ -684,7 +684,7 @@ class Trainer:
                     # Write before the DCP save starts, into the same directory.
                     if optimizer_cfg is not None:
                         # Local import: at module scope this cycles back into
-                        # magic.trainer via the package __init__.
+                        # training.trainer via the package __init__.
                         from ..utils.load_from_optimizer import (
                             save_second_moments_as_optimizer_pt,
                         )
@@ -734,7 +734,7 @@ class Trainer:
             p = os.path.join(save_dir, f"step_{n}.ckpt")
             if optimizer_cfg is not None:
                 # Local import: at module scope this cycles back into
-                # magic.trainer via the package __init__.
+                # training.trainer via the package __init__.
                 from ..utils.load_from_optimizer import (
                     save_second_moments_as_optimizer_pt,
                 )

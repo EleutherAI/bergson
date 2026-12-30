@@ -10,7 +10,7 @@ from datasets import Dataset
 from simple_parsing import ArgumentParser, ConflictResolution
 
 from bergson.__main__ import Main
-from bergson.magic.data_stream import Padding
+from bergson.training.data_stream import Padding
 
 
 def build_parser() -> ArgumentParser:

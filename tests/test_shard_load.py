@@ -2,7 +2,7 @@ import torch
 from safetensors.torch import save_file
 from transformers import GPTNeoXConfig, GPTNeoXForCausalLM
 
-from bergson.magic.shard_load import (
+from bergson.training.shard_load import (
     ShardReader,
     chunk_bounds,
     lora_init,
