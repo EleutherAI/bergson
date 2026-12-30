@@ -1019,7 +1019,7 @@ class HessianConfig(Serializable):
 
     local_factor_memory: float = 0.0
     """Sets the fraction of each GPU's memory a fit on multiple GPUs uses to keep some
-    module's factors on-device. Using a larger fraction improves speed but increases 
+    module's factors on-device. Using a larger fraction improves speed but increases
     memory usage."""
 
 
