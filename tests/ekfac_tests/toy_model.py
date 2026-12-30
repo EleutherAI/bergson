@@ -63,21 +63,21 @@ class ToyLM(PreTrainedModel):
         self.model = ToyLMModule(config)
 
         if training_data is not None and training_batches is not None:
-            self._train(training_data, training_batches, device, num_steps)
+            # On the CPU: the model is too small for a GPU to run a step faster
+            self._train(training_data, training_batches, num_steps)
+
+        if device is not None:
+            nn.Module.to(self, device)
 
     def _train(
         self,
         dataset,
         batches: list[list[int]],
-        device: torch.device | None,
         num_steps: int,
         lr: float = 0.1,
     ) -> None:
         """Train the model to make logits more peaked (like a real LLM)."""
         import torch.nn.functional as F
-
-        if device is not None:
-            nn.Module.to(self, device)
 
         optimizer = torch.optim.SGD(self.parameters(), lr=lr)
 
@@ -85,12 +85,8 @@ class ToyLM(PreTrainedModel):
         while step < num_steps:
             for batch_indices in batches:
                 for idx in batch_indices:
-                    input_ids = torch.tensor(
-                        dataset[idx]["input_ids"], device=device
-                    ).unsqueeze(0)
-                    labels = torch.tensor(
-                        dataset[idx]["labels"], device=device
-                    ).unsqueeze(0)
+                    input_ids = torch.tensor(dataset[idx]["input_ids"]).unsqueeze(0)
+                    labels = torch.tensor(dataset[idx]["labels"]).unsqueeze(0)
 
                     logits = self(input_ids).logits
                     loss = F.cross_entropy(

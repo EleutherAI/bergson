@@ -29,11 +29,7 @@ from tests.ekfac_tests.test_utils import (
     run_batches,
     small_network,
 )
-
-needs_two_gpus = pytest.mark.skipif(
-    torch.cuda.device_count() < 2, reason="Needs two GPUs"
-)
-
+from tests.multi_gpu import requires_gpus
 
 # Model, filter_modules and moe_experts for each case.
 MODELS = {
@@ -101,7 +97,7 @@ def test_assign_module_owners_balances_elements():
     }
 
 
-@needs_two_gpus
+@requires_gpus(2)
 @pytest.mark.parametrize("model", MODELS)
 def test_distributed_covariances_match_one_process(tmp_path: Path, model: str):
     single = approximate_hessians(index_cfg(tmp_path / "single", 1, model), HESSIAN_CFG)
@@ -115,7 +111,7 @@ def test_distributed_covariances_match_one_process(tmp_path: Path, model: str):
             assert_close_to_scale(actual[key], expected[key])
 
 
-@needs_two_gpus
+@requires_gpus(2)
 @pytest.mark.parametrize("model", MODELS)
 def test_distributed_eigenvalue_corrections_match_one_process(
     tmp_path: Path, model: str

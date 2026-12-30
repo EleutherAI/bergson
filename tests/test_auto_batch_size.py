@@ -1,11 +1,16 @@
-import subprocess
 from dataclasses import replace
 from pathlib import Path
 
 import pytest
 import torch
 
-from bergson.config import IndexConfig, PreprocessConfig
+from bergson.build import build
+from bergson.config import (
+    DataConfig,
+    DistributedConfig,
+    IndexConfig,
+    PreprocessConfig,
+)
 from bergson.data import _allocate_batches_world
 from bergson.utils import batch_size
 from bergson.utils.batch_size import (
@@ -14,8 +19,6 @@ from bergson.utils.batch_size import (
     determine_max_batch_size,
     probe_batches,
 )
-
-from .cli_command import bergson_cmd, bergson_env
 
 
 def test_probe_batches_cover_every_rank():
@@ -90,40 +93,31 @@ def test_cache_key_tracks_memory():
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA not available")
-@pytest.mark.parametrize("extra", [[], ["--attribute_tokens"]])
-def test_auto_batch_size_build(tmp_path: Path, extra: list[str]):
-    def build(run: str):
-        return subprocess.run(
-            bergson_cmd(
-                "build",
-                run,
-                "--model",
-                "EleutherAI/pythia-14m",
-                "--dataset",
-                "NeelNanda/pile-10k",
-                "--split",
-                "train[:100]",
-                "--truncation",
-                "--projection_dim",
-                "16",
-                "--token_batch_size",
-                "512",
-                "--auto_batch_size",
-                "--nproc_per_node",
-                "1",
-                *extra,
-            ),
-            cwd=tmp_path,
-            env=bergson_env(),
-            capture_output=True,
-            text=True,
-        )
+@pytest.mark.parametrize("attribute_tokens", [False, True])
+def test_auto_batch_size_build(tmp_path: Path, monkeypatch, capsys, attribute_tokens):
+    # The search fills the memory it may use, which tests in other processes need.
+    total = torch.cuda.get_device_properties(0).total_memory
+    monkeypatch.setattr(batch_size, "PROBE_MEMORY_FRACTION", 2 * 2**30 / total)
 
-    first = build("first")
-    assert first.returncode == 0, first.stderr
-    assert "Optimal token_batch_size" in first.stdout
+    def run_build(name: str) -> str:
+        cfg = IndexConfig(
+            run_path=str(tmp_path / name),
+            model="EleutherAI/pythia-14m",
+            data=DataConfig(
+                dataset="NeelNanda/pile-10k", split="train[:100]", truncation=True
+            ),
+            projection_dim=16,
+            token_batch_size=512,
+            auto_batch_size=True,
+            attribute_tokens=attribute_tokens,
+            distributed=DistributedConfig(nproc_per_node=1),
+        )
+        build(cfg, PreprocessConfig())
+        return capsys.readouterr().out
+
+    out = run_build("first")
+    assert "OOM" in out
+    assert "Optimal token_batch_size" in out
     assert (tmp_path / "first" / "gradients.bin").exists()
 
-    second = build("second")
-    assert second.returncode == 0, second.stderr
-    assert "Loaded token_batch_size from cache" in second.stdout
+    assert "Loaded token_batch_size from cache" in run_build("second")

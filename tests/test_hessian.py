@@ -1,4 +1,3 @@
-import subprocess
 from pathlib import Path
 
 import pytest
@@ -8,7 +7,7 @@ from bergson import GradientProcessor
 from bergson.config import HessianConfig, IndexConfig
 from bergson.hessians.hessian_approximations import approximate_hessians
 
-from .cli_command import bergson_cmd, bergson_env
+from .warm_workers import run_bergson
 
 
 def test_ekfac_rejects_nonzero_projection_dim(tmp_path: Path):
@@ -23,32 +22,27 @@ def test_ekfac_rejects_nonzero_projection_dim(tmp_path: Path):
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA not available")
 def test_autocorrelation_hessian_e2e(tmp_path: Path):
-    result = subprocess.run(
-        bergson_cmd(
-            "hessian",
-            "test_e2e",
-            "--model",
-            "EleutherAI/pythia-14m",
-            "--dataset",
-            "NeelNanda/pile-10k",
-            "--split",
-            "train[:16]",
-            "--truncation",
-            "--projection_dim",
-            "4",
-            "--token_batch_size",
-            "1024",
-            "--precision",
-            "bf16",
-            "--method",
-            "autocorrelation",
-            "--nproc_per_node",
-            "1",
-        ),
+    result = run_bergson(
+        "hessian",
+        "test_e2e",
+        "--model",
+        "EleutherAI/pythia-14m",
+        "--dataset",
+        "NeelNanda/pile-10k",
+        "--split",
+        "train[:16]",
+        "--truncation",
+        "--projection_dim",
+        "4",
+        "--token_batch_size",
+        "1024",
+        "--precision",
+        "bf16",
+        "--method",
+        "autocorrelation",
+        "--nproc_per_node",
+        "1",
         cwd=tmp_path,
-        env=bergson_env(),
-        capture_output=True,
-        text=True,
     )
 
     assert "Error" not in result.stderr, f"Error found in stderr:\n{result.stderr}"

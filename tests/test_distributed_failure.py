@@ -34,9 +34,12 @@ def fail_on_rank_one(rank: int, local_rank: int, world_size: int, wait: str):
         pytest.param(
             "nccl",
             "collective",
-            marks=pytest.mark.skipif(
-                torch.cuda.device_count() < 2, reason="Needs two GPUs"
-            ),
+            marks=[
+                pytest.mark.skipif(
+                    torch.cuda.device_count() < 2, reason="Needs two GPUs"
+                ),
+                pytest.mark.xdist_group("multi_gpu"),
+            ],
         ),
     ],
 )

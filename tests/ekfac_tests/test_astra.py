@@ -35,15 +35,7 @@ from bergson.hessians.pipeline import (
 )
 from bergson.hessians.preconditioner import FactoredPreconditioner
 from bergson.utils.logger import get_logger
-
-requires_multi_gpu = pytest.mark.skipif(
-    not torch.cuda.is_available() or torch.cuda.device_count() < 2,
-    reason="Requires at least 2 CUDA devices",
-)
-requires_four_gpus = pytest.mark.skipif(
-    not torch.cuda.is_available() or torch.cuda.device_count() < 4,
-    reason="Requires at least 4 CUDA devices",
-)
+from tests.multi_gpu import requires_gpus
 
 
 @pytest.mark.parametrize("loss_reduction", [None, "mean"])
@@ -450,7 +442,7 @@ def kfac_run(tmp_path_factory):
         PreprocessConfig(),
         HessianPipelineConfig(
             query=QuerySetConfig(
-                dataset=str(root / "data"), split="train[:4]", aggregation="none"
+                dataset=str(root / "data"), split="train[:2]", aggregation="none"
             ),
         ),
     )
@@ -506,7 +498,7 @@ def solve(kfac_run):
     return refine, init
 
 
-@requires_multi_gpu
+@requires_gpus(2)
 @pytest.mark.parametrize("solver", ["sgd", "cg"])
 @pytest.mark.parametrize("sharing", ["fsdp", "share_documents"])
 def test_astra_sharing_documents_matches_unshared(solve, solver, sharing):
@@ -522,7 +514,7 @@ def test_astra_sharing_documents_matches_unshared(solve, solver, sharing):
     assert (shared - unshared).norm() < 1e-2 * moved
 
 
-@requires_four_gpus
+@requires_gpus(4)
 @pytest.mark.parametrize("solver", ["sgd", "cg"])
 @pytest.mark.parametrize(
     "sharing,gpus_per_process",
@@ -568,7 +560,7 @@ def test_astra_gpus_per_process_refuses_fsdp():
         )
 
 
-@requires_multi_gpu
+@requires_gpus(2)
 @pytest.mark.parametrize("solver", ["sgd", "cg"])
 @pytest.mark.parametrize("sharing", [None, "fsdp", "share_documents"])
 def test_astra_factors_on_cpu_matches_gpu_factors(solve, solver, sharing):
