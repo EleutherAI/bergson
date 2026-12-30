@@ -663,6 +663,11 @@ class IndexConfig(AttributionConfig, Serializable):
     ``max_batch_size`` if it isn't set. Experimental feature only enabled for
     `build`."""
 
+    grad_checkpointing: bool = False
+    """Whether to rerun each layer in the backward pass rather than keep its
+    activations, in gradient collection and Hessian fits. Lowers peak memory for
+    long documents at the cost of a second forward pass."""
+
     optimizer_state: str = ""
     """Source for optimizer second moments used to normalize gradients.
     Either a local path (a checkpoint directory containing ``optimizer.pt``,
