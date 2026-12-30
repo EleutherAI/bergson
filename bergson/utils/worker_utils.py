@@ -236,7 +236,7 @@ def setup_model_and_peft(
             **{"use_kernels": False, **model_kwargs},
         )
         # transformers dequantizes a quantized checkpoint such as gpt-oss to
-        # bf16 whatever dtype is requested, and a layer can't mix dtypes.
+        # bf16 whatever dtype is requested.
         if model.dtype != torch.bfloat16:
             for param in model.parameters():
                 if param.dtype == torch.bfloat16:
