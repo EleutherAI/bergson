@@ -40,6 +40,7 @@ from bergson.data import (
 from bergson.format import apply_format
 from bergson.gradients import GradientProcessor, Normalizer
 from bergson.moe import expand_moe
+from bergson.training.shard_load import lora_init
 from bergson.utils import assert_type, get_layer_list, weighted_causal_lm_ce
 from bergson.utils.utils import get_device, simple_parse_kwargs_string
 
@@ -269,11 +270,21 @@ def setup_model_and_peft(
         # Initialize a fresh PEFT adapter
         peft_kwargs = simple_parse_kwargs_string(cfg.peft_init_kwargs)
         peft_type = PeftType(peft_kwargs.pop("peft_type", "LORA"))
+        default_lora_init = (
+            peft_type == PeftType.LORA and "init_lora_weights" not in peft_kwargs
+        )
         if meta_init and peft_type == PeftType.LORA:
             # Initialised per shard by shard_load.lora_init
             peft_kwargs["init_lora_weights"] = False
         peft_config_cls = PEFT_TYPE_TO_CONFIG_MAPPING[peft_type]
         model = get_peft_model(model, peft_config_cls(**peft_kwargs))
+        if default_lora_init and not meta_init:
+            # The weights a sharded load of this adapter starts from.
+            seed = getattr(cfg, "seed", 0)
+            with torch.no_grad():
+                for path, param in model.named_parameters():
+                    if ".lora_A." in path or ".lora_B." in path:
+                        param.copy_(lora_init(path, param.shape, param.dtype, seed))
         target_modules = extract_peft_target_modules(model)
     elif pretrained_peft_config:
         # Load pretrained PEFT adapter
