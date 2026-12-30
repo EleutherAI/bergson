@@ -373,7 +373,7 @@ def worker(
         run_cfg, query_dataset, num_query_docs, get_device(rank), global_rank
     )
     query_grads, baseline, _ = compute_contrasted_query_gradients(
-        run_cfg, fwd_state, model, query_stream, ckpts_path, global_rank
+        run_cfg, fwd_state, model, query_stream, global_rank
     )
 
     if run_cfg.query.aggregation == "none":

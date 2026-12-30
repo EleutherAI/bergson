@@ -53,7 +53,6 @@ from .training.grad_accum import loss_denom, split_batch
 from .training.query import (
     build_contrast_stream,
     build_query_stream,
-    compute_contrasted_query_gradients,
 )
 from .training.run import (
     build_train_stream,
@@ -1097,11 +1096,13 @@ def worker(
     _, query_stream, query_padding, num_query_docs = build_query_stream(
         run_cfg, query_dataset, num_query_docs, get_device(rank), global_rank
     )
-    # Only the baseline loss is needed; free the gradients before retraining.
-    query_grads, baseline, contrast_stream = compute_contrasted_query_gradients(
-        run_cfg, fwd_state, model, query_stream, ckpts_path, global_rank
+    contrast_stream = build_contrast_stream(
+        run_cfg, run_cfg.query, get_device(rank), global_rank
     )
-    del query_grads
+    with fwd_state.activate(model):
+        baseline = mean_query_loss(
+            model, query_stream, run_cfg.grad_accum_steps, contrast_stream
+        ).item()
 
     scores, multi_query = load_scores_loss_signed(score_path)
     stream.requires_grad = False

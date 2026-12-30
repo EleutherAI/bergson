@@ -286,8 +286,6 @@ def worker(
         run_cfg.query.aggregation,
         False,
         run_cfg.grad_accum_steps,
-        ckpts_path,
-        run_cfg.ckpt_avg_k,
     )
     fwd_state.detach_()
 
@@ -301,8 +299,6 @@ def worker(
             run_cfg.query.aggregation,
             False,
             run_cfg.grad_accum_steps,
-            ckpts_path,
-            run_cfg.ckpt_avg_k,
         )
         fwd_state.detach_()
         query_grads = {k: g - contrast_grads[k] for k, g in query_grads.items()}

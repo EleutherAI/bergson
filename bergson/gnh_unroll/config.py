@@ -11,9 +11,6 @@ class GnhUnrollConfig(TrainingConfig):
     """Query dataset for the attribution target and how its gradients are
     combined; ``none`` scores each query separately."""
 
-    ckpt_avg_k: int = 1
-    """Average the query gradient over the last ``k`` saved checkpoints."""
-
     checkpoints: str = ""
     """Checkpoint directory of the AdamW run to attribute, as ``bergson train``
     and ``bergson magic`` write them. The training options must match that

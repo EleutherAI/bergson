@@ -12,7 +12,6 @@ from torch.distributed._functional_collectives import (
 from tqdm import tqdm
 
 from ..config.config import QuerySetConfig, TrainingConfig, ValidationConfig
-from ..data import sorted_checkpoints
 from ..utils.utils import current_device
 from ..utils.worker_utils import setup_data_pipeline
 from .data_stream import (
@@ -89,40 +88,12 @@ def compute_query_gradients(
     method: str = "mean",
     fsdp: bool = False,
     grad_accum_steps: int = 1,
-    ckpts_path: str | None = None,
-    ckpt_avg_k: int = 1,
 ) -> tuple[dict[str, torch.Tensor], float]:
     """Compute reduced query gradients over the query dataset.
 
     Iterates over the query stream, computing per-batch parameter gradients
-    and reducing them into a single gradient dict. If ``ckpt_avg_k > 1``, the
-    result is averaged over the last ``ckpt_avg_k`` checkpoints in
-    ``ckpts_path``.
+    and reducing them into a single gradient dict.
     """
-    if ckpt_avg_k > 1:
-        assert ckpts_path is not None
-        paths = [p for _, p in sorted_checkpoints(ckpts_path)[-ckpt_avg_k:]]
-        if len(paths) < ckpt_avg_k:
-            raise ValueError(
-                f"ckpt_avg_k={ckpt_avg_k} but only {len(paths)} checkpoints "
-                f"saved under {ckpts_path}"
-            )
-
-        final = fwd_state.to("cpu")
-        grads, loss = {}, 0.0
-        try:
-            for path in paths:
-                fwd_state.load(path)
-                g, l = compute_query_gradients(
-                    fwd_state, model, query_stream, method, fsdp, grad_accum_steps
-                )
-                grads = {k: grads[k] + v for k, v in g.items()} if grads else g
-                loss += l
-        finally:
-            fwd_state.copy_(final)
-
-        return {k: v / len(paths) for k, v in grads.items()}, loss / len(paths)
-
     grad_accum: dict[str, torch.Tensor] | None = None
     loss_accum = 0.0
     denom = 0
@@ -189,7 +160,6 @@ def compute_contrasted_query_gradients(
     fwd_state: TrainerState,
     model: torch.nn.Module,
     query_stream: DataStream,
-    ckpts_path: str,
     rank: int,
 ) -> tuple[dict[str, torch.Tensor], float, DataStream | None]:
     """Compute the query gradients and baseline loss of ``run_cfg.query``.
@@ -205,8 +175,6 @@ def compute_contrasted_query_gradients(
         run_cfg.query.aggregation,
         run_cfg.fsdp,
         run_cfg.grad_accum_steps,
-        ckpts_path,
-        run_cfg.ckpt_avg_k,
     )
 
     contrast_stream = build_contrast_stream(
@@ -220,8 +188,6 @@ def compute_contrasted_query_gradients(
             run_cfg.query.aggregation,
             run_cfg.fsdp,
             run_cfg.grad_accum_steps,
-            ckpts_path,
-            run_cfg.ckpt_avg_k,
         )
         query_grads = {k: g - contrast_grads[k] for k, g in query_grads.items()}
         baseline = baseline - contrast_baseline
