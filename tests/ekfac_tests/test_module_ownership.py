@@ -225,6 +225,9 @@ def fit_small(rank: int, world_size: int, port: int, root: str, local_bytes: flo
                 local_bytes=local_bytes,
             )
         )
+        if collector.owners is not None:
+            # Rows arrive while a later batch runs, not all at teardown.
+            collector.gathers.max_bytes = 0
         run_batches(collector, batches)
         if isinstance(collector, CovarianceCollector) and rank == 0:
             torch.save(collector.num_positions, os.path.join(out, "num_positions.pt"))

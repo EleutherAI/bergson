@@ -151,6 +151,9 @@ class LambdaCollector(HookCollectorBase):
         # Initialize accumulators
         self.eigenvalue_corrections = {}
         self.transformed_a_cache = {}
+        # Activations of modules that send their gradients, apart from the rotated
+        # ones because an earlier batch's rows may still be on their way.
+        self.a_cache: dict[str, Tensor] = {}
         self.correction_shapes = {
             name: (out_dim, in_dim + collect_bias)
             for name, (_, (out_dim, in_dim), collect_bias) in self.target_info.items()
@@ -322,7 +325,7 @@ class LambdaCollector(HookCollectorBase):
             return
         if self.owners is not None and self._sends_gradients(module):
             # Kept for the backward hook; autograd holds this tensor already
-            self.transformed_a_cache[name] = a
+            self.a_cache[name] = a
             return
         if self.owners is not None:
             self._send_rotated(
@@ -356,7 +359,7 @@ class LambdaCollector(HookCollectorBase):
             )
             return
         if self.owners is not None and self._sends_gradients(module):
-            a = self.transformed_a_cache.pop(name)
+            a = self.a_cache.pop(name)
             # Each document's gradient, [N, O, I], summed in fp32
             grads = torch.einsum(
                 "N S O, N S I -> N O I", g.to(self.dtype), a.to(self.dtype)
