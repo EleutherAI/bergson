@@ -38,22 +38,24 @@ class AstraPaths:
     query_path: str
     """Query gradients ``q``."""
 
-    init_path: str
-    """Solutions ``(P + D)^-1 q`` to start from."""
+    init_path: str | None
+    """Solutions ``(P + D)^-1 q`` to start from. Unused with
+    ``adam_preconditioner_path``, whose solves compute their own."""
 
     hessian_path: str
     """Kronecker factors of the preconditioner ``P``."""
 
     run_path: str
-    """Where the refined solutions are written, in ``init_path``'s layout."""
+    """An existing index the refined solutions are written to."""
 
     checkpoint_path: str | None = None
     """Where each query's solver state is saved every ``checkpoint_interval``
     steps."""
 
     adam_preconditioner_path: str | None = None
-    """Adam's ``1 / (sqrt(v_hat) + eps)`` for each module, written by
-    :func:`save_adam_preconditioner`."""
+    """Adam's ``1 / (sqrt(v_hat) + eps)`` for each module's ``[O, I]`` weights.
+    When set, each weight's damping is ``AstraConfig.adam_damping_scale`` over
+    it."""
 
 
 def save_adam_preconditioner(
@@ -287,8 +289,7 @@ class Astra:
         rank = dist.get_rank() if self.shared else 0
         self.owned = [n for n in self.names if self.owner[n] == rank]
 
-        adam = bool(astra_cfg.adam_optimizer_state)
-        if adam:
+        if paths.adam_preconditioner_path:
             # _set_adam_damping adds the damping to the eigenvalues
             inversion_cfg = InversionConfig(
                 inversion="absolute_damped_inverse", damping_factor=0.0
@@ -302,8 +303,7 @@ class Astra:
             compute_device=self.device if astra_cfg.factors_on_cpu else None,
             modules=self.owned,
         )
-        if adam:
-            assert paths.adam_preconditioner_path is not None
+        if paths.adam_preconditioner_path:
             self._set_adam_damping(load_file(paths.adam_preconditioner_path))
         elif inversion_cfg.inversion == "absolute_damped_inverse":
             self.damping = {n: inversion_cfg.damping_factor for n in self.names}
@@ -341,7 +341,11 @@ class Astra:
                 {n: self.hvp.layers[n].weight.device for n in self.owned}
             )
         self.num_docs = len(data)
-        if adam and not self.hvp.mean_reduction and astra_cfg.adam_loss_scale == 1:
+        if (
+            paths.adam_preconditioner_path
+            and not self.hvp.mean_reduction
+            and astra_cfg.adam_loss_scale == 1
+        ):
             self.logger.warning(
                 "adam_loss_scale is 1 with loss_reduction='sum'; for an optimizer "
                 "given the mean loss over tokens, set it to the mean number of "
@@ -349,15 +353,12 @@ class Astra:
             )
 
     def _set_adam_damping(self, grids: dict[str, Tensor]):
-        """Set the damping ``D`` of ``AstraConfig.adam_optimizer_state`` from
-        ``grids``, Adam's ``1 / (sqrt(v_hat) + eps)`` for each module's
-        ``[O, I]`` weights, and add ``(Q_G ∘ Q_G)^T D (Q_A ∘ Q_A)``, the diagonal
-        of ``D`` in the eigenbasis, to the preconditioner's eigenvalues."""
-        cfg, pre = self.cfg, self.preconditioner
+        """Set each weight's damping ``D`` from ``grids``, Adam's
+        ``1 / (sqrt(v_hat) + eps)`` for each module's ``[O, I]`` weights, and
+        add ``(Q_G ∘ Q_G)^T D (Q_A ∘ Q_A)``, the diagonal of ``D`` in the
+        eigenbasis, to the preconditioner's eigenvalues."""
+        pre, scale = self.preconditioner, self.cfg.adam_damping_scale()
         self.damping = {}
-        scale = cfg.adam_loss_scale * (
-            1 / cfg.adam_lr_times_steps + cfg.adam_weight_decay
-        )
         for n in self.names:
             d = scale / grids[n].to(self.device, torch.float32)
             self.damping[n] = d.flatten().to(self.store_device)
@@ -534,7 +535,7 @@ class Astra:
         keep = ("solver", "loss_reduction", "lr", "momentum", "batch_size")
         keep += ("lr_decay", "lr_decay_interval", "seed")
         keep += ("keep_best", "val_batch_size")
-        if self.cfg.adam_optimizer_state:
+        if self.paths.adam_preconditioner_path:
             keep += ("adam_optimizer_state", "adam_lr_times_steps")
             keep += ("adam_weight_decay", "adam_loss_scale")
         return {k: getattr(self.cfg, k) for k in keep} | {
@@ -693,24 +694,25 @@ class Astra:
 
     def run(self, rows: range):
         query = load_gradients(self.paths.query_path)
-        init = load_gradients(self.paths.init_path)
         with open(Path(self.paths.query_path) / "info.json") as f:
             query_offsets = column_offsets(json.load(f)["grad_sizes"])
-        with open(Path(self.paths.init_path) / "info.json") as f:
+        with open(Path(self.paths.run_path) / "info.json") as f:
             offsets = column_offsets(json.load(f)["grad_sizes"])
+        layout = load_gradients(self.paths.run_path)
         out = np.memmap(
             Path(self.paths.run_path) / "gradients.bin",
-            dtype=init.dtype,
+            dtype=layout.dtype,
             mode="r+",
-            shape=init.shape,
+            shape=layout.shape,
         )
+        init_path = self.paths.init_path
+        init = load_gradients(init_path) if init_path else None
         for row in rows:
             # Read query (and CG's iterate) onto store_device so factors_on_cpu
             # keeps them off the GPU
             q = self._read_row(query, query_offsets, row, self.store_device)
             x_device = self.store_device if self.cfg.solver == "cg" else self.device
-            if self.cfg.adam_optimizer_state:
-                # The solutions in init_path have inversion_cfg's damping
+            if init is None:
                 x = {n: x_n.to(x_device) for n, x_n in self._precondition(q).items()}
             else:
                 x = self._read_row(init, offsets, row, x_device)
@@ -742,7 +744,7 @@ def astra_worker(
     if torch.cuda.is_available():
         torch.cuda.set_device(device)
 
-    num_queries = load_gradients(paths.init_path).shape[0]
+    num_queries = load_gradients(paths.query_path).shape[0]
     if index_cfg.fsdp or astra_cfg.share_documents:
         init_dist(rank, gpu, world_size)
         rows = range(num_queries)

@@ -300,8 +300,8 @@ def _random_preconditioner(damping: float) -> FactoredPreconditioner:
 def _adam_astra(cfg: AstraConfig, second_moments: dict[str, Tensor], eps: float):
     """``_tiny_astra`` with Adam's damping for ``[O, I]`` grids of bias-corrected
     second moments."""
-    cfg = replace(cfg, adam_optimizer_state="state")
     astra, q = _tiny_astra(cfg)
+    astra.paths.adam_preconditioner_path = "adam"
     astra.preconditioner = _random_preconditioner(0.0)
     astra._set_adam_damping(
         {n: 1 / (v.sqrt() + eps) for n, v in second_moments.items()}

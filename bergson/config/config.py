@@ -1047,9 +1047,10 @@ class AstraConfig(Serializable):
     adam_lr_times_steps: float = 0.0
     """The training run's learning rate summed over its optimizer steps."""
 
-    adam_weight_decay: float = 0.0
+    adam_weight_decay: float | None = None
     """AdamW's weight decay, which adds ``adam_weight_decay * (sqrt(v_hat) +
-    eps)`` to the damping."""
+    eps)`` to the damping. When ``None``, ASTRA-SOURCE takes it from the bergson
+    run the checkpoints came from, if any; otherwise it is 0."""
 
     adam_loss_scale: float = 1.0
     """The loss ASTRA takes the Hessian of, over the loss the optimizer was
@@ -1061,6 +1062,12 @@ class AstraConfig(Serializable):
     def __post_init__(self):
         if self.adam_optimizer_state and self.adam_lr_times_steps <= 0:
             raise ValueError("adam_optimizer_state needs adam_lr_times_steps > 0.")
+
+    def adam_damping_scale(self) -> float:
+        """The factor on ``sqrt(v_hat) + eps`` that gives each weight's damping."""
+        return self.adam_loss_scale * (
+            1 / self.adam_lr_times_steps + (self.adam_weight_decay or 0.0)
+        )
 
 
 @dataclass
@@ -1101,7 +1108,7 @@ class ApproxUnrollingConfig(Serializable):
 
     inversion_cfg: InversionConfig = field(default_factory=InversionConfig)
     """Inversion for the Adam SOURCE variant's EK-FAC inverse - the SGD
-    variant has no inversion."""
+    variant and ASTRA-SOURCE have no use for it."""
 
     query: QuerySetConfig = field(default_factory=QuerySetConfig)
     """Query dataset and aggregation; gradients are computed at the final
@@ -1115,7 +1122,13 @@ class ApproxUnrollingConfig(Serializable):
     """ASTRA-SOURCE (Wang et al. 2025, App. C) when ``num_steps > 0``: each
     segment's ``(1 - exp(-lr K G)) G^-1`` becomes ``(G + 1 / (lr K))^-1``, solved
     by ASTRA at the mean of the segment's checkpoint weights. ``astra.lr``
-    multiplies each segment's damping ``1 / (lr K)`` to give its step size."""
+    multiplies each segment's damping ``1 / (lr K)`` to give its step size.
+
+    With ``use_adam_preconditioner`` the damping is ``M / (lr K)``, plus
+    ``astra.adam_weight_decay * M``, for ``M = diag(sqrt(v_hat) + eps)`` from
+    the segment's mean second moments. It is multiplied by
+    ``astra.adam_loss_scale``, and ``astra.lr`` multiplies its mean over the
+    weights to give the step size."""
 
 
 @dataclass

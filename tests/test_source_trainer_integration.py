@@ -19,7 +19,11 @@ from bergson.approx_unrolling.train_cfg_io import (
     load_training_config,
     resolve,
 )
-from bergson.config.config import ApproxUnrollingConfig, TrainingConfig
+from bergson.config.config import (
+    ApproxUnrollingConfig,
+    AstraConfig,
+    TrainingConfig,
+)
 from bergson.config.config_io import save_run_config
 from bergson.training.trainer import LR_HISTORY_FILENAME, write_lr_history
 
@@ -94,6 +98,19 @@ def test_resolve_fills_momentum_and_model_from_run(tmp_path):
 
     assert out.momentum == 0.9
     assert out.model_path == "EleutherAI/pythia-14m"
+
+
+@pytest.mark.parametrize("given,expected", [(None, 0.03), (0.0, 0.0)])
+def test_resolve_fills_astra_weight_decay_from_adamw_run(tmp_path, given, expected):
+    run = _run_dir(tmp_path, optimizer="adamw", weight_decay=0.03)
+    ckpt = run / "checkpoint-0"
+    ckpt.mkdir()
+    cfg = ApproxUnrollingConfig(
+        checkpoints=[str(ckpt)],
+        use_adam_preconditioner=True,
+        astra=AstraConfig(num_steps=1, adam_weight_decay=given),
+    )
+    assert resolve(cfg).astra.adam_weight_decay == expected
 
 
 def test_explicit_zero_momentum_is_respected(tmp_path):
