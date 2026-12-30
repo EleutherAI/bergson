@@ -72,6 +72,9 @@ Indicative performance of data attribution methods in the finetuning regime.
    * - TrackStar (Adam, projection 64)
      - 0.043 [0.034, 0.052]
      - 0.242 [0.216, 0.267]
+   * - `Qwen3-8B <https://huggingface.co/Qwen/Qwen3-8B>`_ LLM judge
+     - 0.042 [0.031, 0.054]
+     - 0.109 [0.073, 0.143]
    * - KFAC (P-SIFT, SRHT projection 131072)
      - 0.041 [0.031, 0.052]
      - 0.195 [0.167, 0.221]
@@ -223,6 +226,9 @@ Semantic search
 
 SAE feature similarity
    A baseline that compares documents by the mean of a sparse autoencoder's features on a large language model's residual stream, here the Gemma Scope 2 SAE at layer 31 of Gemma 3 27B.
+
+LLM judge
+   A baseline that asks a language model, here Qwen3-8B, whether training on a document would make a model better at predicting the query document, and scores the pair by the log-odds of its yes or no answer.
 
 BM25
    A baseline that retrieve documents with words matching those in the query document.
