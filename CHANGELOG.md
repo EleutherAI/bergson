@@ -1,6 +1,20 @@
 # CHANGELOG
 
 
+## v2.16.2 (2026-12-30)
+
+### Bug Fixes
+
+- Put models built empty under FSDP in evaluation mode
+  ([#667](https://github.com/EleutherAI/bergson/pull/667),
+  [`1a7fb6b`](https://github.com/EleutherAI/bergson/commit/1a7fb6b2c55bbe519c53d039f3fb4eb1e37dddca))
+
+### Documentation
+
+- Host benchmark plots on Hugging Face ([#666](https://github.com/EleutherAI/bergson/pull/666),
+  [`f137497`](https://github.com/EleutherAI/bergson/commit/f137497f01052551ce35fcf3264f3418d66335de))
+
+
 ## v2.16.1 (2026-12-30)
 
 ### Bug Fixes
