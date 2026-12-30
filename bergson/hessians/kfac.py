@@ -225,6 +225,7 @@ class CovarianceCollector(HookCollectorBase):
         """Compute gradient covariance: G^T @ G."""
         name = assert_type(str, module._name)
         mask = self.collection_mask(module)
+        assert mask is not None, "Collection mask not set for backward hook."
         self._inputs.clear()
 
         # g: [N, S, O], mask: [N, S] -> select gradient-carrying positions
