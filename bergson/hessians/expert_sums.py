@@ -320,8 +320,8 @@ class ExpertCorrections(KfacExpertSums["LambdaCollector"]):
             return
         collector, device = self.collector, a.device
 
-        # As in LambdaCollector._correction, rotate a module's rows on one side only
-        # when they are fewer than the rows of its documents' gradients on that side.
+        # Rotating R activation rows costs R I^2, and rotating D documents' [O, I]
+        # gradients instead D O I^2. Likewise R O^2 or D I O^2 for the gradient rows.
         rows, num_nonzero = counts.sum(1).tolist(), counts.count_nonzero(1).tolist()
         a_first = [r <= d * g.shape[2] for r, d in zip(rows, num_nonzero)]
         g_first = [r <= d * a.shape[2] for r, d in zip(rows, num_nonzero)]
