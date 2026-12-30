@@ -60,7 +60,7 @@ def add_grams(outs: list[Tensor], x: Tensor, block: int = 1024) -> None:
 
 class RoutedCounts:
     """Every rank's number of rows to sum for each expert and document,
-    [ranks, experts, documents]."""
+    [ranks, experts, documents]. Only this rank's if not ``gather``."""
 
     def __init__(
         self,
@@ -68,6 +68,7 @@ class RoutedCounts:
         experts: Tensor,
         summed: Tensor | None,
         shape: tuple[int, int],
+        gather: bool = True,
     ):
         num_experts, num_documents = shape
         # The rows that aren't summed are counted in a last column.
@@ -79,7 +80,7 @@ class RoutedCounts:
         )
         self.rank, world_size, self.work = 0, 1, None
         self.gathered = local
-        if dist.is_initialized():
+        if gather and dist.is_initialized():
             self.rank, world_size = dist.get_rank(), dist.get_world_size()
             self.gathered = local.new_empty(world_size * len(local))
             # Read in the backward pass, so the forward pass needn't wait for it
@@ -116,6 +117,10 @@ class KfacExpertSums(ABC, Generic[C]):
             for names in layer.names.values()
             for name in names
         )
+        self.saved_outputs: list[Tensor] = []
+
+    def will_rerun(self) -> bool:
+        return self.collector.hooks_paused
 
     def collected(self) -> Tensor | None:
         return None
@@ -238,7 +243,9 @@ class ExpertCovariances(KfacExpertSums["CovarianceCollector"]):
     ) -> RoutedCounts:
         # Covariances sum over positions, whichever documents they are in.
         shape = (len(self.layer.names["up"]), 1)
-        return RoutedCounts(torch.zeros_like(documents), experts, summed, shape)
+        return RoutedCounts(
+            torch.zeros_like(documents), experts, summed, shape, gather=self.has_targets
+        )
 
     def add_rows(
         self, names: list[str], a: Tensor, g: Tensor, counts: Tensor, rank: int
@@ -280,13 +287,13 @@ class ExpertCorrections(KfacExpertSums["LambdaCollector"]):
         self, documents: Tensor, experts: Tensor, summed: Tensor | None
     ) -> RoutedCounts:
         num_documents = getattr(self.layer.router, NUM_EXAMPLES_ATTR)
-        if self.collector.owners is not None:
+        if self.has_targets and self.collector.owners is not None:
             shapes = self.collector._batch_shapes or gather_batch_shapes(
                 num_documents, device=documents.device
             )
             num_documents = max(shape[0] for shape in shapes)
         shape = (len(self.layer.names["up"]), num_documents)
-        return RoutedCounts(documents, experts, summed, shape)
+        return RoutedCounts(documents, experts, summed, shape, gather=self.has_targets)
 
     def add_rows(
         self, names: list[str], a: Tensor, g: Tensor, counts: Tensor, rank: int
