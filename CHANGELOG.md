@@ -1,6 +1,25 @@
 # CHANGELOG
 
 
+## v2.16.1 (2026-12-30)
+
+### Bug Fixes
+
+- Build the checkpoint's own model code when loading slices with trust_remote_code
+  ([#665](https://github.com/EleutherAI/bergson/pull/665),
+  [`0310b76`](https://github.com/EleutherAI/bergson/commit/0310b76bde96259ab3fa23a11a30dd98303daf02))
+
+### Performance Improvements
+
+- Have each FSDP rank read only its slice of the checkpoint
+  ([#664](https://github.com/EleutherAI/bergson/pull/664),
+  [`a9462af`](https://github.com/EleutherAI/bergson/commit/a9462af3ed0c9a87cd8937ac728039f900b5fd81))
+
+- Rotate rows or document gradients, whichever is cheaper, in the EK-FAC correction pass
+  ([#663](https://github.com/EleutherAI/bergson/pull/663),
+  [`ddaf10d`](https://github.com/EleutherAI/bergson/commit/ddaf10d036aff2e6c70b9983a452f9e6647c617e))
+
+
 ## v2.16.0 (2026-12-30)
 
 ### Bug Fixes
