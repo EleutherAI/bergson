@@ -46,7 +46,7 @@ The ASTRA solver learning rate should be tuned to minimize solver error. The AST
 
 Setting ``astra.factors_on_cpu: true`` holds the Kronecker factors in CPU memory and preconditions one module at a time, for models where the factors and the model don't fit on one GPU together.
 
-Setting ``astra.share_documents: true`` has the processes refine every query together: each holds a copy of the model, takes a share of every batch's documents, and holds the Kronecker factors of a share of the modules. Setting ``astra.device_map_auto: true`` spreads each process's model evenly over its share of the visible GPUs, for models too large for one GPU's forward and backward.
+Setting ``astra.share_documents: true`` has the processes refine every query together: each holds a copy of the model, takes a share of every batch's documents, and holds the Kronecker factors of a share of the modules. Setting ``astra.device_map_auto: true`` loads each process's model with transformers' ``device_map="auto"`` over its share of the visible GPUs, for models too large for one GPU's forward and backward. Transformers divides the layers among the GPUs by parameter size and may place a small model on fewer of them.
 
 See ``examples/replications/bae_approx_unrolling_source_replication/wikitext_gpt2_astra.yaml`` and ``examples/gpt2_wikitext_leaderboard/ekfac_astra_cg.yaml``.
 

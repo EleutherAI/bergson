@@ -1052,9 +1052,11 @@ class AstraConfig(Serializable):
     residual there."""
 
     device_map_auto: bool = False
-    """Spread each process's model evenly over its GPUs, the visible GPUs split
-    evenly among ``nproc_per_node`` processes, for models too large for one GPU's
-    forward and backward. Can't be combined with ``fsdp``."""
+    """Load each process's model with transformers' ``device_map="auto"`` over its
+    GPUs, the visible GPUs split evenly among ``nproc_per_node`` processes, for
+    models too large for one GPU's forward and backward. Transformers divides the
+    layers among the GPUs by parameter size and may place a small model on fewer
+    of them. Can't be combined with ``fsdp``."""
 
     share_documents: bool = False
     """The processes refine every query together, each holding a model replica

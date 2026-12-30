@@ -640,7 +640,7 @@ def astra_worker(
     factors. Under FSDP or ``share_documents`` the ranks refine every query
     together, each taking a share of every batch's documents and holding the
     factors of a share of the modules."""
-    # Under device_map_auto a rank's model spans its own GPUs, from cuda:0
+    # Under device_map_auto a rank sees only its own GPUs, numbered from 0
     gpu = 0 if astra_cfg.device_map_auto else local_rank
     device = get_device(gpu)
     if torch.cuda.is_available():

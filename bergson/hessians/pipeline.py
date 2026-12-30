@@ -244,7 +244,7 @@ def _run_astra(
             hessian_cfg.ev_correction,
         ],
         index_cfg.distributed,
-        # Under device_map_auto each process's model spans its share of the GPUs
+        # Under device_map_auto each process gets an equal share of the GPUs
         gpus_per_process=(
             max(1, torch.cuda.device_count() // index_cfg.distributed.nproc_per_node)
             if hessian_pipeline_cfg.astra.device_map_auto

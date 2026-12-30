@@ -301,7 +301,7 @@ def solve(kfac_run):
     """Refine the queries once per solver, way of sharing the documents, factor
     placement and model placement: in this process, or on two ranks under FSDP
     or ``share_documents``; with the factors on the GPU or the CPU; with each
-    process's model on one GPU or spread over two."""
+    process's model on one GPU or loaded under ``device_map_auto``."""
     index_cfg, hessian_cfg = kfac_run
     run, cache = index_cfg.run_path, {}
 
@@ -367,10 +367,10 @@ def test_astra_device_map_auto_matches_one_gpu(solve, solver, sharing):
     over two GPUs each reach the solutions of one GPU per process."""
     refine, init = solve
     one_gpu = refine(solver, sharing, False)
-    spread = refine(solver, sharing, False, device_map_auto=True)
+    mapped = refine(solver, sharing, False, device_map_auto=True)
     moved = (one_gpu - init).norm()
     assert moved > 0
-    assert (spread - one_gpu).norm() < 1e-2 * moved
+    assert (mapped - one_gpu).norm() < 1e-2 * moved
 
 
 def test_astra_device_map_auto_refuses_fsdp():
