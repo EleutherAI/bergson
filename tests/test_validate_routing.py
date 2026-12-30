@@ -9,7 +9,7 @@ from bergson.cli.commands import Magic, Validate
 from bergson.config.config_io import read_config
 from bergson.validate import run_validation
 
-MODEL = "trl-internal-testing/tiny-Phi3ForCausalLM-3"
+MODEL = "EleutherAI/tiny-Phi3ForCausalLM-3"
 
 
 def _datasets(tmp_path) -> dict:

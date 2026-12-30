@@ -64,7 +64,7 @@ def magic_cfg(
     )
     return MagicConfig(
         run_path=run_path,
-        model="trl-internal-testing/tiny-Phi3ForCausalLM-3",
+        model="EleutherAI/tiny-Phi3ForCausalLM-3",
         fsdp=fsdp,
         data=data,
         query=QuerySetConfig.from_data(query, aggregation="none"),
@@ -300,7 +300,7 @@ def test_fsdp_save_models_matches_ddp(tmp_path, peft):
         run_metasmoothness(
             MetasmoothnessConfig(
                 run_path=f"{tmp_path}/{mode}",
-                model="trl-internal-testing/tiny-Phi3ForCausalLM-3",
+                model="EleutherAI/tiny-Phi3ForCausalLM-3",
                 fsdp=fsdp,
                 data=data,
                 lr_schedule=_LR_SCHEDULE,
@@ -331,6 +331,6 @@ def test_fsdp_save_models_matches_ddp(tmp_path, peft):
 
     # The saved weights are the trained ones, not the pretrained model.
     base = AutoModelForCausalLM.from_pretrained(
-        "trl-internal-testing/tiny-Phi3ForCausalLM-3", dtype=torch.float32
+        "EleutherAI/tiny-Phi3ForCausalLM-3", dtype=torch.float32
     ).state_dict()
     assert any(not torch.equal(base[k], fsdp[k]) for k in fsdp)

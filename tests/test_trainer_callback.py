@@ -28,9 +28,7 @@ class TestGradientCollectorCallback:
     @pytest.fixture
     def model(self):
         """Create a small test model."""
-        config = AutoConfig.from_pretrained(
-            "trl-internal-testing/tiny-Phi3ForCausalLM-3"
-        )
+        config = AutoConfig.from_pretrained("EleutherAI/tiny-Phi3ForCausalLM-3")
         return AutoModelForCausalLM.from_config(config, torch_dtype=torch.float32)
 
     @pytest.fixture
@@ -402,7 +400,7 @@ def test_callback_with_optimizer_state_trains(tmp_path: Path):
     lives outside ``base_model`` for both tied and untied models.
     """
     model = AutoModelForCausalLM.from_pretrained(
-        "trl-internal-testing/tiny-Phi3ForCausalLM-3", dtype=torch.float32
+        "EleutherAI/tiny-Phi3ForCausalLM-3", dtype=torch.float32
     )
     data = {"input_ids": [[1, 2, 3, 4, 5]] * 4}
     data["labels"] = data["input_ids"]
@@ -441,7 +439,7 @@ def test_callback_normalizers_match_offline_orientation(tmp_path: Path):
     from transformers.pytorch_utils import Conv1D
 
     model = AutoModelForCausalLM.from_pretrained(
-        "hf-internal-testing/tiny-random-gpt2", dtype=torch.float32
+        "EleutherAI/tiny-random-gpt2", dtype=torch.float32
     )
     data = {"input_ids": [[1, 2, 3, 4, 5]] * 4}
     data["labels"] = data["input_ids"]
@@ -491,7 +489,7 @@ def test_callback_normalizers_match_offline_orientation(tmp_path: Path):
 def test_scale_by_lr_matches_adam_update(tmp_path: Path):
     """``scale_by_lr`` makes the normalizer produce ``lr * g / sqrt(v)``."""
     model = AutoModelForCausalLM.from_pretrained(
-        "hf-internal-testing/tiny-random-gpt2", dtype=torch.float32
+        "EleutherAI/tiny-random-gpt2", dtype=torch.float32
     )
     data = {"input_ids": [[1, 2, 3, 4, 5]] * 4}
     data["labels"] = data["input_ids"]
@@ -500,7 +498,7 @@ def test_scale_by_lr_matches_adam_update(tmp_path: Path):
     def run(scale_by_lr: bool):
         torch.manual_seed(0)
         m = AutoModelForCausalLM.from_pretrained(
-            "hf-internal-testing/tiny-random-gpt2", dtype=torch.float32
+            "EleutherAI/tiny-random-gpt2", dtype=torch.float32
         )
         args = TrainingArguments(
             output_dir=str(tmp_path / f"out_{scale_by_lr}"),

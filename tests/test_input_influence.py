@@ -29,7 +29,7 @@ from bergson.score.token_influence import (
 from .test_output_influence import CONV1D_MODEL, MODEL, _dataset, _query, _score
 
 # Separate query, key and value projections, two query heads per key head.
-GQA_MODEL = "trl-internal-testing/tiny-LlamaForCausalLM-3.2"
+GQA_MODEL = "EleutherAI/tiny-LlamaForCausalLM-3.2"
 
 
 @pytest.mark.parametrize(
@@ -413,7 +413,7 @@ def test_input_influence_rejects_layers_other_than_attention(tmp_path: Path):
     """LFM2's convolution layers would need the prefix too."""
     dataset = _dataset(tmp_path)
     model = AutoModelForCausalLM.from_pretrained(
-        "onnx-internal-testing/tiny-random-Lfm2ForCausalLM"
+        "EleutherAI/tiny-random-Lfm2ForCausalLM"
     )
     # Depthwise convolution weights don't map onto gradient blocks.
     query_path = _query(
@@ -426,7 +426,7 @@ def test_input_influence_rejects_layers_other_than_attention(tmp_path: Path):
             dataset,
             query_path,
             token_influence="input",
-            model="onnx-internal-testing/tiny-random-Lfm2ForCausalLM",
+            model="EleutherAI/tiny-random-Lfm2ForCausalLM",
             attribute_tokens=True,
             filter_modules="*conv.conv",
         )

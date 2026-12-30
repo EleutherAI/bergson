@@ -147,7 +147,7 @@ def test_gradient_collector_proj_norm(tmp_path):
     - Saves and loads GradientProcessor state
     - Produces consistent results across save/load cycles
     """
-    config = AutoConfig.from_pretrained("trl-internal-testing/tiny-GPTNeoXForCausalLM")
+    config = AutoConfig.from_pretrained("EleutherAI/tiny-GPTNeoXForCausalLM")
     # Explicitly use float32 so the test isn't sensitive to the config's torch_dtype
     model = AutoModelForCausalLM.from_config(config, torch_dtype=torch.float32)
 

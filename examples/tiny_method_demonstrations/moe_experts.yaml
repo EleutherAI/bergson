@@ -25,7 +25,7 @@ steps:
   - build:
       index_cfg:
         run_path: runs/moe_experts/index
-        model: trl-internal-testing/tiny-GptOssForCausalLM
+        model: EleutherAI/tiny-GptOssForCausalLM
         overwrite: true
         moe_experts: "model.layers.*.mlp.experts"
         # Store raw gradients, so grad_sizes reports each expert's weight count.
@@ -51,7 +51,7 @@ steps:
 
       index_cfg:
         run_path: runs/moe_experts/scores
-        model: trl-internal-testing/tiny-GptOssForCausalLM
+        model: EleutherAI/tiny-GptOssForCausalLM
         overwrite: true
         moe_experts: "model.layers.*.mlp.experts"
         projection_dim: 0
