@@ -177,7 +177,7 @@ def _trak_single(
         build_query(query_cfg, trak_cfg.query, preprocess_cfg)
 
     print("Step 3/4: Scoring the training set...")
-    if not _step_complete(scores_path, resume, resumable=True):
+    if not _step_complete(scores_path, resume):
         score_index_cfg = deepcopy(index_cfg)
         score_index_cfg.run_path = scores_path
         score_cfg = deepcopy(trak_cfg.score_cfg)

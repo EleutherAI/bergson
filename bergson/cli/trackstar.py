@@ -145,7 +145,7 @@ def trackstar(index_cfg: IndexConfig, trackstar_cfg: TrackstarConfig):
 
     # Step 5: Score value dataset against query using mixed hessian
     print("Step 5/5: Scoring value dataset...")
-    if not _step_complete(scores_path, resume, resumable=True):
+    if not _step_complete(scores_path, resume):
         score_index_cfg = deepcopy(index_cfg)
         score_index_cfg.run_path = scores_path
         trackstar_cfg.score_cfg.query_path = query_path
