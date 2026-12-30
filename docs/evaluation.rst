@@ -91,10 +91,8 @@ To build the bank of retrained models in ``runs/bank`` without precomputed score
    bergson validate runs/bank --method lds --fraction 0.05 --count 100 \
        --save_models true
 
-In this unscored mode, ``validation.csv`` only records subset loss differences
-(``subset, diff``) rather than per-query rows. To compute per-query metrics
-or correlate against attribution scores, re-run with ``subsets: bank`` and
-``--scores`` once scoring finishes.
+Without scores, ``validation.csv`` has no ``score_sum`` column and
+``summary.csv`` isn't written.
 
 Weight steps
 ~~~~~~~~~~~~
