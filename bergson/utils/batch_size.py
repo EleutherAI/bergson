@@ -14,7 +14,7 @@ from transformers import PreTrainedModel
 
 from bergson.collector.collector import fwd_bwd_factory
 from bergson.collector.gradient_collectors import GradientCollector
-from bergson.collector.recompute import recompute_activations
+from bergson.collector.grad_checkpointing import grad_checkpointing
 from bergson.config.config import AttentionConfig, IndexConfig, PreprocessConfig
 from bergson.data import _allocate_batches_world, pad_and_tensor
 from bergson.gradients import GradientProcessor
@@ -238,7 +238,7 @@ def _fits(
                 sync_max_len=False,
             )
             with (
-                recompute_activations(model, collector, cfg.grad_checkpointing),
+                grad_checkpointing(model, collector, cfg.grad_checkpointing),
                 collector.with_batch(collection_mask),
             ):
                 losses = fwd_bwd(model, x, y, batch)

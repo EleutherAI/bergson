@@ -9,7 +9,7 @@ from datasets import Dataset
 from transformers import AutoModelForCausalLM, NemotronHConfig, PreTrainedModel
 
 from bergson import GradientProcessor, collect_gradients
-from bergson.collector.recompute import recompute_activations
+from bergson.collector.grad_checkpointing import grad_checkpointing
 from bergson.config import HessianConfig, IndexConfig
 from bergson.data import load_module_gradients
 from bergson.hessians.hessian_approximations import fit_factored_hessians
@@ -67,11 +67,11 @@ def data() -> Dataset:
 
 @pytest.mark.parametrize("family", FAMILIES)
 def test_ekfac_fit(tmp_path: Path, data, family: str):
-    for recompute in (False, True):
+    for checkpointing in (False, True):
         cfg = IndexConfig(
-            run_path=str(tmp_path / str(recompute)),
+            run_path=str(tmp_path / str(checkpointing)),
             filter_modules=FILTER,
-            grad_checkpointing=recompute,
+            grad_checkpointing=checkpointing,
         )
         cfg.partial_run_path.mkdir(parents=True)
         torch.manual_seed(0)
@@ -102,12 +102,12 @@ def test_ekfac_fit(tmp_path: Path, data, family: str):
 @pytest.mark.parametrize("family", FAMILIES)
 def test_gradient_collection(tmp_path: Path, data, family: str):
     grads = {}
-    for recompute in (False, True):
+    for checkpointing in (False, True):
         cfg = IndexConfig(
-            run_path=str(tmp_path / str(recompute)),
+            run_path=str(tmp_path / str(checkpointing)),
             projection_dim=4,
             filter_modules=FILTER,
-            grad_checkpointing=recompute,
+            grad_checkpointing=checkpointing,
         )
         collect_gradients(
             model=network(family),
@@ -116,7 +116,7 @@ def test_gradient_collection(tmp_path: Path, data, family: str):
             cfg=cfg,
             batches=BATCHES,
         )
-        grads[recompute] = load_module_gradients(cfg.partial_run_path)
+        grads[checkpointing] = load_module_gradients(cfg.partial_run_path)
 
     assert grads[False].keys() == grads[True].keys()
     for name in grads[False]:
@@ -135,10 +135,10 @@ def test_first_run_keeps_no_activations(tmp_path: Path):
     mask = torch.ones_like(x, dtype=torch.bool)
 
     saved = {}
-    for recompute in (False, True):
+    for checkpointing in (False, True):
         sizes = []
         with (
-            recompute_activations(model, collector, recompute),
+            grad_checkpointing(model, collector, checkpointing),
             collector.with_batch(mask),
         ):
             before = sum(collector.num_positions.values())
@@ -147,10 +147,10 @@ def test_first_run_keeps_no_activations(tmp_path: Path):
             ):
                 hidden = model.base_model(x).last_hidden_state
             collected = sum(collector.num_positions.values()) - before
-            assert (collected == 0) == recompute
+            assert (collected == 0) == checkpointing
             hidden.sum().backward()
             assert sum(collector.num_positions.values()) > before
-        saved[recompute] = sum(sizes)
+        saved[checkpointing] = sum(sizes)
 
     assert saved[True] < saved[False] / 4
     assert all("forward" not in vars(layer) for layer in get_layer_list(model))

@@ -1,4 +1,5 @@
-"""Rerun each layer in the backward pass instead of keeping its activations."""
+"""Gradient checkpointing: rerun each layer in the backward pass instead of keeping
+its activations."""
 
 from contextlib import contextmanager
 from functools import partial
@@ -17,7 +18,7 @@ if TYPE_CHECKING:
 
 
 @contextmanager
-def recompute_activations(
+def grad_checkpointing(
     model: PreTrainedModel | PeftModel, collector: "HookCollectorBase", enabled: bool
 ) -> Iterator[None]:
     """Run ``model``'s layers without saving activations, then run each a second
@@ -27,7 +28,7 @@ def recompute_activations(
         yield
         return
 
-    def recompute(forward, *args, **kwargs):
+    def checkpointed(forward, *args, **kwargs):
         # A pass without gradients, such as a FOOF fit's, never comes back
         if not torch.is_grad_enabled():
             return forward(*args, **kwargs)
@@ -49,7 +50,7 @@ def recompute_activations(
     layers: nn.ModuleList = get_layer_list(model)  # type: ignore[arg-type]
     replaced = [vars(layer).get("forward") for layer in layers]
     for layer in layers:
-        layer.forward = partial(recompute, layer.forward)
+        layer.forward = partial(checkpointed, layer.forward)
     try:
         yield
     finally:

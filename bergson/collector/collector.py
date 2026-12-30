@@ -28,7 +28,7 @@ from transformers import PreTrainedModel
 
 from bergson.collector.hadamard import hadamard_project
 from bergson.collector.projection_matrix import random_matrix
-from bergson.collector.recompute import recompute_activations
+from bergson.collector.grad_checkpointing import grad_checkpointing
 from bergson.config import AttentionConfig, HessianConfig, IndexConfig
 from bergson.data import compute_num_token_grads, get_span_rows, pad_and_tensor
 from bergson.gradients import (
@@ -901,11 +901,11 @@ class CollectorComputer:
         total_processed = torch.tensor(processed, device=self.device)
         docs_since_save = 0
         prof = self._setup_profiler()
-        recompute = recompute_activations(
+        checkpointing = grad_checkpointing(
             self.model, self.collector, self.cfg.grad_checkpointing
         )
         step = 0
-        with prof, recompute:
+        with prof, checkpointing:
             for batches_done, indices in enumerate(
                 tqdm(
                     self.batches[start:],
