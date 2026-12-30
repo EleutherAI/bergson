@@ -29,6 +29,7 @@ def test_lora_init_is_deterministic():
     assert a.abs().max() <= 1.0 / 128**0.5
     b = lora_init(path.replace("lora_A", "lora_B"), shape, torch.float32)
     assert torch.count_nonzero(b) == 0
+    assert not torch.equal(a, lora_init(path, shape, torch.float32, seed=1))
 
 
 def test_slices_reconstruct_the_checkpoint(tmp_path):
@@ -62,3 +63,28 @@ def test_buffers_rebuilt_from_meta():
     truth = dict(GPTNeoXForCausalLM(config).named_buffers())
     for name, buf in model.named_buffers():
         assert torch.equal(buf, truth[name])
+
+
+def test_new_adapter_starts_from_lora_init(tmp_path):
+    """Without FSDP a new LoRA adapter starts from the weights a sharded load
+    builds, so the two kinds of run train the same adapter."""
+    from bergson.config.config import TrainingConfig
+    from bergson.utils.worker_utils import setup_model_and_peft
+
+    def adapter(seed):
+        cfg = TrainingConfig(
+            run_path=str(tmp_path),
+            model="EleutherAI/tiny-Phi3ForCausalLM-3",
+            peft_init_kwargs="r=4,target_modules=qkv_proj|o_proj",
+            seed=seed,
+        )
+        model, _ = setup_model_and_peft(cfg, apply_fsdp=False)
+        return {n: p for n, p in model.named_parameters() if ".lora_" in n}
+
+    weights = adapter(seed=3)
+    assert weights
+    for path, param in weights.items():
+        expected = lora_init(path, param.shape, param.dtype, seed=3)
+        assert torch.equal(param.cpu(), expected), path
+    other = adapter(seed=4)
+    assert any(not torch.equal(weights[n], other[n]) for n in weights)

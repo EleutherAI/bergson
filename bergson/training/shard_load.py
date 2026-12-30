@@ -26,8 +26,11 @@ def checkpoint_key(path: str) -> str:
     return path.replace(".base_layer.", ".")
 
 
-def lora_init(path: str, shape: torch.Size, dtype: torch.dtype) -> torch.Tensor:
-    """PEFT's LoRA init, seeded by the path so every rank builds the same one."""
+def lora_init(
+    path: str, shape: torch.Size, dtype: torch.dtype, seed: int = 0
+) -> torch.Tensor:
+    """PEFT's LoRA init, seeded by the run seed and the path so every rank, with
+    or without FSDP, builds the same one."""
     out = torch.empty(shape, dtype=dtype)
     if ".lora_B" in path or "lora_embedding_B" in path:
         return out.zero_()
@@ -35,16 +38,17 @@ def lora_init(path: str, shape: torch.Size, dtype: torch.dtype) -> torch.Tensor:
     # kaiming_uniform_(a=sqrt(5))
     fan_in = shape[1] if len(shape) > 1 else shape[0]
     bound = 1.0 / math.sqrt(fan_in) if fan_in > 0 else 0.0
-    gen = torch.Generator().manual_seed(zlib.crc32(path.encode()))
+    gen = torch.Generator().manual_seed(zlib.crc32(f"{seed}:{path}".encode()))
     return out.uniform_(-bound, bound, generator=gen)
 
 
 class ShardReader:
     """Serves one rank's slice of each parameter from a safetensors checkpoint."""
 
-    def __init__(self, model_path: str | Path, world: int, rank: int):
+    def __init__(self, model_path: str | Path, world: int, rank: int, seed: int = 0):
         self.world = world
         self.rank = rank
+        self.seed = seed
         root = Path(model_path)
         if not root.is_dir():
             from huggingface_hub import snapshot_download
@@ -92,7 +96,7 @@ class ShardReader:
         filename = self.weight_map.get(key)
         if filename is None:
             # Adapter weights are not in the checkpoint
-            full = lora_init(path, param.shape, param.dtype)
+            full = lora_init(path, param.shape, param.dtype, self.seed)
             return full[lo:hi].clone()
 
         sliced = self._handle(filename).get_slice(key)[lo:hi]  # type: ignore[attr-defined]
