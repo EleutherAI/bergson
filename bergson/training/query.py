@@ -11,7 +11,7 @@ from torch.distributed._functional_collectives import (
 )
 from tqdm import tqdm
 
-from ..config.config import QuerySetConfig, TrainingConfig, ValidationConfig
+from ..config.config import QuerySetConfig, TrainingConfig
 from ..utils.utils import current_device
 from ..utils.worker_utils import setup_data_pipeline
 from .data_stream import (
@@ -25,7 +25,8 @@ from .trainer import TrainerState
 
 
 def build_query_stream(
-    run_cfg: ValidationConfig,
+    run_cfg: TrainingConfig,
+    query: QuerySetConfig,
     query_dataset: Dataset,
     num_query_docs: int,
     device: torch.device | str,
@@ -50,11 +51,39 @@ def build_query_stream(
         query_dataset,
         run_cfg.batch_size,
         device=device,
-        input_key=run_cfg.query.prompt_column,
+        input_key=query.prompt_column,
         weight_shape=(num_query_docs,),
     )
     query_padding.zero_weights(query_stream.weights.data)
     return query_dataset, query_stream, query_padding, num_query_docs
+
+
+def build_one_query_stream(
+    query: QuerySetConfig,
+    query_dataset: Dataset,
+    index: int,
+    world_size: int,
+    device: torch.device | str,
+    rank: int,
+) -> DataStream:
+    """Stream query document ``index`` on its own."""
+    # A one-document stream indexes its weights by row, not by doc id.
+    # One row per rank; more rows are zero-weight padding.
+    one = query_dataset.select([index])
+    if "doc_ids" in one.column_names:
+        one = one.remove_columns("doc_ids")
+    one, n_one, one_padding = pad_dataset_to_batch_size(
+        one, world_size, 1, f"Query {index}", rank
+    )
+    stream = DataStream(
+        one,
+        world_size,
+        device=device,
+        input_key=query.prompt_column,
+        weight_shape=(n_one,),
+    )
+    one_padding.zero_weights(stream.weights.data)
+    return stream
 
 
 def build_contrast_stream(
@@ -156,13 +185,14 @@ def compute_query_gradients(
 
 
 def compute_contrasted_query_gradients(
-    run_cfg: ValidationConfig,
+    run_cfg: TrainingConfig,
+    query: QuerySetConfig,
     fwd_state: TrainerState,
     model: torch.nn.Module,
     query_stream: DataStream,
     rank: int,
 ) -> tuple[dict[str, torch.Tensor], float, DataStream | None]:
-    """Compute the query gradients and baseline loss of ``run_cfg.query``.
+    """Compute the query gradients and baseline loss of ``query``.
 
     A contrast set turns the query into ``loss(query) - loss(contrast)``: its
     aggregated gradient and baseline loss are subtracted, and its stream is
@@ -172,20 +202,18 @@ def compute_contrasted_query_gradients(
         fwd_state,
         model,
         query_stream,
-        run_cfg.query.aggregation,
+        query.aggregation,
         run_cfg.fsdp,
         run_cfg.grad_accum_steps,
     )
 
-    contrast_stream = build_contrast_stream(
-        run_cfg, run_cfg.query, query_stream.device, rank
-    )
+    contrast_stream = build_contrast_stream(run_cfg, query, query_stream.device, rank)
     if contrast_stream is not None:
         contrast_grads, contrast_baseline = compute_query_gradients(
             fwd_state,
             model,
             contrast_stream,
-            run_cfg.query.aggregation,
+            query.aggregation,
             run_cfg.fsdp,
             run_cfg.grad_accum_steps,
         )

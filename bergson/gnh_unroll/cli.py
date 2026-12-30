@@ -2,41 +2,39 @@
 against the documents of an AdamW training run."""
 
 import os
-import shutil
 from collections.abc import Callable
-from dataclasses import asdict
-from pathlib import Path
 
 import torch
 import torch.distributed as dist
 from datasets import Dataset
 from scipy.stats import describe
 from tqdm import tqdm
-from transformers import AutoTokenizer
-from transformers.utils.logging import (
-    disable_progress_bar as hf_disable_pbar,
-)
-from transformers.utils.logging import (
-    set_verbosity_error as hf_set_verbosity_error,
-)
 
-from ..config.config_io import save_run_config
 from ..data import sorted_checkpoints
-from ..distributed import DIST_TIMEOUT, launch_distributed_run
+from ..distributed import launch_distributed_run
 from ..magic.cli import plot_scores, save_scores
 from ..training.data_stream import (
     DataStream,
     Padding,
-    attach_doc_ids_if_missing,
-    attach_example_ids,
-    pad_dataset_to_batch_size,
-    shuffled_epochs,
 )
-from ..training.fsdp import full_state_dict
-from ..training.query import build_contrast_stream, compute_query_gradients
-from ..training.trainer import Trainer, TrainerState, prepare_trainer, write_lr_history
-from ..utils.logging import wandb_log_fn
-from ..utils.utils import dist_backend, dist_device_id, get_device, get_device_index
+from ..training.query import (
+    build_one_query_stream,
+    build_query_stream,
+    compute_contrasted_query_gradients,
+    compute_query_gradients,
+)
+from ..training.run import (
+    build_train_stream,
+    init_worker,
+    load_train_dataset,
+    main_node_first,
+    prepare_run_path,
+    prepare_seeded_trainer,
+    prepare_trained_state,
+    save_model,
+)
+from ..training.trainer import Trainer, TrainerState
+from ..utils.utils import get_device
 from ..utils.worker_utils import setup_data_pipeline
 from .config import GnhUnrollConfig
 from .unroll import unroll_scores, unrolled_names
@@ -168,159 +166,55 @@ def worker(
     num_query_docs: int,
     run_cfg: GnhUnrollConfig,
 ):
-    if torch.cuda.is_available():
-        torch.cuda.set_device(get_device_index(rank))
-
-    if rank != 0:
-        hf_disable_pbar()
-        hf_set_verbosity_error()
-
-    if world_size > 1:
-        addr = os.environ.get("MASTER_ADDR", "localhost")
-        port = os.environ.get("MASTER_PORT", "29500")
-
-        dist.init_process_group(
-            dist_backend(mixed=True),
-            init_method=f"tcp://{addr}:{port}",
-            device_id=dist_device_id(rank),
-            rank=global_rank,
-            timeout=DIST_TIMEOUT,
-            world_size=world_size,
-        )
-
-    assert run_cfg.batch_size % world_size == 0
+    init_worker(run_cfg, global_rank, rank, world_size)
     device = get_device(rank)
 
-    train_dataset, num_train_docs, padding = pad_dataset_to_batch_size(
-        train_dataset, run_cfg.batch_size, num_train_docs, "Train", global_rank
-    )
-    if run_cfg.attribute_tokens:
-        seq_len = run_cfg.data.chunk_length
-        if seq_len <= 0:
-            seq_len = max(train_dataset["length"])
-        # One weight row per example; the pad rows share one synthetic row.
-        w_shape = (max(train_dataset["example_ids"]) + 1, seq_len)
-    else:
-        w_shape = (num_train_docs,)
-    stream = DataStream(
+    train_dataset, stream, padding = build_train_stream(
+        run_cfg,
         train_dataset,
-        run_cfg.batch_size,
-        device=device,
-        input_key=run_cfg.data.prompt_column,
-        weight_shape=w_shape,
+        num_train_docs,
+        rank,
+        global_rank,
+        run_cfg.attribute_tokens,
     )
-    padding.zero_weights(stream.weights.data)
-
-    log_fn = None
-    if run_cfg.wandb_project and global_rank == 0:
-        log_fn = wandb_log_fn(run_cfg.wandb_project, config=asdict(run_cfg))
-
-    if dist.is_initialized():
-        dist.barrier()
-
     schedule = run_cfg.lr_schedule.get_schedule(len(stream))
-    torch.manual_seed(run_cfg.seed)
-    torch.cuda.manual_seed_all(run_cfg.seed)
-    trainer, fwd_state, model = prepare_trainer(run_cfg, rank, schedule)
 
     if run_cfg.checkpoints:
         ckpts_path = run_cfg.checkpoints
+        trainer, fwd_state, model = prepare_seeded_trainer(run_cfg, rank, schedule)
         fwd_state = replay_to_end(
             trainer, fwd_state, stream, ckpts_path, run_cfg.grad_accum_steps
         )
     else:
         ckpts_path = os.path.join(run_cfg.run_path, "checkpoints")
-        if global_rank == 0:
-            write_lr_history(ckpts_path, schedule, len(stream))
-        fwd_state = trainer.train(
-            fwd_state,
-            stream,
-            debug=run_cfg.debug,
-            inplace=True,
-            save_dir=ckpts_path,
-            save_mode=run_cfg.save_mode,
-            log_fn=log_fn,
-            resume=run_cfg.resume,
-            grad_accum_steps=run_cfg.grad_accum_steps,
-            save_interval=run_cfg.save_interval,
+        trainer, fwd_state, model = prepare_trained_state(
+            run_cfg, stream, schedule, ckpts_path, rank, global_rank
         )
 
     if run_cfg.save_models:
-        # Gather on every rank, save on rank 0. The leave-k-out family reads
-        # the trained model from retrained/base as the query baseline.
-        with fwd_state.activate(model), torch.no_grad():
-            state = full_state_dict(model)
-        if global_rank == 0:
-            base_dir = os.path.join(run_cfg.run_path, "retrained", "base")
-            os.makedirs(base_dir, exist_ok=True)
-            model.save_pretrained(base_dir, state_dict=state, safe_serialization=True)
-            base_tokenizer = AutoTokenizer.from_pretrained(
-                run_cfg.tokenizer or run_cfg.model
-            )
-            base_tokenizer.save_pretrained(base_dir)
-        del state
+        # The leave-k-out family reads the trained model from retrained/base
+        # as the query baseline.
+        save_model(
+            run_cfg,
+            fwd_state,
+            model,
+            os.path.join(run_cfg.run_path, "retrained", "base"),
+            global_rank,
+        )
 
     num_real_query_docs = num_query_docs
-    query_dataset, num_query_docs, query_padding = pad_dataset_to_batch_size(
-        query_dataset, run_cfg.batch_size, num_query_docs, "Query", global_rank
+    query_dataset, query_stream, _, _ = build_query_stream(
+        run_cfg, run_cfg.query, query_dataset, num_query_docs, device, global_rank
     )
-    if len(query_dataset) < run_cfg.batch_size:
-        raise ValueError(
-            f"Query dataset has {len(query_dataset)} examples, fewer than "
-            f"batch_size={run_cfg.batch_size}. Use a larger query split or "
-            f"smaller batch_size."
-        )
-    query_stream = DataStream(
-        query_dataset,
-        run_cfg.batch_size,
-        device=device,
-        input_key=run_cfg.query.prompt_column,
-        weight_shape=(num_query_docs,),
-    )
-    query_padding.zero_weights(query_stream.weights.data)
-
-    query_grads, baseline = compute_query_gradients(
-        fwd_state,
-        model,
-        query_stream,
-        run_cfg.query.aggregation,
-        False,
-        run_cfg.grad_accum_steps,
+    query_grads, baseline, _ = compute_contrasted_query_gradients(
+        run_cfg, run_cfg.query, fwd_state, model, query_stream, global_rank
     )
     fwd_state.detach_()
 
-    # A contrast set turns the query into ``loss(query) - loss(contrast)``.
-    contrast_stream = build_contrast_stream(run_cfg, run_cfg.query, device, global_rank)
-    if contrast_stream is not None:
-        contrast_grads, contrast_baseline = compute_query_gradients(
-            fwd_state,
-            model,
-            contrast_stream,
-            run_cfg.query.aggregation,
-            False,
-            run_cfg.grad_accum_steps,
-        )
-        fwd_state.detach_()
-        query_grads = {k: g - contrast_grads[k] for k, g in query_grads.items()}
-        baseline = baseline - contrast_baseline
-
     def one_query_grad(qi: int) -> dict[str, torch.Tensor]:
-        # A one-document stream indexes its weights by row, not by doc id.
-        # One row per rank; more rows are zero-weight padding.
-        one = query_dataset.select([qi])
-        if "doc_ids" in one.column_names:
-            one = one.remove_columns("doc_ids")
-        one, n_one, one_padding = pad_dataset_to_batch_size(
-            one, world_size, 1, f"Query {qi}", global_rank
+        qstream = build_one_query_stream(
+            run_cfg.query, query_dataset, qi, world_size, device, global_rank
         )
-        qstream = DataStream(
-            one,
-            world_size,
-            device=device,
-            input_key=run_cfg.query.prompt_column,
-            weight_shape=(n_one,),
-        )
-        one_padding.zero_weights(qstream.weights.data)
         grads, _ = compute_query_gradients(
             fwd_state, model, qstream, "mean", False, run_cfg.grad_accum_steps
         )
@@ -363,30 +257,10 @@ def worker(
 def run_gnh_unroll(run_cfg: GnhUnrollConfig):
     """Score ``run_cfg.query`` against the documents of ``run_cfg``'s training
     run with unrolled Gauss-Newton."""
-    run_path = Path(run_cfg.run_path)
-    if run_path.exists() and not run_cfg.resume:
-        if run_cfg.overwrite:
-            shutil.rmtree(run_path)
-        else:
-            raise FileExistsError(
-                f"Run path {run_path} already exists. Use --overwrite to overwrite it."
-            )
-    run_path.mkdir(parents=True, exist_ok=True)
-    save_run_config(run_cfg, run_path)
-
-    train_ds, train_n = setup_data_pipeline(run_cfg)
-    train_ds = attach_doc_ids_if_missing(train_ds)
-    train_ds = attach_example_ids(train_ds)
-    num_epochs = max(1, run_cfg.num_epochs)
-    train_ds = shuffled_epochs(
-        train_ds,
-        run_cfg.seed,
-        num_epochs,
-        epoch_doc_offset=train_n if run_cfg.per_epoch_scores else 0,
-    )
-    if run_cfg.per_epoch_scores:
-        train_n *= num_epochs
-    query_ds, query_n = setup_data_pipeline(run_cfg, run_cfg.query)
+    prepare_run_path(run_cfg)
+    with main_node_first(run_cfg):
+        train_ds, train_n = load_train_dataset(run_cfg, run_cfg.per_epoch_scores)
+        query_ds, query_n = setup_data_pipeline(run_cfg, run_cfg.query)
 
     launch_distributed_run(
         "run_gnh_unroll",
