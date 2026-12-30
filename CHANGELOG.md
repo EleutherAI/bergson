@@ -1,6 +1,32 @@
 # CHANGELOG
 
 
+## v2.15.0 (2026-12-30)
+
+### Bug Fixes
+
+- Repair the tests that fail on GPUs and with current transformers
+  ([#654](https://github.com/EleutherAI/bergson/pull/654),
+  [`fe0ce90`](https://github.com/EleutherAI/bergson/commit/fe0ce903a3829936abd3322da0845bfc186db363))
+
+### Features
+
+- Resume the autocorrelation Hessian fit ([#621](https://github.com/EleutherAI/bergson/pull/621),
+  [`132dbc9`](https://github.com/EleutherAI/bergson/commit/132dbc9fb4333ddd07bc2562155c4a18a58fd770))
+
+### Performance Improvements
+
+- Run MoE experts in batches in K-FAC and EK-FAC fits
+  ([#653](https://github.com/EleutherAI/bergson/pull/653),
+  [`d2fc202`](https://github.com/EleutherAI/bergson/commit/d2fc20276f0f6b300f711485d06b8b5bafae6c91))
+
+### Testing
+
+- Speed up the slowest tests and drop three redundant ones
+  ([#657](https://github.com/EleutherAI/bergson/pull/657),
+  [`95c355e`](https://github.com/EleutherAI/bergson/commit/95c355ea66636a84d071e25c62076b8d069521b2))
+
+
 ## v2.14.0 (2026-12-30)
 
 ### Features
