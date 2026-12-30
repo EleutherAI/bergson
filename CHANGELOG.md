@@ -1,6 +1,24 @@
 # CHANGELOG
 
 
+## v2.13.2 (2026-12-30)
+
+### Bug Fixes
+
+- Keep activations of modules that send gradients apart from rows in flight
+  ([#651](https://github.com/EleutherAI/bergson/pull/651),
+  [`617be58`](https://github.com/EleutherAI/bergson/commit/617be58af023acfd268b86c126dbf61afd6a44d8))
+
+### Refactoring
+
+- Give train, MAGIC and validation their own workers
+  ([#650](https://github.com/EleutherAI/bergson/pull/650),
+  [`be0ea1b`](https://github.com/EleutherAI/bergson/commit/be0ea1bcfb3d3d59969fb3a9cb892480febc02c0))
+
+- Move the trainer out of the magic module ([#649](https://github.com/EleutherAI/bergson/pull/649),
+  [`a50284c`](https://github.com/EleutherAI/bergson/commit/a50284c621a890ccf78743f20bcc35e766b054e5))
+
+
 ## v2.13.1 (2026-12-30)
 
 ### Bug Fixes
