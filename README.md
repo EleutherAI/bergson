@@ -129,4 +129,4 @@ If you found Bergson useful in your research, please cite us:
 
 # Support
 
-If you have suggestions, questions, or would like to collaborate, please email lucia@eleuther.ai or drop us a line in the #data-attribution channel of the EleutherAI Discord!
+If you have suggestions, questions, or would like to collaborate, please email lucia@labyrinthresearch.ai or drop us a line in the #data-attribution channel of the EleutherAI Discord!
