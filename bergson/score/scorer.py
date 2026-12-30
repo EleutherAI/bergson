@@ -127,14 +127,13 @@ class Scorer:
         if not scored:
             return
 
-        # The queries are copied to be stacked, which only pays for small ones.
-        numel = self.query_grads_t[names[scored[0]]].numel()
-        if numel > STACKED_QUERIES_NUMEL:
+        # One product per module is faster than a few large ones in a batch
+        step = STACKED_QUERIES_NUMEL // self.query_grads_t[names[scored[0]]].numel()
+        if step < 16:
             for i in scored:
                 self.accumulate(names[i], grads[i])
             return
 
-        step = STACKED_QUERIES_NUMEL // numel
         for start in range(0, len(scored), step):
             part = scored[start : start + step]
             g = grads[part].to(self.device, self.dtype, non_blocking=True)
