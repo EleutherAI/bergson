@@ -1,5 +1,6 @@
 from dataclasses import replace
 
+import numpy as np
 import pytest
 import torch
 from datasets import Dataset
@@ -14,18 +15,27 @@ from bergson.config import (
     HessianConfig,
     HessianPipelineConfig,
     IndexConfig,
+    InversionConfig,
     PreprocessConfig,
     QuerySetConfig,
     ScoreConfig,
 )
-from bergson.data import load_gradients
+from bergson.data import create_index, load_gradients
 from bergson.hessians.astra import Astra, AstraPaths, GaussNewtonProduct
-from bergson.hessians.pipeline import _run_astra, hessian_pipeline
+from bergson.hessians.pipeline import (
+    _astra_index_cfg,
+    _run_astra,
+    hessian_pipeline,
+)
 from bergson.utils.logger import get_logger
 
 requires_multi_gpu = pytest.mark.skipif(
     not torch.cuda.is_available() or torch.cuda.device_count() < 2,
     reason="Requires at least 2 CUDA devices",
+)
+requires_four_gpus = pytest.mark.skipif(
+    not torch.cuda.is_available() or torch.cuda.device_count() < 4,
+    reason="Requires at least 4 CUDA devices",
 )
 
 
@@ -242,6 +252,24 @@ def test_cg_preconditions_one_module_at_a_time():
     assert all(torch.isfinite(v).all() for v in out.values())
 
 
+@pytest.mark.parametrize("solver", ["sgd", "cg"])
+def test_run_refines_a_float32_index_on_the_cpu(tmp_path, solver):
+    """The solvers update a solution in place after reading it from a float32
+    index onto the CPU, where it would otherwise share the read-only file's
+    memory."""
+    cfg = AstraConfig(num_steps=2, solver=solver, batch_size=3, lr=0.05)
+    astra, q = _tiny_astra(cfg)
+    sizes = {n: v.numel() for n, v in q.items()}
+    flat = torch.cat(list(q.values())).float().numpy()
+    for name in ("query", "init", "run"):
+        index = create_index(tmp_path / name, 1, sizes, np.float32)
+        index[0] = flat
+        index.flush()
+    astra.paths = AstraPaths(*(str(tmp_path / n) for n in ("query", "init", "", "run")))
+    astra.run(range(1))
+    assert not np.array_equal(load_gradients(tmp_path / "run")[0], flat)
+
+
 @pytest.fixture(scope="module")
 def kfac_run(tmp_path_factory):
     """Queries and their K-FAC solutions for Pythia-14m, fitted in this
@@ -274,18 +302,25 @@ def kfac_run(tmp_path_factory):
 
 @pytest.fixture(scope="module")
 def solve(kfac_run):
-    """Refine the queries once per solver, FSDP and factor placement: over FSDP
-    on two GPUs or in this process, with the factors on the GPU or the CPU."""
+    """Refine the queries once per solver, way of sharing the documents, factor
+    placement and model placement: in this process, or on two ranks under FSDP
+    or ``share_documents``; with the factors on the GPU or the CPU; with each
+    ASTRA process's model on one GPU or loaded over ``gpus_per_process``."""
     index_cfg, hessian_cfg = kfac_run
     run, cache = index_cfg.run_path, {}
 
-    def refine(solver: str, fsdp: bool, on_cpu: bool) -> Tensor:
-        if (solver, fsdp, on_cpu) not in cache:
-            out = f"{run}/astra_{solver}_{fsdp}_{on_cpu}"
+    def refine(
+        solver: str, sharing: str | None, on_cpu: bool, gpus_per_process: int = 1
+    ) -> Tensor:
+        key = (solver, sharing, on_cpu, gpus_per_process)
+        if key not in cache:
+            out = f"{run}/astra_" + "_".join(str(k) for k in key)
             cfg = index_cfg
-            if fsdp:
+            if sharing:
                 cfg = replace(
-                    cfg, fsdp=True, distributed=DistributedConfig(nproc_per_node=2)
+                    cfg,
+                    fsdp=sharing == "fsdp",
+                    distributed=DistributedConfig(nproc_per_node=2),
                 )
             astra_cfg = AstraConfig(
                 num_steps=4,
@@ -294,6 +329,8 @@ def solve(kfac_run):
                 micro_batch_size=2,
                 lr=1e-4,
                 factors_on_cpu=on_cpu,
+                share_documents=sharing == "share_documents",
+                gpus_per_process=gpus_per_process,
             )
             _run_astra(
                 cfg,
@@ -303,10 +340,8 @@ def solve(kfac_run):
                 f"{run}/kfac_query",
                 out,
             )
-            cache[solver, fsdp, on_cpu] = torch.from_numpy(
-                load_gradients(out).astype("float32")
-            )
-        return cache[solver, fsdp, on_cpu]
+            cache[key] = torch.from_numpy(load_gradients(out).astype("float32"))
+        return cache[key]
 
     init = torch.from_numpy(load_gradients(f"{run}/kfac_query").astype("float32"))
     return refine, init
@@ -314,26 +349,73 @@ def solve(kfac_run):
 
 @requires_multi_gpu
 @pytest.mark.parametrize("solver", ["sgd", "cg"])
-def test_astra_under_fsdp_matches_unsharded(solve, solver):
-    """ASTRA over FSDP-sharded weights on two ranks refines the queries to the
-    solutions it reaches with one process holding the whole model, with the
-    ranks' shares of a 5-document batch split unevenly."""
+@pytest.mark.parametrize("sharing", ["fsdp", "share_documents"])
+def test_astra_sharing_documents_matches_unshared(solve, solver, sharing):
+    """Two ranks that refine every query together, each taking an uneven share
+    of a 5-document batch and preconditioning a share of the modules, reach the
+    solutions of one process."""
     refine, init = solve
-    unsharded, sharded = refine(solver, False, False), refine(solver, True, False)
-    moved = (unsharded - init).norm()
+    unshared, shared = refine(solver, None, False), refine(solver, sharing, False)
+    moved = (unshared - init).norm()
     assert moved > 0
     # The ranks sum the documents in another order, which moves a product
     # about as much as changing its micro-batch size does
-    assert (sharded - unsharded).norm() < 1e-2 * moved
+    assert (shared - unshared).norm() < 1e-2 * moved
+
+
+@requires_four_gpus
+@pytest.mark.parametrize("solver", ["sgd", "cg"])
+@pytest.mark.parametrize(
+    "sharing,gpus_per_process",
+    [(None, 4), (None, 2), ("share_documents", 2), ("fsdp", 2)],
+)
+def test_astra_gpus_per_process_matches_one_gpu(
+    solve, solver, sharing, gpus_per_process
+):
+    """ASTRA processes of several GPUs each, which split the queries or share
+    the documents, reach the solutions of one process on one GPU, also when FSDP
+    is set for the other steps."""
+    refine, init = solve
+    one_gpu = refine(solver, None, False)
+    several = refine(solver, sharing, False, gpus_per_process)
+    moved = (one_gpu - init).norm()
+    assert moved > 0
+    assert (several - one_gpu).norm() < 1e-2 * moved
+
+
+def test_astra_gpus_per_process_sets_the_process_count(monkeypatch):
+    """With ``gpus_per_process`` above 1 the ASTRA step sizes its own process
+    count from the visible GPUs and drops FSDP."""
+    monkeypatch.setattr(torch.cuda, "device_count", lambda: 8)
+    index_cfg = IndexConfig(
+        run_path="", fsdp=True, distributed=DistributedConfig(nproc_per_node=8)
+    )
+    assert _astra_index_cfg(index_cfg, AstraConfig()) is index_cfg
+    cfg = _astra_index_cfg(index_cfg, AstraConfig(gpus_per_process=4))
+    assert (cfg.fsdp, cfg.distributed.nproc_per_node) == (False, 2)
+    with pytest.raises(ValueError, match="gpus_per_process"):
+        _astra_index_cfg(index_cfg, AstraConfig(gpus_per_process=3))
+
+
+def test_astra_gpus_per_process_refuses_fsdp():
+    with pytest.raises(ValueError, match="gpus_per_process"):
+        Astra(
+            AstraPaths("query", "init", "hessian", "run"),
+            IndexConfig(run_path="", fsdp=True),
+            InversionConfig(),
+            AstraConfig(gpus_per_process=2),
+            ev_correction=False,
+            device="cpu",
+        )
 
 
 @requires_multi_gpu
 @pytest.mark.parametrize("solver", ["sgd", "cg"])
-@pytest.mark.parametrize("fsdp", [False, True])
-def test_astra_factors_on_cpu_matches_gpu_factors(solve, solver, fsdp):
+@pytest.mark.parametrize("sharing", [None, "fsdp", "share_documents"])
+def test_astra_factors_on_cpu_matches_gpu_factors(solve, solver, sharing):
     """Holding the factors in CPU memory doesn't change the solutions."""
     refine, init = solve
-    on_gpu, on_cpu = refine(solver, fsdp, False), refine(solver, fsdp, True)
+    on_gpu, on_cpu = refine(solver, sharing, False), refine(solver, sharing, True)
     moved = (on_gpu - init).norm()
     assert moved > 0
     assert (on_cpu - on_gpu).norm() < 1e-5 * moved

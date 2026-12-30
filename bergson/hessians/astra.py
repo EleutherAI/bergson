@@ -5,7 +5,8 @@ SGD preconditioned by that same inverse."""
 import json
 import math
 import warnings
-from contextlib import contextmanager, nullcontext
+from collections.abc import Iterable, Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal
@@ -22,7 +23,7 @@ from bergson.config import AstraConfig, IndexConfig, InversionConfig
 from bergson.data import column_offsets, load_gradients, pad_and_tensor
 from bergson.distributed import init_dist
 from bergson.gradients import LayerAdapter
-from bergson.hessians.preconditioner import FactoredPreconditioner
+from bergson.hessians.preconditioner import FactoredPreconditioner, factor_shapes
 from bergson.utils.forward_ad import NormTangentDtype
 from bergson.utils.logger import get_logger
 from bergson.utils.utils import get_device, numpy_to_tensor
@@ -69,7 +70,6 @@ class GaussNewtonProduct:
         self.names = names
         self.mean_reduction = (loss_reduction or index_cfg.loss_reduction) == "mean"
         self.micro_batch_size = micro_batch_size
-        self.fsdp = index_cfg.fsdp
         self.device = next(model.parameters()).device
 
         param_names = {id(p): n for n, p in model.named_parameters()}
@@ -128,7 +128,7 @@ class GaussNewtonProduct:
             scale = 1.0 if chunk else 0.0
             chunk = chunk or indices[:1]
             for name, h in self._product(v, chunk, len(indices), scale).items():
-                out[name] += h
+                out[name] += h.to(out[name].device)
         if self.world_size > 1:
             for h in out.values():
                 dist.all_reduce(h)
@@ -150,25 +150,22 @@ class GaussNewtonProduct:
         for name in self.names:
             tangents.update(self._to_params(name, v[name]))
 
-        # FSDP's hooks take no tangents in a forward that records a graph, so
-        # under FSDP the JVP's forward records none and a second forward does
-        grad_mode = torch.no_grad() if self.fsdp else nullcontext()
+        # The JVP's forward records no graph, which would also hold the
+        # tangents' activations (and FSDP's hooks take no tangents in a forward
+        # that records one); a second forward records the graph for the backward.
         with (
             fwAD.dual_level(),
-            grad_mode,
+            torch.no_grad(),
             NormTangentDtype(),
-            self._forward_params(tangents) as params,
+            self._forward_params(tangents),
         ):
-            out = self.model(x).logits[:, :-1]
-            logits, jvp = fwAD.unpack_dual(out)
+            jvp = fwAD.unpack_dual(self.model(x).logits[:, :-1]).tangent
             assert jvp is not None
-            jvp = jvp.detach()
-        if self.fsdp:
-            with self._forward_params() as params:
-                logits = self.model(x).logits[:, :-1]
+        with self._forward_params() as params:
+            logits = self.model(x).logits[:, :-1]
 
         # Cross-entropy's Hessian in the logits, diag(p) - p p^T, per position.
-        mask = (y[:, 1:] != -100).to(logits.dtype)
+        mask = (y[:, 1:] != -100).to(logits.device, logits.dtype)
         weight = mask / batch_size * scale
         if self.mean_reduction:
             weight = weight / mask.sum(1, keepdim=True).clamp_min(1)
@@ -198,7 +195,7 @@ class GaussNewtonProduct:
                 for attr, key in attrs[name]:
                     p = originals[name, attr] = layer._parameters[attr]
                     if tangents is not None:
-                        p = fwAD.make_dual(p, tangents[key].to(p.dtype))
+                        p = fwAD.make_dual(p, tangents[key].to(p.device, p.dtype))
                     layer._parameters[attr] = params[key] = p
 
             return hook
@@ -238,6 +235,10 @@ class Astra:
             raise ValueError(
                 "ASTRA needs inversion='damped_inverse' or 'absolute_damped_inverse'."
             )
+        if astra_cfg.gpus_per_process > 1 and index_cfg.fsdp:
+            raise ValueError(
+                "ASTRA's gpus_per_process > 1 can't be combined with fsdp."
+            )
 
         self.paths = paths
         self.cfg = astra_cfg
@@ -245,25 +246,53 @@ class Astra:
         self.device = device
         self.store_device = "cpu" if astra_cfg.factors_on_cpu else device
 
+        # Ranks that refine every query together each hold and apply the
+        # factors of a share of the modules, balanced by the factors' sizes
+        self.shared = dist.is_initialized() and dist.get_world_size() > 1
+        lambda_dir = (
+            "eigenvalue_correction_sharded" if ev_correction else "eigenvalue_sharded"
+        )
+        shapes = factor_shapes(paths.hessian_path, lambda_dir)
+        self.names = list(shapes)
+        world_size = dist.get_world_size() if self.shared else 1
+        loads = [0] * world_size
+        self.owner = {}
+        for n in sorted(self.names, key=lambda n: -sum(d * d for d in shapes[n])):
+            self.owner[n] = loads.index(min(loads))
+            loads[self.owner[n]] += sum(d * d for d in shapes[n])
+        rank = dist.get_rank() if self.shared else 0
+        self.owned = [n for n in self.names if self.owner[n] == rank]
+
+        # With several GPUs per process each module's factors go to its layer's GPU
         self.preconditioner = FactoredPreconditioner.from_path(
             paths.hessian_path,
             inversion_cfg=inversion_cfg,
             ev_correction=ev_correction,
-            device=self.store_device,
+            device="cpu" if astra_cfg.gpus_per_process > 1 else self.store_device,
             compute_device=self.device if astra_cfg.factors_on_cpu else None,
+            modules=self.owned,
         )
-        self.names = list(self.preconditioner.lambdas)
-        self.damping = {
-            n: inversion_cfg.damping_factor
-            * (
-                1.0
-                if inversion_cfg.inversion == "absolute_damped_inverse"
-                else lam.to(device).mean()
-            )
-            for n, lam in self.preconditioner.lambdas.items()
-        }
+        if inversion_cfg.inversion == "absolute_damped_inverse":
+            self.damping = {n: inversion_cfg.damping_factor for n in self.names}
+        else:
+            # A rank holds the eigenvalues of its own modules only; summing
+            # over the ranks gives every rank every module's mean
+            means = torch.zeros(len(self.names), device=device)
+            for i, n in enumerate(self.names):
+                if n in self.preconditioner.lambdas:
+                    means[i] = self.preconditioner.lambdas[n].to(device).mean()
+            if self.shared:
+                dist.all_reduce(means)
+            self.damping = {
+                n: inversion_cfg.damping_factor * mean
+                for n, mean in zip(self.names, means)
+            }
 
-        model, _ = setup_model_and_peft(index_cfg, attn_implementation="eager")
+        model, _ = setup_model_and_peft(
+            index_cfg,
+            device_map_auto=astra_cfg.gpus_per_process > 1,
+            attn_implementation="eager",
+        )
         model.eval()
         data, _ = setup_data_pipeline(index_cfg)
         self.hvp = GaussNewtonProduct(
@@ -274,6 +303,10 @@ class Astra:
             astra_cfg.loss_reduction,
             astra_cfg.micro_batch_size,
         )
+        if astra_cfg.gpus_per_process > 1 and not astra_cfg.factors_on_cpu:
+            self.preconditioner.to_devices(
+                {n: self.hvp.layers[n].weight.device for n in self.owned}
+            )
         self.num_docs = len(data)
 
     def _read_row(
@@ -378,11 +411,13 @@ class Astra:
                     "objective": track_objectives[-1],
                     "x": {n: x[n].detach().to("cpu", copy=True) for n in self.names},
                 }
-            for n in self.names:
-                residual = hx.pop(n) + self.damping[n] * x[n] - q[n].to(self.device)
-                direction = self.preconditioner.apply({n: residual[None]})[n][0]
+            residuals = (
+                hx.pop(n) + self.damping[n] * x[n] - q[n].to(self.device)
+                for n in self.names
+            )
+            for n, direction in zip(self.names, self._preconditioned(residuals)):
                 velocity = buf[n].to(self.device).mul_(self.cfg.momentum)
-                velocity.add_(direction)
+                velocity.add_(direction.to(self.device))
                 x[n].sub_(velocity, alpha=lr)
                 buf[n] = velocity.to(self.store_device)
             if self._stalled(track_objectives):
@@ -474,11 +509,32 @@ class Astra:
         hv = self.hvp(v, indices)
         return {n: hv[n] + self.damping[n] * v[n] for n in self.names}
 
-    def _precondition_module(self, name: str, r: Tensor) -> Tensor:
-        return self.preconditioner.apply({name: r[None]})[name][0]
-
-    def _precondition(self, r: dict[str, Tensor]) -> dict[str, Tensor]:
-        return {n: self._precondition_module(n, r[n]) for n in self.names}
+    def _preconditioned(self, residuals: Iterable[Tensor]) -> Iterator[Tensor]:
+        """Each module's residual with its factored inverse applied, in the order
+        of ``self.names``, from ``residuals`` in that order. Ranks that refine
+        every query together precondition the modules whose factors they hold,
+        every rank at the same time, then each module's rank broadcasts its
+        result to the other ranks."""
+        if not getattr(self, "shared", False):
+            for n, r in zip(self.names, residuals):
+                yield self.preconditioner.apply({n: r[None]})[n][0]
+            return
+        rank = dist.get_rank()
+        own: dict[str, Tensor] = {}
+        like: dict[str, tuple[torch.Size, torch.dtype]] = {}
+        for n, r in zip(self.names, residuals):
+            like[n] = (r.shape, r.dtype)
+            if self.owner[n] == rank:
+                out = self.preconditioner.apply({n: r[None]})[n][0]
+                own[n] = out.to(self.store_device, r.dtype)
+        for n in self.names:
+            shape, dtype = like[n]
+            if n in own:
+                out = own.pop(n).to(self.device)
+            else:
+                out = torch.empty(shape, dtype=dtype, device=self.device)
+            dist.broadcast(out, src=self.owner[n])
+            yield out
 
     def _dot(self, u: dict[str, Tensor], v: dict[str, Tensor]) -> float:
         return sum((u[n].double() @ v[n].double()).item() for n in self.names)
@@ -514,10 +570,10 @@ class Astra:
             r, p = {}, {}
             rz = 0.0
             for n in self.names:
-                r_n = q[n] - ax.pop(n).to(store_device)
-                z_n = self._precondition_module(n, r_n)
-                rz += (r_n.to(z_n.device, torch.float64) @ z_n.double()).item()
-                r[n] = r_n
+                r[n] = q[n] - ax.pop(n).to(store_device)
+            z = self._preconditioned(r[n] for n in self.names)
+            for n, z_n in zip(self.names, z):
+                rz += (r[n].to(z_n.device, torch.float64) @ z_n.double()).item()
                 p[n] = z_n.to(device, copy=True)
             start, objectives = 0, []
         for step in range(start, self.cfg.num_steps):
@@ -530,13 +586,13 @@ class Astra:
                 self.logger.warning(f"query {row} step {step}: curvature {pap:.3g}")
                 break
             alpha = rz / pap
+            for n in self.names:
+                x[n].add_(p[n].to(store_device), alpha=alpha)
+                r[n].sub_(ap.pop(n).to(store_device), alpha=alpha)
             z = {}
             rz_new = 0.0
-            for n in self.names:
-                ap_n = ap.pop(n)
-                x[n].add_(p[n].to(store_device), alpha=alpha)
-                r[n].sub_(ap_n.to(store_device), alpha=alpha)
-                z_n = self._precondition_module(n, r[n])
+            preconditioned = self._preconditioned(r[n] for n in self.names)
+            for n, z_n in zip(self.names, preconditioned):
                 rz_new += (r[n].to(z_n.device, torch.float64) @ z_n.double()).item()
                 z[n] = z_n.to(store_device)
             rz, rz_old = rz_new, rz
@@ -596,15 +652,18 @@ def astra_worker(
     ev_correction: bool,
 ):
     """Refine this rank's share of the queries; each rank holds the full
-    factors. Under FSDP the ranks refine every query together, each taking a
-    share of every batch's documents."""
-    device = get_device(local_rank)
+    factors. Under FSDP or ``share_documents`` the ranks refine every query
+    together, each taking a share of every batch's documents and holding the
+    factors of a share of the modules."""
+    # A rank with several GPUs sees only its own, numbered from 0
+    gpu = 0 if astra_cfg.gpus_per_process > 1 else local_rank
+    device = get_device(gpu)
     if torch.cuda.is_available():
         torch.cuda.set_device(device)
 
     num_queries = load_gradients(paths.init_path).shape[0]
-    if index_cfg.fsdp:
-        init_dist(rank, local_rank, world_size)
+    if index_cfg.fsdp or astra_cfg.share_documents:
+        init_dist(rank, gpu, world_size)
         rows = range(num_queries)
     else:
         per_rank = math.ceil(num_queries / world_size)

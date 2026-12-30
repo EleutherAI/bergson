@@ -1056,6 +1056,19 @@ class AstraConfig(Serializable):
     holds the query and momentum there; ``cg`` holds the query, iterate, and
     residual there."""
 
+    gpus_per_process: int = 1
+    """GPUs each ASTRA process loads its model over, with transformers'
+    ``device_map="auto"`` when above 1, for models too large for one GPU's forward
+    and backward. ASTRA then runs one process per ``gpus_per_process`` visible
+    GPUs, each loading the whole model, whatever ``nproc_per_node`` and ``fsdp``
+    are for the other steps. Transformers divides the layers among a process's
+    GPUs by parameter size and may place a small model on fewer of them."""
+
+    share_documents: bool = False
+    """The processes refine every query together, each holding a model replica
+    that takes a share of every batch's documents and the factors of a share of
+    the modules. Otherwise (outside FSDP) the processes split the queries."""
+
     lr: float = 0.01
     """Step size. Too large a step diverges; tune it by the logged objective."""
 
