@@ -13,8 +13,8 @@ from peft import PeftModel
 from transformers import PreTrainedModel
 
 from bergson.collector.collector import fwd_bwd_factory
-from bergson.collector.gradient_collectors import GradientCollector
 from bergson.collector.grad_checkpointing import grad_checkpointing
+from bergson.collector.gradient_collectors import GradientCollector
 from bergson.config.config import AttentionConfig, IndexConfig, PreprocessConfig
 from bergson.data import _allocate_batches_world, pad_and_tensor
 from bergson.gradients import GradientProcessor

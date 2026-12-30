@@ -26,9 +26,9 @@ from torch.utils.hooks import RemovableHandle
 from tqdm.auto import tqdm
 from transformers import PreTrainedModel
 
+from bergson.collector.grad_checkpointing import grad_checkpointing
 from bergson.collector.hadamard import hadamard_project
 from bergson.collector.projection_matrix import random_matrix
-from bergson.collector.grad_checkpointing import grad_checkpointing
 from bergson.config import AttentionConfig, HessianConfig, IndexConfig
 from bergson.data import compute_num_token_grads, get_span_rows, pad_and_tensor
 from bergson.gradients import (
