@@ -1072,10 +1072,7 @@ def labeled_logits(model, x: Tensor, y: Tensor) -> tuple[Tensor, Tensor]:
     if adapted or "logits_to_keep" not in inspect.signature(base.forward).parameters:
         return model(x).logits[:, :-1], labels
 
-    labeled = (labels != -100).any(0)
-    # A batch without labels keeps one position, for a zero gradient
-    labeled[0] |= ~labeled.any()
-    keep = labeled.nonzero().squeeze(-1)
+    keep = (labels != -100).any(0).nonzero().squeeze(-1)
     return model(x, logits_to_keep=keep).logits, labels[:, keep]
 
 
@@ -1094,7 +1091,8 @@ def backward_in_chunks(
     step = max(1, LOSS_CHUNK_NUMEL // (logits.size(0) * logits.size(-1)))
     gradient = torch.empty_like(logits)
     losses = []
-    for start in range(0, logits.size(1), step):
+    # A batch without labels takes one empty chunk, for a zero loss and gradient
+    for start in range(0, max(1, logits.size(1)), step):
         chunk = slice(start, start + step)
         part = logits[:, chunk].detach().requires_grad_(True)
         part_losses = loss_fn(part, labels[:, chunk])
