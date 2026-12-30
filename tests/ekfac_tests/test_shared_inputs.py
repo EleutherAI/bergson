@@ -11,7 +11,9 @@ import torch.multiprocessing as mp
 import torch.nn as nn
 
 from bergson.gradients import GradientProcessor
+from bergson.hessians.foof import FoofCollector
 from bergson.hessians.kfac import CovarianceCollector
+from bergson.utils.utils import get_device
 from tests.ekfac_tests.test_module_ownership import CPU_RANKS, full_matrices
 from tests.ekfac_tests.test_utils import WIDTHS, rank_batches, run_batches
 
@@ -109,3 +111,56 @@ def test_shared_inputs_match_their_own_covariances(tmp_path: Path, monkeypatch):
     # covariance went between ranks.
     owners = torch.load(tmp_path / f"fit{CPU_RANKS}" / "owners.pt")
     assert any(owners[name] != owners[earlier] for name, earlier in aliases.items())
+
+
+def device_batches(rank: int, device) -> list[tuple[torch.Tensor, torch.Tensor]]:
+    return [(x.to(device), mask.to(device)) for x, mask in rank_batches(rank)]
+
+
+def test_resumed_shared_inputs_match_uninterrupted(tmp_path: Path):
+    device = get_device(0)
+    batches = device_batches(0, device) + device_batches(1, device)
+
+    def collector(name: str) -> CovarianceCollector:
+        return CovarianceCollector(
+            model=network().to(device),
+            path=str(tmp_path / name),
+            dtype=torch.float64,
+            processor=GradientProcessor(include_bias=True),
+        )
+
+    full = collector("full")
+    run_batches(full, batches)
+
+    first = collector("first")
+    for x, mask in batches[:2]:
+        with first.with_batch(mask):
+            (first.model(x) ** 2 * mask[..., None]).sum().backward()
+    state = first.state_dict()
+
+    resumed = collector("resumed")
+    resumed.load_state_dict(state)
+    run_batches(resumed, batches[2:])
+
+    assert resumed.aliases == full.aliases == {"2.k": "2.q", "2.v": "2.q"}
+    assert resumed.num_positions == full.num_positions
+    torch.testing.assert_close(resumed.A_cov_dict, full.A_cov_dict, rtol=0, atol=0)
+    torch.testing.assert_close(resumed.S_cov_dict, full.S_cov_dict, rtol=0, atol=0)
+
+
+def test_foof_counts_the_positions_of_shared_inputs(tmp_path: Path):
+    device = get_device(0)
+    batches = device_batches(0, device)
+    collector = FoofCollector(
+        model=network().to(device),
+        path=str(tmp_path),
+        dtype=torch.float64,
+        processor=GradientProcessor(include_bias=True),
+    )
+    run_batches(collector, batches)
+
+    positions = sum(int(mask.sum()) for _, mask in batches)
+    assert collector.aliases == {"2.k": "2.q", "2.v": "2.q"}
+    for name, cov in collector.S_cov_dict.items():
+        eye = torch.eye(len(cov), dtype=cov.dtype, device=cov.device)
+        torch.testing.assert_close(cov, positions * eye, msg=name)

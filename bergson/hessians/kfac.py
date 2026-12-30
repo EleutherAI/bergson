@@ -256,11 +256,19 @@ class CovarianceCollector(HookCollectorBase):
             "A_cov": self.A_cov_dict,
             "S_cov": self.S_cov_dict,
             "num_positions": self.num_positions,
+            "aliases": self.aliases,
+            "batches": self._batches,
         }
 
     def load_state_dict(self, state: dict) -> None:
         """Restore sums saved by :meth:`state_dict` into the tensors ``setup``
         made, so a fit with different modules or sharding is an error."""
+        # The first batch found the modules that share an input and dropped
+        # their sums; the resumed fit goes on from after it.
+        self.aliases = dict(state.get("aliases", {}))
+        self._batches = state.get("batches", 0)
+        for name in self.aliases:
+            self.A_cov_dict.pop(name, None)
         restore_sums("A_cov", state["A_cov"], self.A_cov_dict)
         restore_sums("S_cov", state["S_cov"], self.S_cov_dict)
         self.num_positions = dict(state["num_positions"])
