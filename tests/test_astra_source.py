@@ -1,5 +1,6 @@
 import json
 import shutil
+from pathlib import Path
 
 import numpy as np
 import pytest
@@ -21,6 +22,7 @@ from bergson.config import (
 from bergson.data import load_gradients
 from bergson.hessians.astra import GaussNewtonProduct
 from bergson.hessians.pipeline import run_astra
+from bergson.utils.worker_utils import setup_model_and_peft
 
 TOKENIZER = "EleutherAI/pythia-14m"
 
@@ -51,6 +53,37 @@ def test_average_checkpoints(tmp_path, dtype):
         expected = sum(dict(m.named_parameters())[name] for m in models) / 3
         assert p.dtype == dtype
         torch.testing.assert_close(p, expected.to(dtype))
+
+
+def test_average_checkpoints_with_their_own_model_code(tmp_path):
+    paths = _checkpoints(tmp_path, [0, 1])
+    for path in map(Path, paths):
+        (path / "modeling_custom.py").write_text(
+            "from transformers import GPT2Config, GPT2LMHeadModel\n\n\n"
+            "class CustomConfig(GPT2Config):\n"
+            '    model_type = "bergson_test_custom"\n\n\n'
+            "class CustomLM(GPT2LMHeadModel):\n"
+            "    config_class = CustomConfig\n"
+        )
+        config = json.loads((path / "config.json").read_text())
+        config["model_type"] = "bergson_test_custom"
+        config["auto_map"] = {
+            "AutoConfig": "modeling_custom.CustomConfig",
+            "AutoModelForCausalLM": "modeling_custom.CustomLM",
+        }
+        (path / "config.json").write_text(json.dumps(config))
+
+    out = tmp_path / "averaged"
+    average_checkpoints(paths, out, "trust_remote_code=True")
+
+    averaged, _ = setup_model_and_peft(
+        IndexConfig(
+            run_path=str(tmp_path / "run"),
+            model=str(out),
+            model_kwargs="trust_remote_code=True",
+        )
+    )
+    assert type(averaged).__name__ == "CustomLM"
 
 
 def test_astra_source_rejects_the_adam_variant(tmp_path):

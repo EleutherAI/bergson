@@ -29,6 +29,7 @@ from bergson.hessians.pipeline import run_astra
 from bergson.score.score import score_dataset
 from bergson.score.score_writer import save_sequence_scores, save_token_scores
 from bergson.utils.step_state import partial_path, prepare_step, promote_step
+from bergson.utils.utils import simple_parse_kwargs_string
 
 from ..training.trainer import LR_HISTORY_FILENAME
 from .train_cfg_io import lr_history_path
@@ -285,15 +286,19 @@ def walk_query_phase2(
     return query_grad_segment_paths
 
 
-def average_checkpoints(checkpoints: list[str], out_path: Path) -> None:
+def average_checkpoints(
+    checkpoints: list[str], out_path: Path, model_kwargs: str = ""
+) -> None:
     """Save the mean of the checkpoints' floating-point weights to ``out_path``,
-    in the checkpoints' dtype. The mean is accumulated in fp32."""
+    in the checkpoints' dtype unless ``model_kwargs`` sets one. The mean is
+    accumulated in fp32."""
+    load_kwargs = {"dtype": "auto", **simple_parse_kwargs_string(model_kwargs)}
     total: dict[str, Tensor] = {}
     model = None
     for ckpt in checkpoints:
         # Free the previous checkpoint before loading the next
         model = None
-        model = AutoModelForCausalLM.from_pretrained(ckpt, dtype="auto")
+        model = AutoModelForCausalLM.from_pretrained(ckpt, **load_kwargs)
         for k, v in model.state_dict().items():
             if not v.is_floating_point():
                 continue
@@ -304,7 +309,7 @@ def average_checkpoints(checkpoints: list[str], out_path: Path) -> None:
     assert model is not None, "each segment has >= 1 checkpoint"
     for k, v in model.state_dict().items():
         if k in total:
-            v.copy_(total[k].div_(len(checkpoints)))
+            v.copy_(total.pop(k).div_(len(checkpoints)))
     model.save_pretrained(partial_path(out_path))
     promote_step(out_path)
 
@@ -360,7 +365,7 @@ def walk_query_phase2_astra(
 
         model_path = segment_dir / "averaged_model"
         if prepare_step(model_path, resume=resume):
-            average_checkpoints(ckpts, model_path)
+            average_checkpoints(ckpts, model_path, index_cfg.model_kwargs)
 
         astra_index_cfg = deepcopy(index_cfg)
         astra_index_cfg.model = str(model_path)
