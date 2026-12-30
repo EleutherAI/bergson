@@ -172,7 +172,6 @@ def create_scorer(
     span_column: str | None = None,
     query_range: tuple[int, int] | None = None,
     num_queries_total: int | None = None,
-    low_rank: bool = True,
 ) -> Scorer:
     """Create a Scorer with MemmapScoreWriter for disk-based scoring.
 
@@ -190,8 +189,7 @@ def create_scorer(
     score file.
 
     Queries preconditioned with a factored Hessian, here or upstream, are cut to
-    ``score_cfg.query_rank``, unless ``low_rank`` is False (callers that need
-    ``query_grads_t``).
+    ``score_cfg.query_rank`` when it is set.
     """
     query_grads, query_preprocess_cfg = get_query_grads(score_cfg, query_range)
 
@@ -243,7 +241,7 @@ def create_scorer(
             "over all queries, which per-chunk passes would compute wrongly."
         )
 
-    rank = score_cfg.query_rank if low_rank else None
+    rank = score_cfg.query_rank
     shapes = _factored_shapes(score_cfg, preconditioner) if rank else {}
 
     # Take one module at a time where nothing mixes them, so that the full query
@@ -487,7 +485,6 @@ def token_influence_worker(
         ),
         attribute_tokens=index_cfg.attribute_tokens,
         span_column=span_column,
-        low_rank=False,  # query_directions needs the full query gradients
     )
     directions = query_directions(
         model,
@@ -623,6 +620,8 @@ def score_dataset(
             f"token_influence={score_cfg.token_influence!r}."
         )
     if forward_mode:
+        if score_cfg.query_rank:
+            raise ValueError("query_rank needs score_cfg.token_influence='gradient'.")
         check_token_influence_supported(
             index_cfg, preprocess_cfg, score_cfg.token_influence
         )
