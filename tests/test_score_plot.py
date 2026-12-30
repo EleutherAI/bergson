@@ -9,13 +9,14 @@ from datasets import Dataset
 
 from bergson.config.config import DataConfig, QuerySetConfig
 from bergson.data import load_scores_loss_signed
-from bergson.magic.cli import attach_doc_ids_if_missing, shuffled_epochs, worker
+from bergson.magic.cli import worker
 from bergson.magic.config import MagicConfig
 from bergson.magic.score_plot import (
     per_step_level,
     plot_score_trajectory,
     score_rows_by_step,
 )
+from bergson.training.data_stream import attach_doc_ids_if_missing, shuffled_epochs
 
 
 def _docs(num_docs: int, seq_len: int = 6) -> Dataset:

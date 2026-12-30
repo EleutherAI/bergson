@@ -44,8 +44,10 @@ def _train_and_query_loss(
     indices into ``stream.weights.view(-1)`` — same lookup downstream
     consumers do against the saved file.
     """
-    from bergson.magic.cli import attach_doc_ids_if_missing
-    from bergson.training.data_stream import pad_dataset_to_batch_size
+    from bergson.training.data_stream import (
+        attach_doc_ids_if_missing,
+        pad_dataset_to_batch_size,
+    )
 
     ds = attach_doc_ids_if_missing(dataset)
     if shuffle_seed is not None:
@@ -209,8 +211,10 @@ def _run_magic_cli(
     Returns (scores, doc_ids). doc_ids is None for per-doc runs (scores are
     already indexed by doc id and need no auxiliary lookup).
     """
-    from bergson.magic.cli import attach_doc_ids_if_missing
-    from bergson.training.data_stream import pad_dataset_to_batch_size
+    from bergson.training.data_stream import (
+        attach_doc_ids_if_missing,
+        pad_dataset_to_batch_size,
+    )
 
     ds = attach_doc_ids_if_missing(dataset)
     if shuffle_seed is not None:
@@ -320,7 +324,7 @@ def test_attach_doc_ids_if_missing():
     """
     from datasets import Dataset
 
-    from bergson.magic.cli import attach_doc_ids_if_missing
+    from bergson.training.data_stream import attach_doc_ids_if_missing
 
     unpacked = Dataset.from_dict(
         {
@@ -1194,8 +1198,9 @@ def test_per_token_scores_fold_shuffled_epochs_onto_examples(tmp_path):
     """Per-token scores of a shuffled two-epoch stream come back with one row
     per example in dataset order, like per-document scores do."""
     from bergson.config.config import DataConfig, QuerySetConfig
-    from bergson.magic.cli import attach_example_ids, shuffled_epochs, worker
+    from bergson.magic.cli import worker
     from bergson.magic.config import MagicConfig
+    from bergson.training.data_stream import attach_example_ids, shuffled_epochs
 
     num_docs, seq_len = 4, 8
     train_ds = shuffled_epochs(

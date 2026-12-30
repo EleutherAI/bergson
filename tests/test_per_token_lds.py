@@ -69,7 +69,7 @@ def test_load_token_dir_scatters_packed_to_grid(tmp_path):
 def test_scores_are_per_token_inference(tmp_path):
     """Per-token-ness comes from the store's info.json; a directory without
     one is not a score store."""
-    from bergson.magic.cli import scores_are_per_token
+    from bergson.validate import scores_are_per_token
 
     token_dir = tmp_path / "token_dir"
     token_dir.mkdir()

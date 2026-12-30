@@ -23,21 +23,21 @@ from transformers.utils.logging import (
 from ..config.config_io import save_run_config
 from ..data import sorted_checkpoints
 from ..distributed import DIST_TIMEOUT, launch_distributed_run
-from ..magic.cli import (
+from ..magic.cli import plot_scores, save_scores
+from ..training.data_stream import (
+    DataStream,
+    Padding,
     attach_doc_ids_if_missing,
     attach_example_ids,
-    compute_query_gradients,
-    plot_scores,
-    save_scores,
+    pad_dataset_to_batch_size,
     shuffled_epochs,
 )
-from ..training.data_stream import DataStream, Padding, pad_dataset_to_batch_size
 from ..training.fsdp import full_state_dict
+from ..training.query import build_contrast_stream, compute_query_gradients
 from ..training.trainer import Trainer, TrainerState, prepare_trainer, write_lr_history
 from ..utils.logging import wandb_log_fn
 from ..utils.utils import dist_backend, dist_device_id, get_device, get_device_index
 from ..utils.worker_utils import setup_data_pipeline
-from ..validate import build_contrast_stream
 from .config import GnhUnrollConfig
 from .unroll import unroll_scores, unrolled_names
 

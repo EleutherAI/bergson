@@ -25,12 +25,16 @@ from transformers import AutoTokenizer
 
 from ..config.config import MetasmoothnessConfig
 from ..distributed import DIST_TIMEOUT, launch_distributed_run
-from ..training.data_stream import DataStream, pad_dataset_to_batch_size
+from ..training.data_stream import (
+    DataStream,
+    attach_doc_ids_if_missing,
+    pad_dataset_to_batch_size,
+    shuffled_epochs,
+)
 from ..training.fsdp import full_state_dict
 from ..training.trainer import prepare_trainer
 from ..utils.utils import dist_backend, dist_device_id, get_device, get_device_index
 from ..utils.worker_utils import setup_data_pipeline
-from .cli import attach_doc_ids_if_missing, shuffled_epochs
 
 
 def metasmoothness_score(
