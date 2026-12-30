@@ -267,6 +267,8 @@ def setup_model_and_peft(
                 dtype=dtype,
                 trust_remote_code=model_kwargs.get("trust_remote_code"),
             )
+        # As from_pretrained leaves it; otherwise dropout is on
+        model.eval()
         if reader is not None:
             reader.map_names(model)
     else:
