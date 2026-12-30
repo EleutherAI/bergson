@@ -6,12 +6,13 @@ import torch
 from transformers import AutoModelForCausalLM
 
 from bergson import GradientProcessor, collect_gradients
+from bergson.collector.collector import create_module_projection_matrix
 from bergson.config import AttentionConfig, IndexConfig
 from bergson.data import load_module_gradients
 
 
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA not available")
 def test_build_consistency(tmp_path: Path, model, dataset):
+    """A built index holds autograd's gradient of each example's loss, projected."""
     model = model.float()
 
     cfg = IndexConfig(
@@ -20,26 +21,33 @@ def test_build_consistency(tmp_path: Path, model, dataset):
         loss_reduction="mean",
         projection_dim=16,
     )
-    collect_gradients(
-        model=model,
-        data=dataset,
-        processor=GradientProcessor(projection_dim=cfg.projection_dim),
-        cfg=cfg,
-    )
+    processor = GradientProcessor(projection_dim=cfg.projection_dim)
+    collect_gradients(model=model, data=dataset, processor=processor, cfg=cfg)
 
     index = load_module_gradients(cfg.partial_run_path)
+    name = next(iter(index))
+    weight = model.base_model.get_submodule(name).weight
 
-    cache_path = Path("runs/test_build_cache.npy")
-
-    assert cache_path.exists()
-    # if not cache_path.exists():
-    #   Regenerate cache
-    #   np.save(cache_path, index[next(iter(index))][0])
-
-    cached_item_grad = np.load(cache_path)
-    first_module_grad = index[next(iter(index))][0]
-
-    assert np.allclose(first_module_grad, cached_item_grad, atol=1e-6)
+    for i, example in enumerate(dataset):
+        ids = torch.tensor([example["input_ids"]], device=weight.device)
+        model.zero_grad()
+        model(input_ids=ids, labels=ids).loss.backward()
+        left, right = (
+            create_module_projection_matrix(
+                name,
+                role,
+                cfg.projection_dim,
+                n,
+                weight.dtype,
+                weight.device,
+                processor.projection_type,
+                processor.projection_scale,
+                processor.projection_seed,
+            )
+            for role, n in [("left", weight.shape[0]), ("right", weight.shape[1])]
+        )
+        expected = (left @ weight.grad @ right.T).flatten().cpu().numpy()
+        assert np.allclose(index[name][i], expected, atol=1e-6)
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA not available")

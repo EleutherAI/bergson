@@ -22,6 +22,7 @@ from transformers import (
     AutoModelForCausalLM,
     AutoTokenizer,
     BitsAndBytesConfig,
+    Mxfp4Config,
     PreTrainedModel,
 )
 
@@ -150,6 +151,17 @@ def apply_logit_scale(model, scale: float):
     return model
 
 
+def stores_mxfp4_weights(model: str, **config_kwargs) -> bool:
+    """Whether the checkpoint stores MXFP4-quantized weights, as gpt-oss does."""
+    config = AutoConfig.from_pretrained(model, **config_kwargs)
+    quantization = getattr(config, "quantization_config", None)
+    if quantization is None:
+        return False
+    if not isinstance(quantization, dict):
+        quantization = quantization.to_dict()
+    return quantization.get("quant_method") == "mxfp4"
+
+
 def setup_model_and_peft(
     cfg: ModelConfig,
     device_map_auto: bool = False,
@@ -223,6 +235,13 @@ def setup_model_and_peft(
         with torch.device("meta"):
             model = AutoModelForCausalLM.from_config(config, dtype=dtype)
     else:
+        if quantization_config is None and stores_mxfp4_weights(
+            base_model_path, revision=cfg.revision, **model_kwargs
+        ):
+            # On a GPU that can run its hub kernels transformers keeps gpt-oss
+            # experts quantized, as buffers with no gradient. Dequantize them
+            # to bf16 parameters, as it does on a CPU.
+            quantization_config = Mxfp4Config(dequantize=True)
         if quantization_config is not None:
             model_kwargs["quantization_config"] = quantization_config
         # Hub kernels, which recent transformers enables whenever `kernels` is

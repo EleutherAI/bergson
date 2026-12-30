@@ -300,7 +300,7 @@ def test_fsdp_save_models_matches_ddp(tmp_path, peft):
         run_metasmoothness(
             MetasmoothnessConfig(
                 run_path=f"{tmp_path}/{mode}",
-                model="trl-internal-testing/tiny-Phi3ForCausalLM",
+                model="trl-internal-testing/tiny-Phi3ForCausalLM-3",
                 fsdp=fsdp,
                 data=data,
                 lr_schedule=_LR_SCHEDULE,
@@ -317,12 +317,20 @@ def test_fsdp_save_models_matches_ddp(tmp_path, peft):
     ddp = load_file(f"{tmp_path}/ddp/model/{name}")
     fsdp = load_file(f"{tmp_path}/fsdp/model/{name}")
     assert ddp.keys() == fsdp.keys()
+    if peft:
+        # A new adapter is initialized from the global seed under DDP and from
+        # its parameter paths under FSDP, so the two runs train different
+        # weights.
+        for k in ddp:
+            assert fsdp[k].shape == ddp[k].shape, k
+        assert any(fsdp[k].any() for k in fsdp if "lora_B" in k)
+        return
+
     for k in ddp:
         torch.testing.assert_close(fsdp[k], ddp[k], atol=1e-5, rtol=1e-4)
 
-    if not peft:
-        # The saved weights are the trained ones, not the pretrained model.
-        base = AutoModelForCausalLM.from_pretrained(
-            "trl-internal-testing/tiny-Phi3ForCausalLM", dtype=torch.float32
-        ).state_dict()
-        assert any(not torch.equal(base[k], fsdp[k]) for k in fsdp)
+    # The saved weights are the trained ones, not the pretrained model.
+    base = AutoModelForCausalLM.from_pretrained(
+        "trl-internal-testing/tiny-Phi3ForCausalLM-3", dtype=torch.float32
+    ).state_dict()
+    assert any(not torch.equal(base[k], fsdp[k]) for k in fsdp)

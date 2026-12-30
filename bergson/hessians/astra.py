@@ -283,9 +283,11 @@ class Astra:
             warnings.filterwarnings(
                 "ignore", message="The given NumPy array is not writable"
             )
+            # Copy: a float32 store read onto the CPU would otherwise alias the
+            # read-only file, which CG's in-place updates then write to.
             return {
                 n: numpy_to_tensor(mmap[row, slice(*offsets[n])]).to(
-                    device or self.device, torch.float32
+                    device or self.device, torch.float32, copy=True
                 )
                 for n in self.names
             }
