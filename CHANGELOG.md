@@ -1,6 +1,14 @@
 # CHANGELOG
 
 
+## v2.18.0 (2026-12-30)
+
+### Features
+
+- Adam support for ASTRA-SOURCE ([#672](https://github.com/EleutherAI/bergson/pull/672),
+  [`11559bb`](https://github.com/EleutherAI/bergson/commit/11559bbaf101515d4a8b955403dfa362fb454fae))
+
+
 ## v2.17.0 (2026-12-30)
 
 ### Bug Fixes
