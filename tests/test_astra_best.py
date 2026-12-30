@@ -61,9 +61,7 @@ def test_best_iterate_kept():
     # lr 0.4 with momentum 0.9 converges along the soft direction (objective
     # -0.5) while the barely excited stiff one (0.4 x 10 > 2 x 1.9) diverges
     # slowly, so the objective falls, then climbs
-    cfg = AstraConfig(
-        num_steps=60, lr=0.4, momentum=0.9, batch_size=1, keep_best=True
-    )
+    cfg = AstraConfig(num_steps=60, lr=0.4, momentum=0.9, batch_size=1, keep_best=True)
     x = _solver(cfg, _Hvp(h)).refine({"m": q.clone()}, {"m": torch.zeros(2)}, 0)["m"]
     # the same trajectory by hand: the objective of each visited iterate
     objectives = []

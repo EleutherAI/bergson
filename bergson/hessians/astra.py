@@ -294,9 +294,7 @@ class Astra:
         self, x: dict[str, Tensor], q: dict[str, Tensor], hx: dict[str, Tensor]
     ) -> tuple[float, float]:
         """Return ``(objective, scale_free_objective)`` given ``hx = H_B x``."""
-        curv = sum(
-            (x[n] @ (hx[n] + self.damping[n] * x[n])).item() for n in self.names
-        )
+        curv = sum((x[n] @ (hx[n] + self.damping[n] * x[n])).item() for n in self.names)
         qx = sum((x[n] @ q[n].to(x[n].device)).item() for n in self.names)
         scale_free = -(qx * qx) / (2 * curv) if curv > 0 else float("nan")
         return curv / 2 - qx, scale_free
@@ -327,9 +325,7 @@ class Astra:
         val_indices: list[int] | None = None
         train_pool: list[int] | None = None
         if self.cfg.val_batch_size > 0:
-            val_gen = torch.Generator().manual_seed(
-                self.cfg.seed * 1_000_003 + row + 1
-            )
+            val_gen = torch.Generator().manual_seed(self.cfg.seed * 1_000_003 + row + 1)
             perm = torch.randperm(self.num_docs, generator=val_gen).tolist()
             n_val = min(self.cfg.val_batch_size, self.num_docs)
             val_indices = perm[:n_val]
@@ -504,12 +500,9 @@ class Astra:
             start, objectives, rz = state["step"], state["objectives"], state["rz"]
             x = {n: state["x"][n].to(store_device, x[n].dtype) for n in self.names}
             r = {
-                n: state["residual"][n].to(store_device, x[n].dtype)
-                for n in self.names
+                n: state["residual"][n].to(store_device, x[n].dtype) for n in self.names
             }
-            p = {
-                n: state["direction"][n].to(device, x[n].dtype) for n in self.names
-            }
+            p = {n: state["direction"][n].to(device, x[n].dtype) for n in self.names}
             self.logger.info(f"query {row}: resuming from step {start}")
         else:
             x_dev = {n: x[n].to(device) for n in self.names}
