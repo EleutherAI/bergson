@@ -1,4 +1,4 @@
-# Per-token training gradient EK-FAC: the preconditioned queries of ../ekfac.yaml dotted with each training position's gradient.
+# Per-token EK-FAC (token_influence: gradient): the preconditioned queries of ../ekfac.yaml dotted with each training position's gradient.
 # Row t of a chunk is the per-token gradient at position t (token_influence: gradient), which carries position t's
 # effect on the loss of every later token; a chunk's rows add up to its ../ekfac.yaml score.
 # Run with `bergson examples/gpt2_wikitext_leaderboard/tokens/ekfac_gradient_tokens.yaml`

@@ -20,10 +20,12 @@ Every method scores the same 50 test chunks (`test[0:50]`). We report the QLD an
 | EKFAC + ASTRA (exact replication) | 0.071 | [0.060, 0.084] | 0.629 | [0.607, 0.647] | 0.646 | 0.435 | 0.786 | 50/50 |
 | Eigenvalue-corrected Shampoo | 0.071 | [0.060, 0.082] | 0.517 | [0.491, 0.539] | 0.532 | 0.294 | 0.703 | 50/50 |
 | SOURCE (Adam) | 0.071 | [0.060, 0.084] | 0.473 | [0.446, 0.498] | 0.466 | 0.120 | 0.676 | 49/50 |
+| EKFAC (training gradient) | 0.071 | [0.060, 0.084] | 0.458 | [0.429, 0.483] | 0.456 | 0.110 | 0.685 | 49/50 |
 | EKFAC | 0.070 | [0.058, 0.082] | 0.454 | [0.426, 0.479] | 0.453 | 0.095 | 0.664 | 49/50 |
 | KFAC | 0.067 | [0.056, 0.080] | 0.420 | [0.391, 0.446] | 0.412 | 0.041 | 0.646 | 48/50 |
 | LiSSA (Gauss-Newton Hessian) | 0.065 | [0.054, 0.076] | 0.572 | [0.549, 0.592] | 0.572 | 0.391 | 0.783 | 50/50 |
 | BM25 | 0.062 | [0.048, 0.076] | 0.220 | [0.185, 0.252] | 0.253 | -0.168 | 0.486 | 28/50 |
+| EKFAC (training gradient, base model factors) | 0.062 | [0.050, 0.074] | 0.353 | [0.322, 0.380] | 0.349 | 0.021 | 0.600 | 45/50 |
 | [Gemma Scope 2](https://huggingface.co/google/gemma-scope-2-27b-pt) SAE feature similarity | 0.053 | [0.040, 0.067] | 0.165 | [0.129, 0.200] | 0.162 | -0.101 | 0.427 | 22/50 |
 | [Qwen3-Embedding-8B](https://huggingface.co/spaces/mteb/leaderboard) semantic search | 0.049 | [0.038, 0.061] | 0.132 | [0.093, 0.169] | 0.132 | -0.119 | 0.483 | 17/50 |
 | Jina v5 semantic search | 0.046 | [0.035, 0.059] | 0.124 | [0.087, 0.160] | 0.115 | -0.108 | 0.483 | 11/50 |
@@ -39,6 +41,7 @@ Every method scores the same 50 test chunks (`test[0:50]`). We report the QLD an
 | TrackStar (no optimizer correction, projection 16) | 0.022 | [0.016, 0.028] | 0.120 | [0.090, 0.149] | 0.116 | -0.091 | 0.314 | 12/50 |
 | Gradient cosine similarity | 0.021 | [0.016, 0.027] | 0.156 | [0.131, 0.181] | 0.154 | -0.142 | 0.396 | 15/50 |
 | TrackStar (Adam, projection 16) | 0.020 | [0.014, 0.026] | 0.114 | [0.084, 0.143] | 0.087 | -0.104 | 0.330 | 13/50 |
+| Gradient dot product (training gradient) | 0.020 | [0.015, 0.024] | 0.147 | [0.119, 0.174] | 0.145 | -0.108 | 0.386 | 15/50 |
 | Gradient dot product | 0.019 | [0.015, 0.024] | 0.156 | [0.130, 0.180] | 0.151 | -0.138 | 0.390 | 16/50 |
 | Projected gradient cosine similarity | 0.016 | [0.012, 0.020] | 0.132 | [0.103, 0.159] | 0.133 | -0.214 | 0.360 | 13/50 |
 | Activation similarity (activation covariance preconditioner) | 0.055 | [0.043, 0.069] | 0.157 | [0.120, 0.192] | 0.152 | -0.110 | 0.476 | 19/50 |
@@ -50,6 +53,8 @@ Every method scores the same 50 test chunks (`test[0:50]`). We report the QLD an
 Unrolled Gauss-Newton is `unrolled_gauss_newton.yaml`, which runs `bergson gnh-unroll` over the `1_magic.yaml` run's checkpoints.
 
 MAGIC (cross-seed) applies the seed-42 MAGIC scores to retrains with seed 43 (different data order and dropout): its LDS uses the same 100 subsets retrained at seed 43 and its QLD retrains the proponent filters at seed 43.
+
+The training gradient rows score each training chunk with the gradients it had during the training run instead of its gradient at the final model. `every_step.yaml` repeats the training run saving the weights before every step, and `training_gradients.py` scores each step's 256 chunks at that step's weights against the final model's query gradients (those of `ekfac.yaml`), then sums each chunk's four scores, one per epoch. Gradient dot product (training gradient) uses no Hessian, EKFAC (training gradient) applies the factors and damping of `ekfac.yaml` to the query, and the base model factors row applies factors fit on `gpt2` before fine-tuning (`ekfac_base_model.yaml`) with the same damping.
 
 KFAC is `kfac.yaml`: the Kronecker factors and damping of `ekfac.yaml` without the eigenvalue correction (`ev_correction: false`), so the two rows isolate what the correction adds.
 
@@ -113,6 +118,14 @@ for i in 0 1 2 3; do bergson examples/gpt2_wikitext_leaderboard/trak_ensemble/tr
 bergson examples/gpt2_wikitext_leaderboard/trak.yaml                # scores the eight subset models and averages them
 bergson examples/gpt2_wikitext_leaderboard/gradient_cosine.yaml # full and projected gradients
 bergson examples/gpt2_wikitext_leaderboard/gradient_dot.yaml    # unnormalized gradient dot products
+bergson examples/gpt2_wikitext_leaderboard/every_step.yaml      # the training run again, saving the weights before every step
+python -c "from bergson.utils.trainer_export import export_checkpoints; export_checkpoints('runs/compare_wikitext/every_step')"
+bergson examples/gpt2_wikitext_leaderboard/ekfac_base_model.yaml
+python examples/gpt2_wikitext_leaderboard/training_gradients.py stream
+python examples/gpt2_wikitext_leaderboard/training_gradients.py score --name training_gradient_dot
+python examples/gpt2_wikitext_leaderboard/training_gradients.py score --name training_gradient_ekfac --hessian runs/compare_wikitext/ekfac/hessian/kfac
+python examples/gpt2_wikitext_leaderboard/training_gradients.py score --name training_gradient_ekfac_base_model --hessian runs/compare_wikitext/ekfac_base_model/hessian/kfac
+for n in dot ekfac ekfac_base_model; do python examples/gpt2_wikitext_leaderboard/training_gradients.py combine --name training_gradient_$n; done
 bergson examples/gpt2_wikitext_leaderboard/magic_seed43.yaml
 bergson examples/gpt2_wikitext_leaderboard/unrolled_gauss_newton.yaml
 bergson examples/gpt2_wikitext_leaderboard/metasmoothness.yaml
@@ -122,7 +135,7 @@ done
 for p in 0 64; do   # writes baselines/activation_ekfac_scores and baselines/activation_ekfac_p64_scores
   python -m examples.gpt2_wikitext_leaderboard.gradient_free_baselines.activation_baseline --bank runs/compare_wikitext/random --query_split "test[0:50]" --out runs/compare_wikitext/baselines --hessian runs/compare_wikitext/ekfac/hessian/kfac --projection_dim $p
 done
-for f in magic magic_seed43 unrolled_gauss_newton ekfac lissa ekfac_astra_cg ekfac_astra_exact_replication ekfac_astra kfac kfac_psift ekfac_psift shampoo trak_ens gradient_dot trackstar trackstar_adam source gradient_cosine bm25 semantic qwen3 sae activation activation_ekfac activation_ekfac_p64 llm_judge; do
+for f in magic magic_seed43 unrolled_gauss_newton ekfac lissa ekfac_astra_cg ekfac_astra_exact_replication ekfac_astra kfac kfac_psift ekfac_psift shampoo trak_ens gradient_dot trackstar trackstar_adam source gradient_cosine bm25 semantic qwen3 sae activation activation_ekfac activation_ekfac_p64 llm_judge training_gradient_dot training_gradient_ekfac training_gradient_ekfac_base_model; do
   bergson examples/gpt2_wikitext_leaderboard/filters/filter_$f.yaml
 done
 python examples/gpt2_wikitext_leaderboard/lds_from_bank.py --validation runs/compare_wikitext/random/validation.csv --out runs/compare_wikitext/lds_magic.json
@@ -130,11 +143,11 @@ python examples/gpt2_wikitext_leaderboard/lds_from_bank.py --validation runs/com
 for m in ekfac lissa ekfac_astra_cg ekfac_astra_exact_replication ekfac_astra kfac kfac_psift ekfac_psift shampoo trackstar_p16 trackstar_p32 trackstar_p64 trackstar_adam_p16 trackstar_adam_p32 trackstar_adam_p64 gradient_cosine gradient_cosine_projected gradient_dot; do python examples/gpt2_wikitext_leaderboard/lds_from_bank.py --sign grad --scores runs/compare_wikitext/$m/scores --bank runs/compare_wikitext/random --out runs/compare_wikitext/lds_$m.json; done
 python examples/gpt2_wikitext_leaderboard/lds_from_bank.py --sign grad --scores runs/compare_wikitext/trak/scores --bank runs/compare_wikitext/random --out runs/compare_wikitext/lds_trak_ens.json
 for b in bm25 semantic qwen3 sae activation activation_ekfac activation_ekfac_p64 llm_judge; do python examples/gpt2_wikitext_leaderboard/lds_from_bank.py --sign loss --scores runs/compare_wikitext/baselines/${b}_scores/scores --bank runs/compare_wikitext/random --out runs/compare_wikitext/lds_$b.json; done
-for m in unrolled_gauss_newton source source_adam astra_source_adam; do python examples/gpt2_wikitext_leaderboard/lds_from_bank.py --sign loss --scores runs/compare_wikitext/$m/scores --bank runs/compare_wikitext/random --out runs/compare_wikitext/lds_$m.json; done
+for m in unrolled_gauss_newton source source_adam astra_source_adam training_gradient_dot training_gradient_ekfac training_gradient_ekfac_base_model; do python examples/gpt2_wikitext_leaderboard/lds_from_bank.py --sign loss --scores runs/compare_wikitext/$m/scores --bank runs/compare_wikitext/random --out runs/compare_wikitext/lds_$m.json; done
 python examples/gpt2_wikitext_leaderboard/qld_from_filters.py runs/compare_wikitext runs/compare_wikitext/random
 python examples/gpt2_wikitext_leaderboard/lds_tables.py runs/compare_wikitext
 ```
 
 ## Notes
 
-EKFAC, KFAC, Eigenvalue-corrected Shampoo, TRAK, TrackStar and gradient dot-product scores are influence-signed (higher = proponent) and MAGIC, SOURCE and ASTRA-SOURCE loss-signed, hence `--sign`; the baseline scripts already write loss-signed matrices (negated similarity), so their score directories need no sign flip. `filters/` reuses the bank's random retrains as the matched control.
+EKFAC, KFAC, Eigenvalue-corrected Shampoo, TRAK, TrackStar and gradient dot-product scores are influence-signed (higher = proponent) and MAGIC, SOURCE, ASTRA-SOURCE and the training gradient rows loss-signed, hence `--sign`; the baseline scripts already write loss-signed matrices (negated similarity), so their score directories need no sign flip. `filters/` reuses the bank's random retrains as the matched control.

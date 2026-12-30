@@ -1,4 +1,4 @@
-# Per-token training gradient EK-FAC with the EK-FAC factors fit on the base model (gpt2, before fine-tuning)
+# Per-token EK-FAC (token_influence: gradient) with the EK-FAC factors fit on the base model (gpt2, before fine-tuning)
 # rather than on the fine-tuned model. The query gradients (../ekfac.yaml's, before preconditioning) and the training
 # gradients are the fine-tuned model's, as in ekfac_gradient_tokens.yaml; only the Hessian changes.
 # Row t of a chunk is the per-token gradient at position t (token_influence: gradient), which carries position t's

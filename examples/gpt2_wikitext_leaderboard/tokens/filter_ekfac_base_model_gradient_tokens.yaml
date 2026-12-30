@@ -1,4 +1,4 @@
-# Per-token proponent filter for training gradient EK-FAC with base model factors: retrain without each query's top 1% of training tokens (their loss terms masked).
+# Per-token proponent filter for EK-FAC (token_influence: gradient) with base model factors: retrain without each query's top 1% of training tokens (their loss terms masked).
 # No random controls of its own: qld_from_filters.py --controls-from filter_ekfac_tokens takes the EKFAC row's three random 1% removals per query.
 # Run with `bergson examples/gpt2_wikitext_leaderboard/tokens/filter_ekfac_base_model_gradient_tokens.yaml`
 
