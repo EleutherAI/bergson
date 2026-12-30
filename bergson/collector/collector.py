@@ -26,6 +26,7 @@ from torch.utils.hooks import RemovableHandle
 from tqdm.auto import tqdm
 from transformers import PreTrainedModel
 
+from bergson.collector.grad_checkpointing import grad_checkpointing
 from bergson.collector.hadamard import hadamard_project
 from bergson.collector.projection_matrix import random_matrix
 from bergson.config import AttentionConfig, HessianConfig, IndexConfig
@@ -130,6 +131,7 @@ class HookCollectorBase(ContextDecorator, ABC):
         self._current_collection_mask: Tensor | None = None
         self._current_spans: tuple[Tensor, Tensor] | None = None
         self._current_position_spans: Tensor | None = None
+        self.hooks_paused = False
 
         # Discover target modules using the static method
         self.target_info = self.discover_targets(
@@ -552,6 +554,9 @@ class HookCollectorBase(ContextDecorator, ABC):
 
     def _process_input(self, module: nn.Module, inp: tuple, _):
         """Internal forward hook that extracts input and delegates to subclass."""
+        if self.hooks_paused:
+            return
+
         x = inp[0].detach()
         assert x.ndim == 3, f"Expected input of shape [N, S, I], got {x.shape}"
 
@@ -910,8 +915,11 @@ class CollectorComputer:
         total_processed = torch.tensor(processed, device=self.device)
         docs_since_save = 0
         prof = self._setup_profiler()
+        checkpointing = grad_checkpointing(
+            self.model, self.collector, self.cfg.grad_checkpointing
+        )
         step = 0
-        with prof:
+        with prof, checkpointing:
             for batches_done, indices in enumerate(
                 tqdm(
                     self.batches[start:],

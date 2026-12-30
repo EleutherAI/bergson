@@ -13,6 +13,7 @@ from peft import PeftModel
 from transformers import PreTrainedModel
 
 from bergson.collector.collector import fwd_bwd_factory
+from bergson.collector.grad_checkpointing import grad_checkpointing
 from bergson.collector.gradient_collectors import GradientCollector
 from bergson.config.config import AttentionConfig, IndexConfig, PreprocessConfig
 from bergson.data import _allocate_batches_world, pad_and_tensor
@@ -236,7 +237,10 @@ def _fits(
                 device=device,
                 sync_max_len=False,
             )
-            with collector.with_batch(collection_mask):
+            with (
+                grad_checkpointing(model, collector, cfg.grad_checkpointing),
+                collector.with_batch(collection_mask),
+            ):
                 losses = fwd_bwd(model, x, y, batch)
             collector.process_batch(indices, losses=losses)
     except torch.cuda.OutOfMemoryError:
