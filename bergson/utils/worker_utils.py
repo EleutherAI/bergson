@@ -223,9 +223,6 @@ def setup_model_and_peft(
         with torch.device("meta"):
             model = AutoModelForCausalLM.from_config(config, dtype=dtype)
     else:
-        # A None quantization_config replaces the one a quantized checkpoint
-        # such as gpt-oss carries, and its quantized weights then load as
-        # random values.
         if quantization_config is not None:
             model_kwargs["quantization_config"] = quantization_config
         # Hub kernels, which recent transformers enables whenever `kernels` is
@@ -238,8 +235,8 @@ def setup_model_and_peft(
             revision=cfg.revision,
             **{"use_kernels": False, **model_kwargs},
         )
-        # transformers dequantizes such a checkpoint to bf16 whatever dtype
-        # is requested, and a layer can't mix the two.
+        # transformers dequantizes a quantized checkpoint such as gpt-oss to
+        # bf16 whatever dtype is requested, and a layer can't mix dtypes.
         if model.dtype != torch.bfloat16:
             for param in model.parameters():
                 if param.dtype == torch.bfloat16:
