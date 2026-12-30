@@ -2,16 +2,19 @@ import json
 import re
 import shutil
 from copy import deepcopy
+from dataclasses import replace
 from pathlib import Path
 from typing import Callable
 
 import numpy as np
 import torch
 from torch import Tensor
+from transformers import AutoModelForCausalLM
 
 from bergson.cli.commands import Score
 from bergson.config.config import (
     ApproxUnrollingConfig,
+    AstraConfig,
     DistributedConfig,
     IndexConfig,
     InversionConfig,
@@ -21,9 +24,12 @@ from bergson.config.config import (
 from bergson.config.config_io import load_subconfig, save_run_config
 from bergson.data import load_scores
 from bergson.distributed import init_dist, launch_distributed_run
-from bergson.hessians.apply_hessian import EkfacApplicator, EkfacConfig
+from bergson.hessians.apply_hessian import EkfacApplicator, EkfacConfig, apply_worker
+from bergson.hessians.pipeline import run_astra
 from bergson.score.score import score_dataset
 from bergson.score.score_writer import save_sequence_scores, save_token_scores
+from bergson.utils.step_state import partial_path, prepare_step, promote_step
+from bergson.utils.utils import simple_parse_kwargs_string
 
 from ..training.trainer import LR_HISTORY_FILENAME
 from .train_cfg_io import lr_history_path
@@ -276,6 +282,105 @@ def walk_query_phase2(
             inversion_cfg=inversion_cfg if preconditioner_paths else None,
         )
         query_grad_segment_paths.append(dst)
+
+    return query_grad_segment_paths
+
+
+def average_checkpoints(
+    checkpoints: list[str], out_path: Path, model_kwargs: str = ""
+) -> None:
+    """Save the mean of the checkpoints' floating-point weights to ``out_path``,
+    in the checkpoints' dtype unless ``model_kwargs`` sets one. The mean is
+    accumulated in fp32."""
+    load_kwargs = {"dtype": "auto", **simple_parse_kwargs_string(model_kwargs)}
+    total: dict[str, Tensor] = {}
+    model = None
+    for ckpt in checkpoints:
+        # Free the previous checkpoint before loading the next
+        model = None
+        model = AutoModelForCausalLM.from_pretrained(ckpt, **load_kwargs)
+        for k, v in model.state_dict().items():
+            if not v.is_floating_point():
+                continue
+            if k in total:
+                total[k] += v
+            else:
+                total[k] = v.to(torch.float32, copy=True)
+    assert model is not None, "each segment has >= 1 checkpoint"
+    for k, v in model.state_dict().items():
+        if k in total:
+            v.copy_(total.pop(k).div_(len(checkpoints)))
+    model.save_pretrained(partial_path(out_path))
+    promote_step(out_path)
+
+
+def walk_query_phase2_astra(
+    index_cfg: IndexConfig,
+    method: str,
+    lr_times_steps_per_segment: list[float],
+    query_grad_paths: list[Path],
+    segment_checkpoints: list[list[str]],
+    astra_cfg: AstraConfig,
+) -> list[Path]:
+    """Phase 2 of ASTRA-SOURCE: solve ``(G_l + 1 / (lr K)_l) x = query_grad_l``
+    with ASTRA, ``G_l`` the Gauss-Newton Hessian at the mean of segment ``l``'s
+    checkpoint weights, starting from the segment's damped EKFAC inverse. The
+    step size is ``astra_cfg.lr / (lr K)_l``.
+
+    Outputs that already exist are reused unless ``index_cfg.overwrite`` is set."""
+    base = Path(index_cfg.run_path)
+    resume = not index_cfg.overwrite
+    query_grad_segment_paths: list[Path] = []
+
+    for l, ckpts in enumerate(segment_checkpoints):
+        segment_dir = base / f"segment_{l}"
+        dst = segment_dir / "query_grad_segment"
+        query_grad_segment_paths.append(dst)
+        if not prepare_step(dst, resume=resume):
+            continue
+
+        hessian_path = segment_dir / method
+        damping = 1.0 / lr_times_steps_per_segment[l]
+        inversion_cfg = InversionConfig(
+            inversion="absolute_damped_inverse", damping_factor=damping
+        )
+
+        init_path = segment_dir / "query_grad_segment_init"
+        if prepare_step(init_path, resume=resume):
+            launch_distributed_run(
+                "apply_hessian",
+                apply_worker,
+                [
+                    EkfacConfig(
+                        hessian_method_path=str(hessian_path),
+                        gradient_path=str(query_grad_paths[l]),
+                        run_path=str(partial_path(init_path)),
+                        ev_correction=True,
+                    ),
+                    inversion_cfg,
+                ],
+                index_cfg.distributed,
+            )
+            promote_step(init_path)
+
+        model_path = segment_dir / "averaged_model"
+        if prepare_step(model_path, resume=resume):
+            average_checkpoints(ckpts, model_path, index_cfg.model_kwargs)
+
+        astra_index_cfg = deepcopy(index_cfg)
+        astra_index_cfg.model = str(model_path)
+        astra_index_cfg.tokenizer = index_cfg.tokenizer or index_cfg.model
+        astra_index_cfg.projection_dim = 0
+        run_astra(
+            astra_index_cfg,
+            str(query_grad_paths[l]),
+            str(init_path),
+            str(dst),
+            str(hessian_path),
+            inversion_cfg,
+            replace(astra_cfg, lr=astra_cfg.lr * damping),
+            ev_correction=True,
+        )
 
     return query_grad_segment_paths
 

@@ -15,6 +15,7 @@ from ..config.config import (
     HessianConfig,
     HessianPipelineConfig,
     IndexConfig,
+    InversionConfig,
     PreprocessConfig,
     ScoreConfig,
 )
@@ -167,13 +168,15 @@ def hessian_pipeline(
         astra_query_path = f"{run_path}/astra_query"
         if not _step_complete(astra_query_path, resume):
             with _timed("step3_astra", durations):
-                _run_astra(
+                run_astra(
                     index_cfg,
-                    hessian_cfg,
-                    hessian_pipeline_cfg,
                     query_path,
                     transformed_query_path,
                     astra_query_path,
+                    f"{hessian_path}/{method}",
+                    hessian_pipeline_cfg.inversion_cfg,
+                    astra_cfg,
+                    hessian_cfg.ev_correction,
                 )
         transformed_query_path = astra_query_path
 
@@ -222,13 +225,15 @@ def _astra_index_cfg(index_cfg: IndexConfig, astra_cfg: AstraConfig) -> IndexCon
     return replace(index_cfg, fsdp=False, distributed=distributed)
 
 
-def _run_astra(
+def run_astra(
     index_cfg: IndexConfig,
-    hessian_cfg: HessianConfig,
-    hessian_pipeline_cfg: HessianPipelineConfig,
     query_path: str,
     init_path: str,
     out_path: str,
+    hessian_path: str,
+    inversion_cfg: InversionConfig,
+    astra_cfg: AstraConfig,
+    ev_correction: bool,
 ):
     """Refine the solutions in ``init_path`` and write them to ``out_path``."""
     if index_cfg.distributed.nnode > 1:
@@ -247,22 +252,15 @@ def _run_astra(
     paths = AstraPaths(
         query_path=query_path,
         init_path=init_path,
-        hessian_path=f"{index_cfg.run_path}/hessian/{hessian_cfg.method}",
+        hessian_path=hessian_path,
         run_path=str(part),
         checkpoint_path=str(checkpoints),
     )
-    astra_cfg = hessian_pipeline_cfg.astra
     index_cfg = _astra_index_cfg(index_cfg, astra_cfg)
     launch_distributed_run(
         "astra",
         astra_worker,
-        [
-            paths,
-            index_cfg,
-            hessian_pipeline_cfg.inversion_cfg,
-            astra_cfg,
-            hessian_cfg.ev_correction,
-        ],
+        [paths, index_cfg, inversion_cfg, astra_cfg, ev_correction],
         index_cfg.distributed,
         gpus_per_process=astra_cfg.gpus_per_process,
     )
