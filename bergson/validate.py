@@ -1140,7 +1140,12 @@ def worker(
     save_baseline_model(run_cfg, fwd_state, model, global_rank)
 
     _, query_stream, query_padding, num_query_docs = build_query_stream(
-        run_cfg, query_dataset, num_query_docs, get_device(rank), global_rank
+        run_cfg,
+        run_cfg.query,
+        query_dataset,
+        num_query_docs,
+        get_device(rank),
+        global_rank,
     )
     contrast_stream = build_contrast_stream(
         run_cfg, run_cfg.query, get_device(rank), global_rank

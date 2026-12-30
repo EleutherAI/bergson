@@ -29,9 +29,9 @@ if TYPE_CHECKING:
 from ..training.data_stream import (
     DataStream,
     Padding,
-    pad_dataset_to_batch_size,
 )
 from ..training.query import (
+    build_one_query_stream,
     build_query_stream,
     compute_contrasted_query_gradients,
     compute_query_gradients,
@@ -137,22 +137,9 @@ def compute_per_query_magic_scores(
             fwd_state.copy_(restored)
             del restored
 
-            # A one-document stream indexes its weights by row, not by doc id.
-            # One row per rank; more rows are zero-weight padding.
-            one = query_dataset.select([qi])
-            if "doc_ids" in one.column_names:
-                one = one.remove_columns("doc_ids")
-            one, n_one, one_padding = pad_dataset_to_batch_size(
-                one, world_size, 1, f"Query {qi}", global_rank
+            qstream = build_one_query_stream(
+                run_cfg.query, query_dataset, qi, world_size, device, global_rank
             )
-            qstream = DataStream(
-                one,
-                world_size,
-                device=device,
-                input_key=run_cfg.query.prompt_column,
-                weight_shape=(n_one,),
-            )
-            one_padding.zero_weights(qstream.weights.data)
             assert_ckpts_exist()
             qgrads, _ = compute_query_gradients(
                 fwd_state,
@@ -169,7 +156,7 @@ def compute_per_query_magic_scores(
                     torch.zeros_like(stream.weights),
                 )
             )
-            del qgrads, qstream, one
+            del qgrads, qstream
 
         fwd_state.detach_()  # clear requires_grad set by the activation above
         stream.requires_grad = True
@@ -370,10 +357,15 @@ def worker(
 
     num_real_query_docs = num_query_docs
     query_dataset, query_stream, _, _ = build_query_stream(
-        run_cfg, query_dataset, num_query_docs, get_device(rank), global_rank
+        run_cfg,
+        run_cfg.query,
+        query_dataset,
+        num_query_docs,
+        get_device(rank),
+        global_rank,
     )
     query_grads, baseline, _ = compute_contrasted_query_gradients(
-        run_cfg, fwd_state, model, query_stream, global_rank
+        run_cfg, run_cfg.query, fwd_state, model, query_stream, global_rank
     )
 
     if run_cfg.query.aggregation == "none":

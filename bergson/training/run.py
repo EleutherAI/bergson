@@ -189,6 +189,18 @@ def build_train_stream(
     return train_dataset, stream, padding
 
 
+def prepare_seeded_trainer(
+    run_cfg: TrainingConfig, rank: int, schedule: Callable
+) -> tuple[Trainer, TrainerState, PreTrainedModel | PeftModel]:
+    """Build ``run_cfg``'s trainer from its seed, once every rank is ready."""
+    if dist.is_initialized():
+        dist.barrier()
+
+    torch.manual_seed(run_cfg.seed)
+    torch.cuda.manual_seed_all(run_cfg.seed)
+    return prepare_trainer(run_cfg, rank, schedule)
+
+
 def prepare_trained_state(
     run_cfg: TrainingConfig,
     stream: DataStream,
@@ -206,16 +218,12 @@ def prepare_trained_state(
     if run_cfg.wandb_project and global_rank == 0:
         log_fn = wandb_log_fn(run_cfg.wandb_project, config=asdict(run_cfg))
 
-    if dist.is_initialized():
-        dist.barrier()
-
-    torch.manual_seed(run_cfg.seed)
-    torch.cuda.manual_seed_all(run_cfg.seed)
-
     if baseline_model:
-        return prepare_trainer(replace(run_cfg, model=baseline_model), rank, schedule)
+        return prepare_seeded_trainer(
+            replace(run_cfg, model=baseline_model), rank, schedule
+        )
 
-    trainer, fwd_state, model = prepare_trainer(run_cfg, rank, schedule)
+    trainer, fwd_state, model = prepare_seeded_trainer(run_cfg, rank, schedule)
 
     if global_rank == 0:
         write_lr_history(ckpts_path, schedule, len(stream))
