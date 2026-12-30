@@ -1,4 +1,5 @@
 from dataclasses import dataclass
+from typing import Any
 
 import torch
 import torch.distributed as dist
@@ -146,19 +147,35 @@ class DataStream:
         )
         return list(rng)[self.rank :: self.world_size]
 
+    def all_batch_rows(self, i: int) -> list[int]:
+        """Every rank's dataset row indices for batch ``i``."""
+        return list(range(i * self.batch_size, min((i + 1) * self.batch_size, self.n)))
+
     def __getitem__(self, i: int) -> dict:
         if i < 0 or i >= len(self):
             raise IndexError("DataStream index out of range")
+        return self.collate(self.batch_rows(i))
 
-        indices = self.batch_rows(i)
+    def full_batch(self, i: int) -> dict:
+        """Batch ``i`` with every rank's rows. Doesn't communicate with other
+        ranks."""
+        if i < 0 or i >= len(self):
+            raise IndexError("DataStream index out of range")
+        return self.collate(self.all_batch_rows(i), sync_max_len=False)
+
+    def collate(self, indices: list[int], sync_max_len: bool = True) -> dict:
+        """Model inputs and example weights for dataset rows ``indices``. When
+        ``sync_max_len`` is True, pads to the longest sequence across ranks."""
         batch = self.dataset[indices]
         x, y, shift_loss_mask, _ = pad_and_tensor(
             batch["input_ids"],
             labels=batch.get("labels"),
             device=self.device,
+            sync_max_len=sync_max_len,
         )
         # If the weights are 1D, we assume they correspond to documents and look for
         # "doc_ids" in the batch to index them. If they're 2D, they correspond to tokens
+        index: Any = indices
         if self.weights.ndim == 2:
             # One weight row per example: a shuffled multi-epoch stream reaches
             # its rows through "example_ids". Truncate to the max sequence
@@ -168,18 +185,18 @@ class DataStream:
                 if "example_ids" in batch
                 else indices
             )
-            indices = (rows, slice(None, x.shape[1]))
+            index = (rows, slice(None, x.shape[1]))
         elif "doc_ids" in batch:
-            indices = torch.tensor(batch["doc_ids"], device=self.device)
+            index = torch.tensor(batch["doc_ids"], device=self.device)
             # doc_ids may be longer than the per-batch padded seq_len (unpacked
             # path stores doc_ids at dataset-wide max_len); truncate to match.
-            if indices.ndim == 2:
-                indices = indices[:, : x.shape[1]]
+            if index.ndim == 2:
+                index = index[:, : x.shape[1]]
 
         return {
             "input_ids": x,
             "labels": y,
-            "example_weight": self.weights[indices],
+            "example_weight": self.weights[index],
             "shift_loss_mask": shift_loss_mask,
         }
 
@@ -193,3 +210,64 @@ class DataStream:
     def __reversed__(self):
         for i in reversed(range(len(self))):
             yield self[i]
+
+
+def attach_doc_ids_if_missing(dataset: Dataset) -> Dataset:
+    """Ensure the dataset has a ``doc_ids`` column.
+
+    ``doc_ids`` is a per-row list of length ``max_seq_len`` giving the
+    document id of every token position in that row. Chunked/packed
+    datasets already have it (multiple docs may share a chunk). For
+    one-doc-per-row datasets the column is synthesized as
+    ``[row_index] * max_seq_len`` so the two cases look identical to
+    downstream code (DataStream indexing, per-doc aggregation via
+    ``scatter_add(doc_ids, scores)``).
+
+    No-op if ``doc_ids`` is already present.
+    """
+    if "doc_ids" in dataset.column_names:
+        return dataset
+    if "length" in dataset.column_names:
+        seq_len = max(dataset["length"])
+    else:
+        seq_len = max(len(row) for row in dataset["input_ids"])
+    return dataset.map(
+        lambda _, idx: {"doc_ids": [idx] * seq_len},
+        with_indices=True,
+        desc="Attaching doc_ids",
+    )
+
+
+def attach_example_ids(dataset: Dataset) -> Dataset:
+    """Number the rows so per-token weights and scores keep one row per
+    example across the shuffled epochs. No-op if ``example_ids`` is present."""
+    if "example_ids" in dataset.column_names:
+        return dataset
+    return dataset.add_column("example_ids", list(range(len(dataset))))
+
+
+def shuffled_epochs(
+    dataset: Dataset, seed: int, num_epochs: int, epoch_doc_offset: int = 0
+) -> Dataset:
+    """Concatenate `num_epochs` independently shuffled copies of `dataset`.
+
+    Each epoch is seeded off `seed`, so the full sequence is reproducible:
+    MAGIC's backward pass replays these exact steps. A nonzero
+    `epoch_doc_offset` adds `epoch * epoch_doc_offset` to epoch `epoch`'s
+    doc_ids, so each epoch's pass over a document gets its own weight.
+    """
+    assert num_epochs >= 1, f"num_epochs must be >= 1, got {num_epochs}"
+    epochs = []
+    for epoch in range(num_epochs):
+        shuffled = dataset.shuffle(seed=seed + epoch)
+        if epoch_doc_offset and epoch:
+            shuffled = shuffled.map(
+                lambda batch, offset: {
+                    "doc_ids": [[d + offset for d in row] for row in batch["doc_ids"]]
+                },
+                batched=True,
+                fn_kwargs={"offset": epoch * epoch_doc_offset},
+                desc=f"Numbering epoch {epoch} doc_ids",
+            )
+        epochs.append(shuffled)
+    return concatenate_datasets(epochs)

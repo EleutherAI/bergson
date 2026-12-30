@@ -8,7 +8,7 @@ import yaml
 
 from ..config.config import ApproxUnrollingConfig, TrainingConfig
 from ..config.config_io import CONFIG_FILENAME
-from ..magic.trainer import LR_HISTORY_FILENAME
+from ..training.trainer import LR_HISTORY_FILENAME
 from ..utils.logger import get_logger
 
 logger = get_logger(__name__)

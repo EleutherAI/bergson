@@ -90,7 +90,8 @@ def _shard_worker(rank, world_size, port, result_dict):
         results["apply_eigfn"] = _scaled(torch.rsqrt(lambda_shard))
 
         if rank == 0:
-            result_dict.update(results)
+            # As arrays: a tensor sent through a manager hangs on macOS.
+            result_dict.update({k: v.numpy() for k, v in results.items()})
     finally:
         if dist.is_initialized():
             dist.destroy_process_group()
@@ -109,6 +110,7 @@ def test_sharded_ops_match_dense_with_uneven_shards():
         nprocs=WORLD_SIZE,
         join=True,
     )
+    results = {k: torch.from_numpy(v) for k, v in result_dict.items()}
 
     # Dense references with the same seeded data
     g = torch.Generator().manual_seed(0)
@@ -117,13 +119,13 @@ def test_sharded_ops_match_dense_with_uneven_shards():
     grads = torch.randn(N, O, DIM, generator=g)
     lambda_full = torch.randn(O, DIM, generator=g).abs()
 
-    torch.testing.assert_close(result_dict["matmul"], vector @ matrix)
-    torch.testing.assert_close(result_dict["transpose_matmul"], grads @ matrix.T)
+    torch.testing.assert_close(results["matmul"], vector @ matrix)
+    torch.testing.assert_close(results["transpose_matmul"], grads @ matrix.T)
 
     inverse_lambda = (
         lambda_full + 0.1 * lambda_full.mean()
     ).reciprocal()  # _hadamard dense path
-    torch.testing.assert_close(result_dict["hadamard"], grads * inverse_lambda)
+    torch.testing.assert_close(results["hadamard"], grads * inverse_lambda)
 
     # Factored Tikhonov dense reference (must draw in the same generator order
     # as the worker: lambda_a_full then lambda_g_full after lambda_full).
@@ -139,24 +141,22 @@ def test_sharded_ops_match_dense_with_uneven_shards():
         + lambda_abs
     )
     torch.testing.assert_close(
-        result_dict["factored_tikhonov"], grads * damped.reciprocal()
+        results["factored_tikhonov"], grads * damped.reciprocal()
     )
 
     # Tikhonov-filtered and pseudoinverse dense references.
     mean = lambda_full.mean()
     alpha_sq = (0.1 * mean) ** 2
     tikhonov_mult = lambda_full / (lambda_full**2 + alpha_sq)
-    torch.testing.assert_close(result_dict["tikhonov_filtered"], grads * tikhonov_mult)
+    torch.testing.assert_close(results["tikhonov_filtered"], grads * tikhonov_mult)
 
     tol = 0.1 * mean
     pinv_mult = torch.where(
         lambda_full > tol, lambda_full.reciprocal(), torch.zeros_like(lambda_full)
     )
-    torch.testing.assert_close(result_dict["pseudoinverse"], grads * pinv_mult)
+    torch.testing.assert_close(results["pseudoinverse"], grads * pinv_mult)
 
-    torch.testing.assert_close(
-        result_dict["apply_eigfn"], grads * torch.rsqrt(lambda_full)
-    )
+    torch.testing.assert_close(results["apply_eigfn"], grads * torch.rsqrt(lambda_full))
 
 
 if __name__ == "__main__":

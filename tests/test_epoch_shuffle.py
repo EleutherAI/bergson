@@ -2,7 +2,7 @@
 
 from datasets import Dataset
 
-from bergson.magic.cli import shuffled_epochs
+from bergson.training.data_stream import shuffled_epochs
 
 N = 12
 

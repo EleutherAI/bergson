@@ -30,6 +30,8 @@ from bergson.score.scorer import Scorer
 DATA = Dataset.from_dict(
     {"input_ids": [[1, 2, 3, 4, 5, 6], [7, 8, 9], [10, 11, 12, 13]]}
 )
+# The revision with hidden size 8, which the head sizes below split
+MODEL_REVISION = "8927455dded3e103b3ba19312a9b4e09ca1d5a7b"
 ATTENTION_CFGS = {
     "layers.0.attention.query_key_value": AttentionConfig(
         num_heads=4, head_size=6, head_dim=2
@@ -49,7 +51,9 @@ CASES = [
 def _model_and_processor(normalizer: str, projection_dim: int | None):
     """A tiny model where one module has no bias and the processor includes
     biases."""
-    config = AutoConfig.from_pretrained("trl-internal-testing/tiny-GPTNeoXForCausalLM")
+    config = AutoConfig.from_pretrained(
+        "trl-internal-testing/tiny-GPTNeoXForCausalLM", revision=MODEL_REVISION
+    )
     torch.manual_seed(0)
     model = AutoModelForCausalLM.from_config(config, torch_dtype=torch.float32)
     model.base_model.layers[0].attention.dense.bias = None

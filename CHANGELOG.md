@@ -1,6 +1,190 @@
 # CHANGELOG
 
 
+## v2.14.0 (2026-12-30)
+
+### Features
+
+- Allow retrain bank to be built without precomputed scores (#446)
+  ([#553](https://github.com/EleutherAI/bergson/pull/553),
+  [`4fe4c08`](https://github.com/EleutherAI/bergson/commit/4fe4c087a6a0c3520fb7d69eb8bd40b134cb2627))
+
+
+## v2.13.3 (2026-12-30)
+
+### Bug Fixes
+
+- Take the validation baseline from the mean query loss and remove ckpt_avg_k
+  ([#652](https://github.com/EleutherAI/bergson/pull/652),
+  [`d4b2ead`](https://github.com/EleutherAI/bergson/commit/d4b2ead522b63d7c123d7172d56f0fe46e3e7a6a))
+
+
+## v2.13.2 (2026-12-30)
+
+### Bug Fixes
+
+- Keep activations of modules that send gradients apart from rows in flight
+  ([#651](https://github.com/EleutherAI/bergson/pull/651),
+  [`617be58`](https://github.com/EleutherAI/bergson/commit/617be58af023acfd268b86c126dbf61afd6a44d8))
+
+### Refactoring
+
+- Give train, MAGIC and validation their own workers
+  ([#650](https://github.com/EleutherAI/bergson/pull/650),
+  [`be0ea1b`](https://github.com/EleutherAI/bergson/commit/be0ea1bcfb3d3d59969fb3a9cb892480febc02c0))
+
+- Move the trainer out of the magic module ([#649](https://github.com/EleutherAI/bergson/pull/649),
+  [`a50284c`](https://github.com/EleutherAI/bergson/commit/a50284c621a890ccf78743f20bcc35e766b054e5))
+
+
+## v2.13.1 (2026-12-30)
+
+### Bug Fixes
+
+- Load quantized gpt-oss experts and stop test hangs on macOS
+  ([#646](https://github.com/EleutherAI/bergson/pull/646),
+  [`afff3c6`](https://github.com/EleutherAI/bergson/commit/afff3c6d5c80cd1feb816667628038ac373b76ba))
+
+- Opt-in ASTRA best-iterate selection, CG CPU offload, and damping docs
+  ([#647](https://github.com/EleutherAI/bergson/pull/647),
+  [`c6d9975`](https://github.com/EleutherAI/bergson/commit/c6d9975453adfc07709b46fe3f2984a262a14ce8))
+
+### Performance Improvements
+
+- Faster EKFAC fits of LoRA models on several GPUs
+  ([#608](https://github.com/EleutherAI/bergson/pull/608),
+  [`01ad990`](https://github.com/EleutherAI/bergson/commit/01ad990cc685aa72b5b9788daa659338070d1e00))
+
+
+## v2.13.0 (2026-12-30)
+
+### Features
+
+- Support span attribution for MoE experts ([#645](https://github.com/EleutherAI/bergson/pull/645),
+  [`e01985d`](https://github.com/EleutherAI/bergson/commit/e01985d3d7d560ed380647da3903b62094efc166))
+
+### Performance Improvements
+
+- Remove blocking gathers from Kronecker factored Hessian fits
+  ([#593](https://github.com/EleutherAI/bergson/pull/593),
+  [`ab8cab3`](https://github.com/EleutherAI/bergson/commit/ab8cab3222717053b8ef60795cb502680c5bc22c))
+
+
+## v2.12.1 (2026-12-30)
+
+### Bug Fixes
+
+- Keep a zero query gradient at zero when unit normalizing at score time
+  ([#642](https://github.com/EleutherAI/bergson/pull/642),
+  [`222dfe9`](https://github.com/EleutherAI/bergson/commit/222dfe956ba77f5711a0e259e3e1f4ad30373242))
+
+### Documentation
+
+- Host memory under FSDP and ASTRA ([#597](https://github.com/EleutherAI/bergson/pull/597),
+  [`02b5cf0`](https://github.com/EleutherAI/bergson/commit/02b5cf0642cbe4a62cc6baa6cc49dd019d3633e7))
+
+
+## v2.12.0 (2026-12-29)
+
+### Bug Fixes
+
+- Use DTYPE_BY_PRIORITY in get_gradient_dtype
+  ([#644](https://github.com/EleutherAI/bergson/pull/644),
+  [`1fc1a4a`](https://github.com/EleutherAI/bergson/commit/1fc1a4a6267e728365b0545087d960ab08c8f06e))
+
+### Features
+
+- Support MoE experts held as a ModuleList (Nemotron-H)
+  ([#643](https://github.com/EleutherAI/bergson/pull/643),
+  [`8dbd9d9`](https://github.com/EleutherAI/bergson/commit/8dbd9d98d11c6c87ee60cf762a453088a7055c9c))
+
+
+## v2.11.3 (2026-12-23)
+
+### Bug Fixes
+
+- Keep norm tangents in the model dtype in ASTRA and unrolled Gauss-Newton
+  ([`1ca95cb`](https://github.com/EleutherAI/bergson/commit/1ca95cbb8d0b157e51bcb477660d3fdcb87a6618))
+
+
+## v2.11.2 (2026-12-22)
+
+### Bug Fixes
+
+- Match the dense Attributor scores when FAISS is used with a Hessian
+  ([#632](https://github.com/EleutherAI/bergson/pull/632),
+  [`a8cb7c1`](https://github.com/EleutherAI/bergson/commit/a8cb7c164586ddc1c0b4018aff08f494ca6bba97))
+
+
+## v2.11.1 (2026-12-06)
+
+### Bug Fixes
+
+- Apply a dense Gram after a global projection again
+  ([#622](https://github.com/EleutherAI/bergson/pull/622),
+  [`f9fb6de`](https://github.com/EleutherAI/bergson/commit/f9fb6dec09dfb46b366279ebca7f66259643caf3))
+
+
+## v2.11.0 (2026-11-17)
+
+### Features
+
+- Resume an interrupted Hessian fit ([#617](https://github.com/EleutherAI/bergson/pull/617),
+  [`99fc121`](https://github.com/EleutherAI/bergson/commit/99fc121d18980ec786e66815d9233060530750ba))
+
+
+## v2.10.1 (2026-11-05)
+
+### Bug Fixes
+
+- Wait for gradient copies before the builder reads them
+  ([#615](https://github.com/EleutherAI/bergson/pull/615),
+  [`c5142ff`](https://github.com/EleutherAI/bergson/commit/c5142ff9616aec892ba9450a9b862743ee2719e7))
+
+
+## v2.10.0 (2026-11-05)
+
+### Documentation
+
+- Suggest lowering the learning rate to improve metasmoothness
+  ([#605](https://github.com/EleutherAI/bergson/pull/605),
+  [`7c9c4f3`](https://github.com/EleutherAI/bergson/commit/7c9c4f3e34d3506ebf1749bb995c19a5d9391d28))
+
+- The ASTRA paper's learning rate sweep ([#607](https://github.com/EleutherAI/bergson/pull/607),
+  [`a1774da`](https://github.com/EleutherAI/bergson/commit/a1774da77552bd2af2b09b3f696ffe693b7c07c9))
+
+### Features
+
+- Checkpoint and early-stop ASTRA solves ([#610](https://github.com/EleutherAI/bergson/pull/610),
+  [`b095e23`](https://github.com/EleutherAI/bergson/commit/b095e23cd1a7faf5e220a0b1420bba49fa9ab9f8))
+
+
+## v2.9.1 (2026-11-03)
+
+### Bug Fixes
+
+- Allow token budgets above the context length; cap documents per batch in auto_batch_size
+  ([#604](https://github.com/EleutherAI/bergson/pull/604),
+  [`5447f89`](https://github.com/EleutherAI/bergson/commit/5447f8958e62f62aec6185c3fba740d80e788844))
+
+
+## v2.9.0 (2026-11-02)
+
+### Features
+
+- Gnh-unroll (novel method) ([#546](https://github.com/EleutherAI/bergson/pull/546),
+  [`9c17a5a`](https://github.com/EleutherAI/bergson/commit/9c17a5ad1c38c7f24643489744075a9252b2fc8f))
+
+
+## v2.8.0 (2026-11-02)
+
+### Features
+
+- Hold ASTRA's factors on CPU to lower peak GPU memory
+  ([#594](https://github.com/EleutherAI/bergson/pull/594),
+  [`4ae5509`](https://github.com/EleutherAI/bergson/commit/4ae5509afda836fbaa151bc63e530ef08b6a68da))
+
+
 ## v2.7.0 (2026-10-31)
 
 ### Features

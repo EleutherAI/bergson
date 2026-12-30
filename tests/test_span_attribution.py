@@ -261,7 +261,7 @@ def test_span_store_to_grid_repeats_each_span(tmp_path: Path):
 def test_span_store_trains_on_token_weights(tmp_path: Path):
     """Validation gives a span store per-token training weights, since its
     scores load as a token grid."""
-    from bergson.magic.cli import scores_are_per_token
+    from bergson.validate import scores_are_per_token
 
     ds = Dataset.from_dict(
         {"input_ids": [[1] * 10, [1] * 8], "length": [10, 8], "span_starts": SPANS}

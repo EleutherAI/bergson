@@ -9,7 +9,7 @@ corresponding CLI entrypoint.
 import warnings
 from dataclasses import dataclass
 from pathlib import Path
-from typing import cast
+from typing import ClassVar, cast
 
 from simple_parsing import Serializable
 from simple_parsing.helpers.serialization import register_decoding_fn
@@ -36,6 +36,7 @@ from ..config.config import (
 from ..config.config_io import save_run_config
 from ..config.validation import LDSConfig, migrate_query_config
 from ..diagnose import DiagnoseConfig, diagnose
+from ..gnh_unroll.cli import GnhUnrollConfig, run_gnh_unroll
 from ..hessians.hessian_approximations import approximate_hessians
 from ..magic import MagicConfig, run_magic
 from ..magic.metasmoothness import run_metasmoothness
@@ -43,8 +44,10 @@ from ..process_grads import mix_autocorrelation_matrices
 from ..query.query_index import query
 from ..recall.recall import run_recall
 from ..score.score import score_dataset
+from ..training.run import run_training
+from ..utils.step_state import prepare_step
 from ..utils.worker_utils import validate_run_path
-from ..validate import evaluate_retrained
+from ..validate import evaluate_retrained, run_validation
 
 register_decoding_fn(cast(type, str | list[str]), lambda v: v)
 
@@ -167,9 +170,21 @@ class Hessian(Serializable):
     hessian_cfg: HessianConfig
     index_cfg: IndexConfig
 
+    resume: bool = False
+    """Skip the fit when its output exists, and continue an interrupted fit
+    saved with ``checkpoint_interval``."""
+
     def execute(self):
         """Compute Hessian approximation."""
-        validate_run_path(self.index_cfg)
+        run_path = self.index_cfg.run_path
+        if self.resume:
+            # A checkpointed fit picks up from its interrupted output.
+            resumable = self.hessian_cfg.checkpoint_interval > 0
+            if not prepare_step(run_path, resume=True, resumable=resumable):
+                print(f"Skipping (already complete at {run_path})")
+                return
+        else:
+            validate_run_path(self.index_cfg)
         save_run_config(self, self.index_cfg.partial_run_path)
         approximate_hessians(self.index_cfg, self.hessian_cfg)
 
@@ -195,6 +210,37 @@ class Lissa(Serializable):
         )
 
 
+def validate_run_scores(cfg: ValidationConfig):
+    """Run ``validate`` on ``<run_path>/scores`` with ``cfg``'s training options."""
+    run_path = Path(cfg.run_path)
+    base = run_path / "retrained" / "base"
+    shared = {
+        k: v
+        for k, v in cfg.to_dict().items()
+        if k in ValidationConfig.__dataclass_fields__
+    }
+    Validate.from_dict(
+        shared
+        | {
+            "scores": str(run_path / "scores"),
+            "baseline_model": str(base) if base.exists() else "",
+            "resume": True,
+        }
+    ).execute()
+    # The validation step wrote its own config over this run's.
+    save_run_config(cfg, run_path)
+
+
+@dataclass
+class GnhUnroll(GnhUnrollConfig):
+    """Run unrolled Gauss-Newton attribution through an AdamW training run."""
+
+    cli_name: ClassVar[str] = "gnh-unroll"
+
+    def execute(self):
+        run_gnh_unroll(self)
+
+
 @dataclass
 class Magic(MagicConfig):
     """Run MAGIC attribution."""
@@ -202,26 +248,8 @@ class Magic(MagicConfig):
     def execute(self):
         """Run MAGIC attribution, then validate the scores unless skipped."""
         run_magic(self)
-        if self.skip_validation:
-            return
-
-        run_path = Path(self.run_path)
-        base = run_path / "retrained" / "base"
-        shared = {
-            k: v
-            for k, v in self.to_dict().items()
-            if k in ValidationConfig.__dataclass_fields__
-        }
-        Validate.from_dict(
-            shared
-            | {
-                "scores": str(run_path / "scores"),
-                "baseline_model": str(base) if base.exists() else "",
-                "resume": True,
-            }
-        ).execute()
-        # The validation step wrote its own config over this run's.
-        save_run_config(self, run_path)
+        if not self.skip_validation:
+            validate_run_scores(self)
 
 
 @dataclass
@@ -384,7 +412,7 @@ class Train(TrainingConfig):
 
     def execute(self):
         """Train the model."""
-        run_magic(self)
+        run_training(self)
 
 
 @dataclass
@@ -414,14 +442,19 @@ class Validate(ValidationConfig):
 
     def execute(self):
         """Run the validation."""
-        assert self.scores, "Path to attribution scores must be provided."
+        can_build_without_scores = (
+            isinstance(self.method, LDSConfig)
+            and self.method.subsets == "retrain"
+            and not self.exclude_zero_scores
+        )
+        assert self.scores or can_build_without_scores, (
+            "Path to attribution scores must be provided unless method is lds with "
+            "subsets: retrain and exclude_zero_scores: false."
+        )
 
         if isinstance(self.method, LDSConfig) and self.method.subsets == "bank":
             evaluate_retrained(self, self.method.paths, score_path=self.scores)
         else:
-            run_magic(
-                self,
-                score_path=self.scores,
-                validate=True,
-                baseline_model=self.baseline_model,
+            run_validation(
+                self, score_path=self.scores, baseline_model=self.baseline_model
             )

@@ -158,21 +158,20 @@ def microbatch_step_vjp(
     apply_update: Callable[..., "TrainerState"],
     fwd_state: "TrainerState",
     inputs: dict[str, Any],
-    param_grads: dict[str, torch.Tensor],
-    opt_grads: list[torch.Tensor],
+    cotangents: list[tuple[dict[str, torch.Tensor], list[torch.Tensor]]],
     data_weights: torch.Tensor,
     *,
     fsdp: bool = False,
     max_grad_norm: float | None = None,
     grad_accum_steps: int = 1,
     double_backward_batch_size: int | None = None,
-) -> tuple[dict[str, torch.Tensor], list[torch.Tensor], torch.Tensor]:
+) -> list[tuple[dict[str, torch.Tensor], list[torch.Tensor], torch.Tensor]]:
     """VJP through one training step, one micro-batch graph at a time.
 
     Equivalent to differentiating a traced step, with peak memory bounded to
     one micro-batch. Exploits ``grads = Σ_i c_i · grad_tree(L_i)`` in two
     stages, driven by the next state's cotangents (``param_grads``,
-    ``opt_grads``):
+    ``opt_grads``, one pair per query in ``cotangents``):
 
       A. VJP through only the all-reduce/clip/update graph (``apply_update``),
          yielding a cotangent on the combined gradient plus the direct-path
@@ -180,15 +179,17 @@ def microbatch_step_vjp(
       B. Per micro-batch, recompute its gradient graph, VJP it against the
          combined-gradient cotangent, and free it before the next micro-batch.
 
-    Both stages run the model and so must rewind the RNG.
+    Both stages run the model and so must rewind the RNG. Every query reuses
+    the combined gradient, the update graph and each micro-batch's gradient
+    graph; only the VJPs run once per query.
 
     Returns ``(param_cotangents, opt_cotangents, weight_cotangents)`` for the
-    incoming state and this batch's ``data_weights``.
+    incoming state and this batch's ``data_weights``, one per query.
     """
     state_params = fwd_state.params
     buffers = fwd_state.buffers
     flat_inputs = fwd_state.differentiable_tensors()
-    param_keys = list(param_grads.keys())
+    param_keys = list(cotangents[0][0].keys())
     param_index = {key: i for i, key in enumerate(param_keys)}
     num_params = len(param_keys)
     num_inputs = len(flat_inputs)
@@ -223,44 +224,54 @@ def microbatch_step_vjp(
         fsdp=fsdp,
         max_grad_norm=max_grad_norm,
     )
-    stage_a_results = list(
-        torch.autograd.grad(
-            updated_state.differentiable_tensors(),
-            flat_inputs + list(grad_variables.values()),
-            grad_outputs=list(param_grads.values()) + opt_grads,
-            allow_unused=True,
-        )
-    )
-    direct_cotangents = stage_a_results[:num_inputs]
-    grad_cotangent = {
-        key: (cot if cot is not None else torch.zeros_like(grad_variables[key]))
-        for key, cot in zip(grad_variables.keys(), stage_a_results[num_inputs:])
-    }
 
     def _or_zero(cotangent, reference):
         return cotangent if cotangent is not None else torch.zeros_like(reference)
 
-    param_cotangents = [
-        _or_zero(direct_cotangents[i], flat_inputs[i]).clone()
-        for i in range(num_params)
-    ]
-    opt_cotangents = [
-        _or_zero(direct_cotangents[i], flat_inputs[i])
-        for i in range(num_params, num_inputs)
-    ]
+    updated_tensors = updated_state.differentiable_tensors()
+    grad_cotangents, param_cotangents, opt_cotangents = [], [], []
+    for qi, (param_grads, opt_grads) in enumerate(cotangents):
+        stage_a_results = list(
+            torch.autograd.grad(
+                updated_tensors,
+                flat_inputs + list(grad_variables.values()),
+                grad_outputs=list(param_grads.values()) + opt_grads,
+                allow_unused=True,
+                retain_graph=qi < len(cotangents) - 1,
+            )
+        )
+        grad_cotangents.append(
+            {
+                key: _or_zero(cot, grad_variables[key])
+                for key, cot in zip(grad_variables.keys(), stage_a_results[num_inputs:])
+            }
+        )
+        param_cotangents.append(
+            [
+                _or_zero(stage_a_results[i], flat_inputs[i]).clone()
+                for i in range(num_params)
+            ]
+        )
+        opt_cotangents.append(
+            [
+                _or_zero(stage_a_results[i], flat_inputs[i])
+                for i in range(num_params, num_inputs)
+            ]
+        )
+        del stage_a_results
 
     # Free Stage A's update graph and gradient copies before Stage B's
     # double backward; keeping them alive raises the peak by several GiB.
-    del grads_detached, grad_variables, updated_state, stage_a_results
-    del direct_cotangents
+    del grads_detached, grad_variables, updated_state, updated_tensors
 
     # ``example_weight`` is one indexing of ``data_weights`` shared by all
     # micro-batch slices, so accumulate cotangents on it and map them back
     # to ``data_weights`` once after the loop.
     example_weight = inputs.get("example_weight")
-    example_weight_cotangent = (
+    example_weight_cotangents = [
         torch.zeros_like(example_weight) if example_weight is not None else None
-    )
+        for _ in cotangents
+    ]
 
     # Stage B: per micro-batch through-gradient VJP, one graph at a time.
     total_denom = loss_denom(inputs)
@@ -295,46 +306,55 @@ def microbatch_step_vjp(
             targets = [params[key] for key in grad_keys]
             if example_weight is not None:
                 targets = targets + [example_weight]
-            contributions = torch.autograd.grad(
-                [micro_grads[key] for key in grad_keys],
-                targets,
-                grad_outputs=[grad_cotangent[key] for key in grad_keys],
-                allow_unused=True,
-            )
-        for i, key in enumerate(grad_keys):
-            if contributions[i] is not None:
-                param_cotangents[param_index[key]] = (
-                    param_cotangents[param_index[key]] + contributions[i]
+            for qi, grad_cotangent in enumerate(grad_cotangents):
+                contributions = torch.autograd.grad(
+                    [micro_grads[key] for key in grad_keys],
+                    targets,
+                    grad_outputs=[grad_cotangent[key] for key in grad_keys],
+                    allow_unused=True,
+                    retain_graph=qi < len(grad_cotangents) - 1,
                 )
-        if example_weight_cotangent is not None and contributions[-1] is not None:
-            example_weight_cotangent = example_weight_cotangent + contributions[-1]
-        del micro_grads, contributions, outputs, micro_loss
+                for i, key in enumerate(grad_keys):
+                    if contributions[i] is not None:
+                        param_cotangents[qi][param_index[key]] = (
+                            param_cotangents[qi][param_index[key]] + contributions[i]
+                        )
+                ew_cotangent = example_weight_cotangents[qi]
+                if ew_cotangent is not None and contributions[-1] is not None:
+                    example_weight_cotangents[qi] = ew_cotangent + contributions[-1]
+                del contributions
+        del micro_grads, outputs, micro_loss
 
-    weight_cotangent = torch.zeros_like(data_weights)
-    if (
-        example_weight is not None
-        and example_weight_cotangent is not None
-        and float(example_weight_cotangent.abs().sum()) > 0
-    ):
-        if example_weight is data_weights:
-            weight_cotangent = weight_cotangent + example_weight_cotangent
-        else:
-            (data_weights_grad,) = torch.autograd.grad(
-                example_weight,
-                data_weights,
-                grad_outputs=example_weight_cotangent,
-                allow_unused=True,
-            )
-            if data_weights_grad is not None:
-                weight_cotangent = weight_cotangent + data_weights_grad
+    results = []
+    for qi, example_weight_cotangent in enumerate(example_weight_cotangents):
+        weight_cotangent = torch.zeros_like(data_weights)
+        if (
+            example_weight is not None
+            and example_weight_cotangent is not None
+            and float(example_weight_cotangent.abs().sum()) > 0
+        ):
+            if example_weight is data_weights:
+                weight_cotangent = weight_cotangent + example_weight_cotangent
+            else:
+                # Every query differentiates the same indexing of data_weights.
+                (data_weights_grad,) = torch.autograd.grad(
+                    example_weight,
+                    data_weights,
+                    grad_outputs=example_weight_cotangent,
+                    allow_unused=True,
+                    retain_graph=True,
+                )
+                if data_weights_grad is not None:
+                    weight_cotangent = weight_cotangent + data_weights_grad
 
-    if dist.is_initialized() and not fsdp:
-        # Same 1/world_size correction as the single-shot path in
-        # `Trainer.backward`: a document only contributes to 1/world_size of
-        # the averaged gradient the all-reduce produces.
-        weight_cotangent = weight_cotangent / dist.get_world_size()
+        if dist.is_initialized() and not fsdp:
+            # Same 1/world_size correction as the single-shot path in
+            # `Trainer.backward`: a document only contributes to 1/world_size of
+            # the averaged gradient the all-reduce produces.
+            weight_cotangent = weight_cotangent / dist.get_world_size()
 
-    param_cotangent_dict = {
-        key: param_cotangents[i] for i, key in enumerate(param_keys)
-    }
-    return param_cotangent_dict, opt_cotangents, weight_cotangent
+        param_cotangent_dict = {
+            key: param_cotangents[qi][i] for i, key in enumerate(param_keys)
+        }
+        results.append((param_cotangent_dict, opt_cotangents[qi], weight_cotangent))
+    return results

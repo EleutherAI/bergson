@@ -14,8 +14,8 @@ from transformers import AutoConfig, AutoModelForCausalLM
 
 from bergson.distributed import grad_tree
 from bergson.magic import BackwardState, DataStream, Trainer
-from bergson.magic.cli import compute_query_gradients
-from bergson.magic.data_stream import pad_dataset_to_batch_size
+from bergson.training.data_stream import pad_dataset_to_batch_size
+from bergson.training.query import compute_query_gradients
 from bergson.utils.math import weighted_causal_lm_ce
 from bergson.validate import mean_query_loss, per_doc_query_losses
 
@@ -163,7 +163,8 @@ def _cpu_ddp_worker(
         scores = _run_magic(
             model, dataset, ckpt_dir=ckpt_dir, batch_size=batch_size, lr=lr
         )
-        result_dict[rank] = scores
+        # As an array: a tensor sent through a manager hangs on macOS.
+        result_dict[rank] = scores.numpy()
     finally:
         if dist.is_initialized():
             dist.destroy_process_group()
@@ -218,7 +219,7 @@ def test_ddp_matches_single_process_multistep():
             join=True,
         )
 
-    actual = result_dict[0]
+    actual = torch.from_numpy(result_dict[0])
 
     torch.testing.assert_close(
         actual,

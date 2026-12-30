@@ -3,6 +3,8 @@ import shutil
 import time
 from contextlib import contextmanager
 from copy import deepcopy
+from dataclasses import replace
+from pathlib import Path
 
 from ..build import build_query
 from ..cli.commands import Score
@@ -24,12 +26,13 @@ from .astra import AstraPaths, astra_worker
 from .hessian_approximations import approximate_hessians
 
 
-def _step_complete(path: str, resume: bool) -> bool:
+def _step_complete(path: str, resume: bool, resumable: bool = False) -> bool:
     """Whether the step writing to `path` is already done and can be skipped.
 
-    Clears any interrupted ``.part`` output so the step restarts cleanly.
+    Clears any interrupted ``.part`` output so the step restarts cleanly,
+    unless the step is `resumable` and `resume` is set.
     """
-    if prepare_step(path, resume=resume):
+    if prepare_step(path, resume=resume, resumable=resumable):
         return False
     print(f"  Skipping (already complete at {path})")
     return True
@@ -69,11 +72,14 @@ def hessian_pipeline(
             "only ever fits and applies a factored (kfac/tkfac/shampoo) "
             "Hessian."
         )
-    if index_cfg.projection_dim > 0 and index_cfg.projection_target == "global":
-        raise ValueError(
-            "projection_target='global' is not supported with Kronecker-factored "
-            "Hessians; the factors are projected per module."
-        )
+    # With a global projection the factors and query stay unprojected, keyed per
+    # module, and only the transformed query is projected.
+    global_projection = (
+        index_cfg.projection_dim > 0 and index_cfg.projection_target == "global"
+    )
+    precondition_index = hessian_pipeline_cfg.precondition_index
+    if precondition_index and not global_projection:
+        raise ValueError("precondition_index needs projection_target='global'.")
 
     run_path = index_cfg.run_path
     method = hessian_cfg.method
@@ -102,17 +108,23 @@ def hessian_pipeline(
             # The factors are projected to match the query.
             query_cfg = deepcopy(index_cfg)
             query_cfg.run_path = query_path
+            if global_projection:
+                query_cfg.projection_dim = 0
             _validate(query_cfg)
             build_query(query_cfg, query_set_cfg, PreprocessConfig())
 
     # ── Step 2: Fit Hessian factors on training data ──────────────────────
     print(f"Step 2/4: Fitting {method} factors on training data...")
-    if not _step_complete(f"{hessian_path}/{method}", resume):
+    # A checkpointed fit picks up from its interrupted output.
+    fit_resumable = hessian_cfg.checkpoint_interval > 0
+    if not _step_complete(f"{hessian_path}/{method}", resume, fit_resumable):
         with _timed("step2_fit_hessian", durations):
             hessian_index_cfg = deepcopy(index_cfg)
             # approximate_hessians writes to this exact path; step 3 reads it
             # back from `{hessian_path}/{method}`.
             hessian_index_cfg.run_path = f"{hessian_path}/{method}"
+            if global_projection:
+                hessian_index_cfg.projection_dim = 0
             _validate(hessian_index_cfg)
 
             approximate_hessians(hessian_index_cfg, hessian_cfg)
@@ -127,6 +139,8 @@ def hessian_pipeline(
             gradient_path=query_path,
             run_path=str(partial_path(transformed_query_path)),
             ev_correction=hessian_cfg.ev_correction,
+            power=-0.5 if precondition_index else -1.0,
+            rotate_back=not precondition_index,
             projection_dim=index_cfg.projection_dim,
             projection_target=index_cfg.projection_target,
             projection_type=index_cfg.projection_type,
@@ -167,6 +181,13 @@ def hessian_pipeline(
         score_index_cfg.run_path = scores_path
         score_cfg.query_path = transformed_query_path
         score_cfg.higher_is_better = True
+        if precondition_index:
+            preprocess_cfg = replace(
+                preprocess_cfg,
+                hessian_path=f"{hessian_path}/{method}",
+                ev_correction=hessian_cfg.ev_correction,
+                inversion_cfg=hessian_pipeline_cfg.inversion_cfg,
+            )
         _validate(score_index_cfg)
 
         save_run_config(
@@ -202,11 +223,13 @@ def _run_astra(
     create_index(part, init.shape[0], grad_sizes, init.dtype)
     shutil.copy(f"{init_path}/processor_config.yaml", part)
 
+    checkpoints = Path(f"{out_path}.checkpoints")
     paths = AstraPaths(
         query_path=query_path,
         init_path=init_path,
         hessian_path=f"{index_cfg.run_path}/hessian/{hessian_cfg.method}",
         run_path=str(part),
+        checkpoint_path=str(checkpoints),
     )
     launch_distributed_run(
         "astra",
@@ -221,3 +244,5 @@ def _run_astra(
         index_cfg.distributed,
     )
     promote_step(out_path)
+    if checkpoints.is_dir():
+        shutil.rmtree(checkpoints)

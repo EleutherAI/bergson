@@ -8,7 +8,7 @@ from contextlib import contextmanager, suppress
 from dataclasses import dataclass, field
 from pathlib import Path
 from shutil import rmtree
-from typing import Any, cast
+from typing import Any, cast, overload
 
 import psutil
 import torch
@@ -369,13 +369,10 @@ class Trainer:
         """Convenience method for initializing the trainer and state."""
         # Create new tensor objects for the parameters and buffers to ensure that they
         # are not modified in place. Only trainable params go into the state; frozen
-        # params stay in the nn.Module.
+        # params stay in the nn.Module. A tied parameter is one entry, under its
+        # first name, so it gets one gradient and one optimizer state.
         params = shallow_copy(
-            {
-                k: v
-                for k, v in model.named_parameters(remove_duplicate=False)
-                if v.requires_grad
-            }
+            {k: v for k, v in model.named_parameters() if v.requires_grad}
         )
         buffers = shallow_copy(dict(model.named_buffers(remove_duplicate=False)))
         opt_state = optimizer.init(params)
@@ -390,12 +387,16 @@ class Trainer:
     ):
         # Move only trainable parameters to the meta device, leaving frozen params
         # on device so they don't need to be managed by TrainerState.
+        # A tied parameter appears in several modules; keep it one parameter.
+        meta: dict[nn.Parameter, nn.Parameter] = {}
         for mod in model.modules():
             for p_name, param in list(mod.named_parameters(recurse=False)):
                 if param.requires_grad:
-                    mod.register_parameter(
-                        p_name, nn.Parameter(param.data.to("meta"), requires_grad=True)
-                    )
+                    if param not in meta:
+                        meta[param] = nn.Parameter(
+                            param.data.to("meta"), requires_grad=True
+                        )
+                    mod.register_parameter(p_name, meta[param])
 
         self.model = model
         self.optimizer = optimizer
@@ -529,38 +530,39 @@ class Trainer:
         self,
         fwd_state: TrainerState,
         inputs: dict[str, Any],
-        bwd_state: "BackwardState",
+        bwd_states: list["BackwardState"],
         data_weights: torch.Tensor,
         *,
         fsdp: bool = False,
         max_grad_norm: float | None = None,
         grad_accum_steps: int = 1,
         double_backward_batch_size: int | None = None,
-    ) -> "BackwardState":
+    ) -> list["BackwardState"]:
         """Micro-batched VJP through one training step (metagradient replay).
 
         Equivalent to the single-shot ``step(trace=True)`` + ``autograd.grad``
         in :meth:`backward`, with peak memory bounded to one micro-batch — see
-        :func:`bergson.magic.grad_accum.microbatch_step_vjp` for how.
+        :func:`bergson.training.grad_accum.microbatch_step_vjp` for how. Takes
+        one backward state per query, all sharing the step's forward graphs.
         ``fwd_state`` must be detached and marked ``requires_grad``;
         ``data_weights`` must require grad.
         """
-        param_grads, opt_grads, weight_cot = microbatch_step_vjp(
+        results = microbatch_step_vjp(
             self.model,
             self._apply_update,
             fwd_state,
             inputs,
-            bwd_state.param_grads,
-            bwd_state.opt_grads,
+            [(b.param_grads, b.opt_grads) for b in bwd_states],
             data_weights,
             fsdp=fsdp,
             max_grad_norm=max_grad_norm,
             grad_accum_steps=grad_accum_steps,
             double_backward_batch_size=double_backward_batch_size,
         )
-        return BackwardState(
-            param_grads, opt_grads, weight_cot + bwd_state.weight_grads
-        )
+        return [
+            BackwardState(param_grads, opt_grads, weight_cot + b.weight_grads)
+            for (param_grads, opt_grads, weight_cot), b in zip(results, bwd_states)
+        ]
 
     def resume(self, state: TrainerState, save_dir: str) -> TrainerState:
         """Resume training from the most recent checkpoint in `save_dir`.
@@ -682,7 +684,7 @@ class Trainer:
                     # Write before the DCP save starts, into the same directory.
                     if optimizer_cfg is not None:
                         # Local import: at module scope this cycles back into
-                        # magic.trainer via the package __init__.
+                        # training.trainer via the package __init__.
                         from ..utils.load_from_optimizer import (
                             save_second_moments_as_optimizer_pt,
                         )
@@ -732,7 +734,7 @@ class Trainer:
             p = os.path.join(save_dir, f"step_{n}.ckpt")
             if optimizer_cfg is not None:
                 # Local import: at module scope this cycles back into
-                # magic.trainer via the package __init__.
+                # training.trainer via the package __init__.
                 from ..utils.load_from_optimizer import (
                     save_second_moments_as_optimizer_pt,
                 )
@@ -752,15 +754,15 @@ class Trainer:
 
         return state
 
-    def save_backward_state(self, bwd_state, path, expected_idx, last_idx):
+    def save_backward_state(self, bwd_states, path, expected_idx, last_idx):
         tmp_path = path + ".tmp"
         torch.save(
             {
                 "expected_idx": expected_idx,
                 "last_idx": last_idx,
-                "param_grads": bwd_state.param_grads,
-                "opt_grads": bwd_state.opt_grads,
-                "weight_grads": bwd_state.weight_grads,
+                "param_grads": [b.param_grads for b in bwd_states],
+                "opt_grads": [b.opt_grads for b in bwd_states],
+                "weight_grads": [b.weight_grads for b in bwd_states],
             },
             tmp_path,
         )
@@ -768,11 +770,20 @@ class Trainer:
 
     def load_backward_state(self, path, ckpt_list, device, main: bool):
         saved = torch.load(path, map_location=device, weights_only=True)
-        bwd_state = BackwardState(
-            saved["param_grads"],
-            saved["opt_grads"],
-            saved["weight_grads"],
-        )
+        param_grads = saved["param_grads"]
+        opt_grads = saved["opt_grads"]
+        weight_grads = saved["weight_grads"]
+        # States saved for a single query hold one state, not a list of them.
+        if isinstance(param_grads, dict):
+            param_grads, opt_grads, weight_grads = (
+                [param_grads],
+                [opt_grads],
+                [weight_grads],
+            )
+        bwd_states = [
+            BackwardState(p, o, w)
+            for p, o, w in zip(param_grads, opt_grads, weight_grads)
+        ]
         expected_idx = saved["expected_idx"]
         last_idx = saved["last_idx"]
 
@@ -797,8 +808,9 @@ class Trainer:
         if main:
             print(f"Resuming backward pass from step {expected_idx}")
 
-        return bwd_state, ckpt_list, expected_idx, last_idx
+        return bwd_states, ckpt_list, expected_idx, last_idx
 
+    @overload
     def backward(
         self,
         ckpt_dir: str,
@@ -817,14 +829,57 @@ class Trainer:
         grad_accum_steps: int = 1,
         double_backward_batch_size: int | None = None,
         state_prefix: str = "backward",
-    ) -> BackwardState:
+    ) -> BackwardState: ...
+
+    @overload
+    def backward(
+        self,
+        ckpt_dir: str,
+        data: DataStream,
+        bwd_state: list[BackwardState],
+        fwd_state: TrainerState,
+        *,
+        cleanup: bool = True,
+        debug: bool = False,
+        inplace: bool = False,
+        fsdp: bool = False,
+        resume: bool = False,
+        save_every: int = 0,
+        save_mode: SaveMode = "sqrt",
+        max_grad_norm: float | None = None,
+        grad_accum_steps: int = 1,
+        double_backward_batch_size: int | None = None,
+        state_prefix: str = "backward",
+    ) -> list[BackwardState]: ...
+
+    def backward(
+        self,
+        ckpt_dir: str,
+        data: DataStream,
+        bwd_state: BackwardState | list[BackwardState],
+        fwd_state: TrainerState,
+        *,
+        cleanup: bool = True,
+        debug: bool = False,
+        inplace: bool = False,
+        fsdp: bool = False,
+        resume: bool = False,
+        save_every: int = 0,
+        save_mode: SaveMode = "sqrt",
+        max_grad_norm: float | None = None,
+        grad_accum_steps: int = 1,
+        double_backward_batch_size: int | None = None,
+        state_prefix: str = "backward",
+    ) -> BackwardState | list[BackwardState]:
         """Run a backward pass through the training trajectory saved at `ckpt_dir`.
 
         Args:
             ckpt_dir: Directory containing checkpoints saved during the forward pass.
             data: The training data stream, needed to replay forward steps.
             bwd_state: The initial backward state, containing gradients for the query
-                loss function.
+                loss function, or a list of them, one per query. A list shares each
+                replayed step and each traced step's forward across its queries,
+                and the same number of states comes back.
             fwd_state: Forward state containing the model parameters and optimizer
                 state from the end of the forward trajectory.
             cleanup: Whether to delete checkpoints in `ckpt_dir` as soon as they are
@@ -853,12 +908,15 @@ class Trainer:
                 must match for the replay to be faithful. When > 1 the traced
                 step uses the two-stage micro-VJP (`Trainer.metagrad_step`).
             double_backward_batch_size: Max sequences per double-backward graph in the
-                micro-VJP; see `TrainingConfig.double_backward_batch_size`.
+                micro-VJP; see `MagicConfig.double_backward_batch_size`.
             state_prefix: Filename prefix for the saved backward state.
 
         Returns:
             The final backward state after processing the entire trajectory.
         """
+        bwd_states = (
+            [bwd_state] if isinstance(bwd_state, BackwardState) else list(bwd_state)
+        )
         ckpts = sorted_checkpoints(ckpt_dir)
         ckpt_paths = [path for _, path in ckpts]
         preserve_paths = {ckpt_paths[-1]} if cleanup else set(ckpt_paths)
@@ -896,7 +954,13 @@ class Trainer:
                 )
 
         if loaded is not None:
-            bwd_state, ckpt_list, expected_idx, last_idx = loaded
+            saved_states, ckpt_list, expected_idx, last_idx = loaded
+            if len(saved_states) != len(bwd_states):
+                raise RuntimeError(
+                    f"{bwd_ckpt_path} holds {len(saved_states)} queries' backward "
+                    f"states, not {len(bwd_states)}."
+                )
+            bwd_states = saved_states
         else:
             expected_idx, _ = ckpt_list[-1]
             last_idx = expected_idx
@@ -1006,10 +1070,10 @@ class Trainer:
             # Two equivalent VJP paths that must stay in sync: micro-batched
             # (memory-bounded) when accumulating, single-shot traced otherwise.
             if grad_accum_steps > 1:
-                bwd_state = self.metagrad_step(
+                bwd_states = self.metagrad_step(
                     fwd_state,
                     data[fwd_state.batch_index],
-                    bwd_state,
+                    bwd_states,
                     data.weights,
                     fsdp=fsdp,
                     max_grad_norm=max_grad_norm,
@@ -1030,51 +1094,56 @@ class Trainer:
                 )
                 main_pbar.update()
 
-                # Carefully consume the bwd state to save memory
+                # Carefully consume the bwd states to save memory
                 flat_f = state_f.differentiable_tensors()
-                p_grads = list(bwd_state.param_grads.values())
-                o_grads = bwd_state.opt_grads
-
-                p_keys = list(bwd_state.param_grads.keys())
-                w_grads = bwd_state.weight_grads
-                del bwd_state
-
-                # grad_outputs is the gradient of the loss wrt the next
-                # TrainerState. We're doing a VJP to get the gradient wrt the
-                # current TrainerState, AND the example weights for this batch.
                 inps = flat_i + [data.weights]
-                result = list(
-                    torch.autograd.grad(
-                        flat_f,
-                        inps,
-                        grad_outputs=p_grads + o_grads,
-                        allow_unused=True,
-                    )
-                )
-                del p_grads
+                p_keys = list(bwd_states[0].param_grads.keys())
+                for qi in range(len(bwd_states)):
+                    old = bwd_states[qi]
+                    p_grads = list(old.param_grads.values())
+                    o_grads = old.opt_grads
+                    w_grads = old.weight_grads
+                    del old
 
-                # Accumulate parameter gradients
-                param_grads = {k: result[i] for i, k in enumerate(p_keys)}
-                del result[: len(p_keys)]
-
-                this_step_weight_grad = result[-1]
-                if dist.is_initialized() and not fsdp:
-                    # The all-reduce above correctly gives the true, averaged
-                    # gradient for the parameter update. But a given document
-                    # only contributes to 1/world_size of that average, so to
-                    # recover its score from the average gradient we divide
-                    # by world_size.
-                    this_step_weight_grad = (
-                        this_step_weight_grad / dist.get_world_size()
+                    # grad_outputs is the gradient of the loss wrt the next
+                    # TrainerState. We're doing a VJP to get the gradient wrt the
+                    # current TrainerState, AND the example weights for this batch.
+                    result = list(
+                        torch.autograd.grad(
+                            flat_f,
+                            inps,
+                            grad_outputs=p_grads + o_grads,
+                            allow_unused=True,
+                            retain_graph=qi < len(bwd_states) - 1,
+                        )
                     )
-                weight_grads = this_step_weight_grad + w_grads
-                bwd_state = BackwardState(param_grads, result[:-1], weight_grads)
+                    del p_grads, o_grads
+
+                    # Accumulate parameter gradients
+                    param_grads = {k: result[i] for i, k in enumerate(p_keys)}
+                    del result[: len(p_keys)]
+
+                    this_step_weight_grad = result[-1]
+                    if dist.is_initialized() and not fsdp:
+                        # The all-reduce above correctly gives the true, averaged
+                        # gradient for the parameter update. But a given document
+                        # only contributes to 1/world_size of that average, so to
+                        # recover its score from the average gradient we divide
+                        # by world_size.
+                        this_step_weight_grad = (
+                            this_step_weight_grad / dist.get_world_size()
+                        )
+                    weight_grads = this_step_weight_grad + w_grads
+                    bwd_states[qi] = BackwardState(
+                        param_grads, result[:-1], weight_grads
+                    )
+                del state_f, flat_f
 
             # Save backward state for resume
             steps_done = last_idx - expected_idx
             if save_every > 0 and steps_done % save_every == 0:
                 self.save_backward_state(
-                    bwd_state, bwd_ckpt_path, expected_idx, last_idx
+                    bwd_states, bwd_ckpt_path, expected_idx, last_idx
                 )
 
         for fut in save_futures:
@@ -1085,7 +1154,7 @@ class Trainer:
             os.remove(bwd_ckpt_path)
 
         main_pbar.close()
-        return bwd_state
+        return bwd_states[0] if isinstance(bwd_state, BackwardState) else bwd_states
 
 
 def prepare_trainer(cfg: TrainingConfig, rank: int, schedule: Callable):

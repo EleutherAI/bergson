@@ -9,7 +9,7 @@ from transformers import AutoTokenizer
 
 from ..approx_unrolling.train_cfg_io import load_training_config
 from ..config.config import TrainingConfig
-from ..magic.trainer import prepare_trainer
+from ..training.trainer import prepare_trainer
 from .logger import get_logger
 
 EXPORT_DIRNAME = "exported"

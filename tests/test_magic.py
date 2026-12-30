@@ -10,8 +10,8 @@ from transformers import AutoConfig, AutoModelForCausalLM
 
 from bergson.distributed import grad_tree
 from bergson.magic import BackwardState, DataStream, Trainer
-from bergson.magic.data_stream import Padding
-from bergson.magic.grad_accum import accumulate_grads
+from bergson.training.data_stream import Padding
+from bergson.training.grad_accum import accumulate_grads
 from bergson.utils.math import weighted_causal_lm_ce
 
 MODEL_CONFIGS = [
@@ -44,8 +44,10 @@ def _train_and_query_loss(
     indices into ``stream.weights.view(-1)`` — same lookup downstream
     consumers do against the saved file.
     """
-    from bergson.magic.cli import attach_doc_ids_if_missing
-    from bergson.magic.data_stream import pad_dataset_to_batch_size
+    from bergson.training.data_stream import (
+        attach_doc_ids_if_missing,
+        pad_dataset_to_batch_size,
+    )
 
     ds = attach_doc_ids_if_missing(dataset)
     if shuffle_seed is not None:
@@ -209,8 +211,10 @@ def _run_magic_cli(
     Returns (scores, doc_ids). doc_ids is None for per-doc runs (scores are
     already indexed by doc id and need no auxiliary lookup).
     """
-    from bergson.magic.cli import attach_doc_ids_if_missing
-    from bergson.magic.data_stream import pad_dataset_to_batch_size
+    from bergson.training.data_stream import (
+        attach_doc_ids_if_missing,
+        pad_dataset_to_batch_size,
+    )
 
     ds = attach_doc_ids_if_missing(dataset)
     if shuffle_seed is not None:
@@ -320,7 +324,7 @@ def test_attach_doc_ids_if_missing():
     """
     from datasets import Dataset
 
-    from bergson.magic.cli import attach_doc_ids_if_missing
+    from bergson.training.data_stream import attach_doc_ids_if_missing
 
     unpacked = Dataset.from_dict(
         {
@@ -571,7 +575,7 @@ def test_magic_backward_matches_across_save_modes(monkeypatch):
     """
     import types
 
-    from bergson.magic import trainer as trainer_mod
+    from bergson.training import trainer as trainer_mod
 
     n = 9
 
@@ -737,7 +741,7 @@ def test_magic_resume_interval_fast_forwards_schedule():
 def test_prepare_trainer_respects_train_mode(tmp_path):
     """train_mode drives the model's train/eval mode; default is eval."""
     from bergson.magic.config import MagicConfig
-    from bergson.magic.trainer import prepare_trainer
+    from bergson.training.trainer import prepare_trainer
 
     def build(train_mode):
         cfg = MagicConfig(
@@ -761,7 +765,7 @@ def test_magic_backward_matches_across_save_modes_with_dropout(monkeypatch):
     """
     import types
 
-    from bergson.magic import trainer as trainer_mod
+    from bergson.training import trainer as trainer_mod
 
     monkeypatch.setattr(
         trainer_mod.psutil,
@@ -863,10 +867,10 @@ def test_metagrad_step_matches_single_shot_under_dropout(dataset, device):
 
     # double_backward_batch_size must be ignored under dropout: re-splitting
     # would change the shapes the masks are drawn for and break the replay.
-    out = trainer.metagrad_step(
+    (out,) = trainer.metagrad_step(
         fwd_state,
         batch_mb,
-        bwd_state,
+        [bwd_state],
         stream.weights,
         grad_accum_steps=2,
         double_backward_batch_size=1,
@@ -979,7 +983,7 @@ def test_accumulate_grads_matches_full_batch(valid_lens):
 
 
 def test_next_save_index_interval():
-    from bergson.magic.trainer import next_save_index
+    from bergson.training.trainer import next_save_index
 
     assert next_save_index(0, 1746, "interval", save_interval=291) == 291
     assert next_save_index(291, 1746, "interval", save_interval=291) == 582
@@ -1194,8 +1198,9 @@ def test_per_token_scores_fold_shuffled_epochs_onto_examples(tmp_path):
     """Per-token scores of a shuffled two-epoch stream come back with one row
     per example in dataset order, like per-document scores do."""
     from bergson.config.config import DataConfig, QuerySetConfig
-    from bergson.magic.cli import attach_example_ids, shuffled_epochs, worker
+    from bergson.magic.cli import worker
     from bergson.magic.config import MagicConfig
+    from bergson.training.data_stream import attach_example_ids, shuffled_epochs
 
     num_docs, seq_len = 4, 8
     train_ds = shuffled_epochs(

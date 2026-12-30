@@ -3,7 +3,7 @@ MAGIC (Unrolling)
 
 `MAGIC <https://arxiv.org/abs/2504.16430>`_ attributes evaluation loss to individual training examples by backpropagating through the entire training trajectory.
 
-We provide a `Trainer` class that takes differentiable training steps and handles all three phases of MAGIC attribution. We support FSDP training using the `bergson.magic.dtensor_patch` runtime patch, which makes PyTorch's DTensor redistribution twice-differentiable (`pytorch/pytorch#160509 <https://github.com/pytorch/pytorch/pull/160509>`_). The patch is applied in memory, so no torch source files are modified.
+We provide a `Trainer` class that takes differentiable training steps and handles all three phases of MAGIC attribution. We support FSDP training using the `bergson.training.dtensor_patch` runtime patch, which makes PyTorch's DTensor redistribution twice-differentiable (`pytorch/pytorch#160509 <https://github.com/pytorch/pytorch/pull/160509>`_). The patch is applied in memory, so no torch source files are modified.
 
 How it works
 ------------
@@ -66,8 +66,18 @@ After a run completes, ``run_cfg.run_path`` contains:
   and are unpacked back into a dense grid on load.
 
 * ``score_vs_step.png`` — if matplotlib is installed (``pip install
-  'bergson[plot]'``) the median ``log10|score|`` of each optimizer step
-  against training step is emitted, for assessing run stability.
+  'bergson[plot]'``) the median ``log10|score|`` of the documents each
+  optimizer step trained on, against training step, for assessing run
+  stability. Document scores are summed over epochs unless
+  ``--per_epoch_scores`` is set.
+
+* ``epoch_scores/`` — written with ``per_epoch_scores: true``. Each epoch's
+  pass over a document gets its own score: row ``epoch * num_train_docs +
+  doc_id``, in the same store format as ``scores/``, which holds their sum
+  over epochs. ``epoch_scores/steps.npy`` gives the training step each row
+  was trained at (the first, for a document split across chunks). Not
+  available with ``attribute_tokens`` or in-run validation; validate the
+  summed ``scores/`` in a separate run.
 
 * ``per_query/q{i}.pt`` — per-query runs only. The score tensor for query
   document ``i``, written as soon as that query's backward finishes so an
@@ -112,8 +122,8 @@ Models and optimizer state
   ``save_models=True``. ``retrained/base`` is the query baseline
   ``evaluate_retrained`` reads; the ``subset_{i}`` retrains only exist for
   a run that actually validates (``bergson validate``, or ``bergson magic
-  --skip_validation False``). (Commands outside the leave-k-out family —
-  plain ``bergson train`` — write the trained model to ``model/`` instead.)
+  --skip_validation False``). (Commands outside the leave-k-out family, i.e.
+  ``bergson train``, write the trained model to ``model/`` instead.)
 
 Smoothness
 ----------
@@ -122,6 +132,7 @@ MAGIC is valid when the model training function you differentiate through is smo
 
 * Use the Muon optimizer
 * Increase batch size
+* Lower the learning rate
 * Scale model outputs down
 * Clip gradients
 * Pre-activation batch norm
@@ -166,7 +177,7 @@ Core components
 
 .. code-block:: python
 
-   from bergson.magic.dtensor_patch import apply_dtensor_patch
+   from bergson.training.dtensor_patch import apply_dtensor_patch
    apply_dtensor_patch()
 
    # Your MAGIC worker call here

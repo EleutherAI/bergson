@@ -74,9 +74,11 @@ def normalize_grads(
 
     for i in range(0, grads.shape[0], batch_size):
         batch = torch.from_numpy(grads[i : i + batch_size]).to(device)
-        normalized_grads[i : i + batch_size] = (
-            (batch / batch.norm(dim=1, keepdim=True)).cpu().numpy()
+        # A zero gradient stays zero, as it does without FAISS.
+        normalized = (batch / batch.norm(dim=1, keepdim=True)).nan_to_num(
+            nan=0.0, posinf=0.0, neginf=0.0
         )
+        normalized_grads[i : i + batch_size] = normalized.cpu().numpy()
 
     return normalized_grads
 
@@ -127,7 +129,9 @@ def _is_gpu_resident(index: Index) -> bool:
     safe.
     """
     faiss = _require_faiss()
-    return isinstance(index, faiss.GpuIndex) or isinstance(
+    # faiss-cpu has no GpuIndex.
+    gpu_index = getattr(faiss, "GpuIndex", None)
+    return (gpu_index is not None and isinstance(index, gpu_index)) or isinstance(
         index, (faiss.IndexReplicas, faiss.IndexShards)
     )
 
@@ -221,7 +225,15 @@ class FaissIndex:
         device: str,
         unit_norm: bool,
         hessians: dict[str, torch.Tensor],
+        preconditioner: dict | None = None,
     ):
+        """Write the gradients under ``gradients_path`` to a FAISS index.
+
+        ``hessians`` holds the matrices applied to the gradients before they
+        are stored, and before they are normalized when ``unit_norm`` is set.
+        ``preconditioner`` describes where they came from and is saved with
+        the index so that a later run can tell which Hessian it was built for.
+        """
         faiss = _require_faiss()
 
         print("Building FAISS index...")
@@ -277,6 +289,8 @@ class FaissIndex:
             grads_chunk = precondition_flat_grads(
                 torch.from_numpy(grads_chunk), hessians, ordered_modules
             ).numpy()
+            if unit_norm:
+                grads_chunk = normalize_grads(grads_chunk, device, faiss_cfg.batch_size)
             buffer_parts.clear()
 
             index = faiss.index_factory(
@@ -305,9 +319,6 @@ class FaissIndex:
             if i == 0:
                 validate_ram(grads, shard_sizes[-1])
 
-            if unit_norm:
-                grads = normalize_grads(grads, device, faiss_cfg.batch_size)
-
             batch_idx = 0
             batch_size = grads.shape[0]
             while batch_idx < batch_size and shard_idx < faiss_cfg.num_shards:
@@ -335,6 +346,7 @@ class FaissIndex:
                     "gradients_path": str(gradients_path),
                     "device": device,
                     "unit_norm": unit_norm,
+                    "preconditioner": preconditioner,
                     "ordered_modules": ordered_modules,
                 },
                 f,

@@ -1,7 +1,7 @@
 # Bergson
 Bergson is a python library which provides scalable, state-of-the-art data attribution methods for large language models. Data attribution methods estimate the effect on a behavior of interest of removing data points from a model's training corpus. We support [EKFAC](https://arxiv.org/abs/2308.03296) (2023), [TrackStar](https://arxiv.org/abs/2410.17413v3) (2024), [SOURCE](https://arxiv.org/abs/2405.12186) (2024), [MAGIC](https://arxiv.org/abs/2504.16430) (2025), [ASTRA](https://arxiv.org/abs/2507.14740) (2025), gradient cosine similarity, and more.
 
-We try to make research and application straightforward. You can reproduce any of your runs with a single line, use a few CLI flags to save and re-use useful intermediate artifacts, do everything using just the CLI or just code, train models here or use existing ones, tune and evaluate your methods, and scale them up to multi-node runs with 70B+ parameters. More information is available in the [Bergson](https://bergson.readthedocs.io) docs.
+We try to make research and application straightforward. You can reproduce any of your runs with a single line, use a few CLI flags to save and re-use useful intermediate artifacts, do everything using just the CLI or just code, train models here or use existing ones, tune and evaluate your methods, and scale them up to multi-node runs with 120B+ parameters. More information is available in the [Bergson](https://bergson.readthedocs.io) docs.
 
 <!-- To get the best out of our methods, check out our tuning guide. -->
 
@@ -51,6 +51,8 @@ Results with 95% confidence intervals for GPT-2 finetuned on 4 epochs of the Wik
 **Note: unrolled differentiation efficacy is proportional to [metasmoothness](https://bergson.readthedocs.io/en/latest/methods/magic.html#smoothness), which is low in some settings, including early pretraining steps. Check your run's estimated metasmoothness with `bergson metasmoothness`.**
 
 `bergson approxunrolling` is an approximation of `bergson magic` that uses a handful of training checkpoints to run the multi-step SOURCE attribution pipeline. This is roughly equivalent to an influence function averaged over several checkpoints.
+
+`bergson gnh-unroll` is an alternative approximation of `bergson magic` that backpropagates through the training process, but considers only linear layers and replaces each step's Hessian with a Gauss-Newton matrix, enabling query batching and cheaper scoring.
 
 To build a train‑time gradient store, use our HF Trainer callback. This will incur a ~17% performance overhead.
 
@@ -105,6 +107,10 @@ We use [conventional commits](https://www.conventionalcommits.org/en/v1.0.0/) fo
 
 If you have multiple GPUs, you can run pytest in distributed mode: `pytest -n 8 --dist loadgroup`.
 
+Our philosophy for keeping the library up-to-date and usable on newer model architectures such as MoE transformers and looped transformers is
+to make heavy use of agentic code with minimal human revision in "leaf node" files such as our standalone moe module, but to strongly encourage
+human-written documentation. If you submit a feature we would really appreciate it if you could ensure its documentation is concise and not slop.
+
 # Citation
 
 If you found Bergson useful in your research, please cite us:
@@ -123,4 +129,4 @@ If you found Bergson useful in your research, please cite us:
 
 # Support
 
-If you have suggestions, questions, or would like to collaborate, please email lucia@eleuther.ai or drop us a line in the #data-attribution channel of the EleutherAI Discord!
+If you have suggestions, questions, or would like to collaborate, please email lucia@labyrinthresearch.ai or drop us a line in the #data-attribution channel of the EleutherAI Discord!

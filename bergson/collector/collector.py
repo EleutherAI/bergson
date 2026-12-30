@@ -26,6 +26,7 @@ from torch.utils.hooks import RemovableHandle
 from tqdm.auto import tqdm
 from transformers import PreTrainedModel
 
+from bergson.collector.hadamard import hadamard_project
 from bergson.collector.projection_matrix import random_matrix
 from bergson.config import AttentionConfig, HessianConfig, IndexConfig
 from bergson.data import compute_num_token_grads, get_span_rows, pad_and_tensor
@@ -36,8 +37,9 @@ from bergson.gradients import (
     LayerAdapter,
     OuterProductGradients,
 )
-from bergson.moe import ExpertLinear
-from bergson.spans import span_gather
+from bergson.hessians.preconditioner import FactoredPreconditioner
+from bergson.moe import is_routed
+from bergson.spans import position_spans, routed_span_gather, span_gather
 from bergson.utils.logger import get_logger
 from bergson.utils.peft import set_peft_enabled
 from bergson.utils.utils import assert_type
@@ -106,6 +108,10 @@ class HookCollectorBase(ContextDecorator, ABC):
     save_dtype: torch.dtype = torch.float32
     """Dtype gradients are cast to on the way out. Set in subclass ``setup()``."""
 
+    projection_preconditioner: FactoredPreconditioner | None = None
+    """Applied to each module's gradient before a global projection, leaving the
+    result in the Hessian's eigenbasis."""
+
     logger = get_logger("HookCollectorBase", level="INFO")
 
     def __post_init__(
@@ -122,6 +128,7 @@ class HookCollectorBase(ContextDecorator, ABC):
         self._bwd_hooks: list[RemovableHandle] = []
         self._current_collection_mask: Tensor | None = None
         self._current_spans: tuple[Tensor, Tensor] | None = None
+        self._current_position_spans: Tensor | None = None
 
         # Discover target modules using the static method
         self.target_info = self.discover_targets(
@@ -372,6 +379,8 @@ class HookCollectorBase(ContextDecorator, ABC):
         if key in self.processor._projection_matrices:
             return self.processor._projection_matrices[key]
 
+        # Hadamard projections are global, so they never form module matrices.
+        assert self.processor.projection_type != "hadamard"
         A = create_module_projection_matrix(
             name,
             role,
@@ -401,6 +410,11 @@ class HookCollectorBase(ContextDecorator, ABC):
             return False
 
         assert self.processor.projection_dim is not None
+        if self.projection_preconditioner is not None:
+            G = P.materialize() if isinstance(P, OuterProductGradients) else P
+            P = self.projection_preconditioner.apply(
+                {name: G.flatten(1)}, rotate_back=False
+            )[name]
         projected = project_global(
             self.projection_identifier(name, "single", self.processor.projection_seed),
             P,
@@ -467,6 +481,7 @@ class HookCollectorBase(ContextDecorator, ABC):
         """
         self._current_collection_mask = collection_mask
         self._current_spans = spans
+        self._current_position_spans = None
         return self
 
     def collection_mask(self, module: nn.Module) -> Tensor | None:
@@ -482,16 +497,28 @@ class HookCollectorBase(ContextDecorator, ABC):
             return real
         return real & self._current_collection_mask.gather(1, positions.clamp(min=0))
 
+    def spans(self, module: nn.Module) -> tuple[Tensor, Tensor]:
+        """The ``(index, valid)`` pair gathering ``module``'s rows into the
+        batch's spans. Supports the ``_positions`` grid of an expanded MoE
+        expert, whose rows are gathered by their source sequence positions."""
+        assert self._current_spans is not None, "Span grouping missing for batch"
+        positions = getattr(module, "_positions", None)
+        if positions is None:
+            return self._current_spans
+
+        index, valid = self._current_spans
+        if self._current_position_spans is None:
+            mask = self._current_collection_mask
+            assert mask is not None, "Collection mask missing for batch"
+            self._current_position_spans = position_spans(index, valid, mask.shape)
+        return routed_span_gather(self._current_position_spans, positions, len(index))
+
     def __enter__(self):
         """Register forward and backward hooks on all target modules."""
-        if (self.attribute_tokens or self.attribute_spans) and any(
-            isinstance(self.model.get_submodule(name), ExpertLinear)
-            for name in self.target_info
+        if self.attribute_tokens and any(
+            is_routed(self.model.get_submodule(name)) for name in self.target_info
         ):
-            raise ValueError(
-                "Per-token and per-span attribution are incompatible with fused "
-                "MoE experts."
-            )
+            raise ValueError("Per-token attribution is incompatible with MoE experts.")
 
         for name in self.target_info:
             layer = self.model.get_submodule(name)
@@ -573,6 +600,14 @@ class HookCollectorBase(ContextDecorator, ABC):
         """
         pass
 
+    def state_dict(self) -> dict:
+        """The running state a checkpointed run saves between batches."""
+        raise NotImplementedError(f"{type(self).__name__} cannot be checkpointed")
+
+    def load_state_dict(self, state: dict) -> None:
+        """Restore state saved by :meth:`state_dict`."""
+        raise NotImplementedError(f"{type(self).__name__} cannot be checkpointed")
+
     def forward_hook(self, module: nn.Module, a: Float[Tensor, "N S I"]) -> None:
         """
         Cache activations for gradient computation with normalizer preprocessing
@@ -634,8 +669,7 @@ class HookCollectorBase(ContextDecorator, ABC):
             # Group the positions into spans, then let the per-example path sum
             # each span's outer products. Zeroing g at the padded positions
             # drops them from both that sum and the bias gradient's.
-            assert self._current_spans is not None, "Span grouping missing for batch"
-            index, valid = self._current_spans
+            index, valid = self.spans(module)
             g = g.flatten(0, 1)[index].masked_fill_(~valid.unsqueeze(-1), 0.0)
             a = a.flatten(0, 1)[index]  # [K, L, O], [K, L, I/q]
 
@@ -722,6 +756,22 @@ class HookCollectorBase(ContextDecorator, ABC):
         pass
 
 
+def rng_state(device: torch.device) -> dict[str, Tensor]:
+    """The RNG states sampled labels draw from, so a resumed run samples the
+    same ones."""
+    state = {"cpu": torch.get_rng_state()}
+    if device.type == "cuda":
+        state["cuda"] = torch.cuda.get_rng_state(device)
+    return state
+
+
+def set_rng_state(state: dict[str, Tensor], device: torch.device) -> None:
+    """Restore RNG states saved by :func:`rng_state`."""
+    torch.set_rng_state(state["cpu"])
+    if "cuda" in state:
+        torch.cuda.set_rng_state(state["cuda"], device)
+
+
 class CollectorComputer:
     """
     Orchestrates gradient collection by running forward/backward passes over a dataset.
@@ -739,6 +789,9 @@ class CollectorComputer:
         collector: HookCollectorBase,
         batches: list[list[int]] | None = None,
         cfg: IndexConfig,
+        checkpoint_path: str | None = None,
+        checkpoint_interval: int = 0,
+        checkpoint_settings: dict | None = None,
     ):
         """
         Initialize the CollectorComputer.
@@ -751,6 +804,12 @@ class CollectorComputer:
             batches: List of index lists defining how to batch the data. If None,
                 defaults to batch size 1 (each sample processed individually).
             cfg: IndexConfig controlling all other hyperparameters.
+            checkpoint_path: Directory each rank saves the collector's state to,
+                and resumes from when a saved state is there.
+            checkpoint_interval: Documents, over all ranks, between saves. 0
+                disables saving.
+            checkpoint_settings: Settings the saved state depends on; resuming
+                with different ones is an error.
         """
         # Model
         self.model = model
@@ -767,6 +826,12 @@ class CollectorComputer:
 
         # Collector
         self.collector = collector
+
+        # Checkpointing
+        self.checkpoint_path = checkpoint_path
+        self.checkpoint_interval = checkpoint_interval
+        # This rank's batches change with the dataset, token budget and world size.
+        self.checkpoint_settings = {**(checkpoint_settings or {}), "batches": batches}
 
         # Other
         self.cfg = cfg
@@ -822,13 +887,25 @@ class CollectorComputer:
         Args:
             desc: Optional description string for the tqdm progress bar.
         """
-        total_processed = torch.tensor(0, device=self.device)
+        if self.checkpoint_interval:
+            # Fail before the first batch, not at the first save.
+            self.collector.state_dict()
+        start, processed = (
+            self._load_checkpoint() if self.checkpoint_interval else (0, 0)
+        )
+        total_processed = torch.tensor(processed, device=self.device)
+        docs_since_save = 0
         prof = self._setup_profiler()
         step = 0
         with prof:
-            for indices in tqdm(
-                self.batches,
-                desc=f"Computing {desc}",
+            for batches_done, indices in enumerate(
+                tqdm(
+                    self.batches[start:],
+                    desc=f"Computing {desc}",
+                    initial=start,
+                    total=len(self.batches),
+                ),
+                start=start + 1,
             ):
                 batch = self.data[indices]
 
@@ -873,6 +950,17 @@ class CollectorComputer:
 
                 self.collector.process_batch(indices, losses=losses)
 
+                if self.checkpoint_interval and batches_done < len(self.batches):
+                    # Ranks' batches hold different numbers of documents, so
+                    # count them over all ranks for every rank to save together.
+                    docs = torch.tensor(len(indices), device=self.device)
+                    if dist.is_initialized():
+                        dist.all_reduce(docs, op=dist.ReduceOp.SUM)
+                    docs_since_save += int(docs)
+                    if docs_since_save >= self.checkpoint_interval:
+                        self._save_checkpoint(batches_done, int(total_processed))
+                        docs_since_save = 0
+
         self.collector.teardown()
 
         if dist.is_initialized():
@@ -884,6 +972,63 @@ class CollectorComputer:
                 os.path.join(self.cfg.partial_run_path, "total_processed.pt"),
             )
         self.logger.info(f"Total processed: {total_processed.item()}")
+
+        if self.checkpoint_interval:
+            dist.barrier() if dist.is_initialized() else None
+            if os.path.exists(self._checkpoint_file()):
+                os.remove(self._checkpoint_file())
+
+    def _checkpoint_file(self) -> str:
+        assert self.checkpoint_path is not None, "checkpoint_interval needs a path"
+        return os.path.join(self.checkpoint_path, f"rank_{self.rank}.pt")
+
+    def _save_checkpoint(self, batches_done: int, total_processed: int) -> None:
+        """Save this rank's progress after ``batches_done`` batches."""
+        file = self._checkpoint_file()
+        os.makedirs(os.path.dirname(file), exist_ok=True)
+        state = {
+            "settings": self.checkpoint_settings,
+            "batches_done": batches_done,
+            "total_processed": total_processed,
+            "collector": self.collector.state_dict(),
+            "rng": rng_state(self.device),
+        }
+
+        # Every rank finishes writing before any replaces its previous save.
+        torch.save(state, file + ".tmp")
+        dist.barrier() if dist.is_initialized() else None
+        os.replace(file + ".tmp", file)
+
+    def _load_checkpoint(self) -> tuple[int, int]:
+        """Restore this rank's saved progress, if any, returning the batches
+        done and positions counted."""
+        file = self._checkpoint_file()
+        start, processed = 0, 0
+        if os.path.exists(file):
+            state = torch.load(file, map_location="cpu", weights_only=True)
+            changed = [
+                key
+                for key, value in self.checkpoint_settings.items()
+                if state["settings"].get(key) != value
+            ]
+            if changed:
+                raise ValueError(
+                    f"Cannot resume from {file}: {', '.join(changed)} changed"
+                )
+            self.collector.load_state_dict(state["collector"])
+            set_rng_state(state["rng"], self.device)
+            start, processed = state["batches_done"], state["total_processed"]
+            self.logger.info(f"Resuming from batch {start} of {len(self.batches)}")
+
+        if dist.is_initialized():
+            starts: list[int | None] = [None] * self.world_size
+            dist.all_gather_object(starts, start)
+            if len(set(starts)) > 1:
+                raise RuntimeError(
+                    f"Ranks saved different batch counts: {starts}. Delete "
+                    f"{self.checkpoint_path} to rerun this pass."
+                )
+        return start, processed
 
 
 def token_losses(
@@ -969,6 +1114,12 @@ def fwd_bwd_hessian_factory(
     index_cfg: IndexConfig, hessian_cfg: HessianConfig
 ) -> Callable:
     def fwd_bwd_hessian(model, x: Tensor, y: Tensor, batch: dict):
+        if hessian_cfg.method == "foof":
+            # Activations only.
+            with torch.no_grad():
+                model(x)
+            return None
+
         logits = model(x).logits[:, :-1]
         masks = y[:, 1:] != -100
         denoms = (
@@ -1043,16 +1194,24 @@ def project_global(
     identifier: str,
     P: Tensor | OuterProductGradients,
     m: int,
-    projection_type: Literal["normal", "rademacher"] = "normal",
+    projection_type: Literal["normal", "rademacher", "hadamard"] = "normal",
     projection_scale: Literal["jl", "row_norm"] = "jl",
 ) -> Tensor:
     """``P @ R.T`` for the ``[m, n]`` projection matrix named ``identifier``,
-    where ``P`` is ``[N, n]``, streaming ``R`` in column blocks.
+    where ``P`` is ``[N, n]`` or ``[N, O, W]``, streaming ``R`` in column blocks.
 
     Matches :func:`create_projection_matrix` in its scaling: ``jl`` divides by
     ``sqrt(m)``; ``row_norm`` divides each output column by the norm of the
     corresponding row of ``R`` (``sqrt(n)`` exactly for Rademacher entries).
+
+    ``hadamard`` sketches each module with :func:`hadamard_project` instead.
     """
+    if projection_type == "hadamard":
+        if projection_scale != "jl":
+            raise ValueError("Hadamard sketches only support projection_scale='jl'.")
+        return hadamard_project(identifier, P, m)
+    if not isinstance(P, OuterProductGradients) and P.ndim == 3:
+        P = P.flatten(1)
     if isinstance(P, OuterProductGradients):
         n = P.g.shape[-1] * P.a.shape[-1]
         out = P.g.new_zeros(P.g.shape[0], m)

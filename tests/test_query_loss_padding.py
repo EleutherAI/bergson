@@ -1,6 +1,6 @@
 import torch
 
-from bergson.magic.data_stream import DataStream, pad_dataset_to_batch_size
+from bergson.training.data_stream import DataStream, pad_dataset_to_batch_size
 from bergson.validate import mean_query_loss
 
 from .test_ddp import _make_dataset, _make_model

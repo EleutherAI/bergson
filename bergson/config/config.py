@@ -248,7 +248,8 @@ class ModelConfig(ABC):
     """HF Model kwargs for in the format 'arg1=val1,arg2=val2'."""
 
     moe_experts: str = ""
-    """Comma-separated globs naming MoE layers with fused expert parameters, e.g.
+    """Comma-separated globs naming the experts of MoE layers, a module with fused
+    expert parameters or an ``nn.ModuleList`` of experts, e.g.
     "model.layers.*.mlp.experts". Incompatible with ``attribute_tokens``."""
 
     logit_scale: float = 1.0
@@ -481,13 +482,6 @@ class TrainingConfig(AttributionConfig, Serializable):
     Under dropout, changing this changes the shapes the masks are drawn for, so
     trajectories are not identical across values."""
 
-    double_backward_batch_size: int | None = None
-    """Max sequences per double-backward graph in the micro-batched backward
-    (requires ``grad_accum_steps > 1``). The graph retains several vocab-sized
-    tensors per sequence, so it dominates the backward's peak memory. Exact
-    under any split; ignored under dropout (``train_mode``), where the replay
-    must reuse the forward's micro-batches."""
-
     resume: bool = False
     """Resume a previously interrupted run from the last checkpoint."""
 
@@ -523,9 +517,6 @@ class MetasmoothnessConfig(TrainingConfig):
 @dataclass
 class ValidationConfig(TrainingConfig, ABC):
     """Config for leave-k-out validation of attribution scores."""
-
-    ckpt_avg_k: int = 1
-    """Average the query gradient over the last ``k`` saved trajectory checkpoints."""
 
     query: QuerySetConfig = field(
         default_factory=lambda: QuerySetConfig(split="train"),
@@ -639,8 +630,9 @@ class IndexConfig(AttributionConfig, Serializable):
     reshape_to_square: bool = False
     """Whether to reshape the gradients to a square matrix."""
 
-    projection_type: Literal["normal", "rademacher"] = "rademacher"
-    """Type of random projections to use for the gradients."""
+    projection_type: Literal["normal", "rademacher", "hadamard"] = "rademacher"
+    """Type of random projections to use for the gradients. ``hadamard`` needs
+    ``projection_target: global``; see :mod:`bergson.collector.hadamard`."""
 
     # TODO Lucia Quirke: remove row_norm option in October 2026
     projection_scale: Literal["jl", "row_norm"] = "jl"
@@ -660,14 +652,16 @@ class IndexConfig(AttributionConfig, Serializable):
     seed."""
 
     token_batch_size: int = 2048
-    """Batch size in tokens for building the index."""
+    """Batch size in tokens: a batch's longest document times its number of
+    documents."""
 
     max_batch_size: int | None = None
     """Cap the number of documents per batch."""
 
     auto_batch_size: bool = False
-    """Whether to automatically determine the optimal token batch size.
-    Experimental feature only enabled for `build`."""
+    """Whether to automatically determine the optimal token batch size, and
+    ``max_batch_size`` if it isn't set. Experimental feature only enabled for
+    `build`."""
 
     optimizer_state: str = ""
     """Source for optimizer second moments used to normalize gradients.
@@ -912,16 +906,30 @@ class ScoreConfig(Serializable):
     capability (e.g. in influence functions). False for unrolled
     differentiation."""
 
-    token_influence: Literal["gradient", "output"] = "output"
+    token_influence: Literal["gradient", "output", "input", "input_slope"] = "output"
     """What each row scores with ``attribute_tokens``. ``output`` scores row
     ``t`` by the loss on token ``t + 1`` alone, the output token influence of
     Grosse et al. (2023). ``gradient`` scores row ``t`` by the per-token
     gradient at position ``t``, which is position ``t``'s effect on the loss of
     every later token. Both kinds of row sum to the per-example score, so
     without ``attribute_tokens`` or ``data.span_column`` the setting has no
-    effect and the gradient path scores each example. ``output`` costs one
-    forward-mode pass per query column, so aggregate the query when you can,
-    and needs an unprojected query and dot-product scoring."""
+    effect and the gradient path scores each example. ``input`` scores row
+    ``t`` by how much the per-example score drops when token ``t``'s embedding
+    is set to zero, Grosse et al.'s input token influence; ``input_slope``
+    by how it changes as the embedding is scaled up, their Eq. 38. Input rows
+    don't sum to the per-example score, so they need ``attribute_tokens``.
+    Every mode but ``gradient`` runs forward-mode passes once per query
+    column, so aggregate the query when you can, and needs an unprojected
+    query and dot-product scoring. ``output`` costs one such pass per batch,
+    ``input_slope`` adds a backward pass, and ``input`` reruns each document
+    from every token on, about ``T / 2`` passes for a ``T``-token document."""
+
+    input_window: int | None = None
+    """With ``token_influence='input'``, recompute only this many positions
+    from each zeroed token on, and estimate the change in the loss after them.
+    Costs about ``input_window`` forward-mode passes per document and query
+    column instead of ``T / 2``, plus a backward pass over the document.
+    None recomputes every position."""
 
     candidates: CandidateConfig = field(default_factory=CandidateConfig)
     """Score only the rows an earlier run ranked highest. The store then has one
@@ -981,7 +989,7 @@ class ApproxUnrollingConfig(Serializable):
 class HessianConfig(Serializable):
     """Config for reducing the gradients."""
 
-    method: Literal["kfac", "tkfac", "shampoo", "autocorrelation"]
+    method: Literal["kfac", "tkfac", "shampoo", "foof", "autocorrelation"]
     """Method for approximating the Hessian."""
 
     ev_correction: bool = False
@@ -1001,6 +1009,15 @@ class HessianConfig(Serializable):
     module_partitions: int = 1
     """Fit the factored methods in this many module groups, one pass per group,
     merging the shard files afterwards; raise it when the factors do not fit."""
+
+    checkpoint_interval: int = 0
+    """Documents between saves of the fit's running sums. Enables resuming an
+    interrupted fit with ``--resume``; 0 disables saving."""
+
+    local_factor_memory: float = 0.0
+    """Sets the fraction of each GPU's memory a fit on multiple GPUs uses to keep some
+    module's factors on-device. Using a larger fraction improves speed but increases
+    memory usage."""
 
 
 @dataclass
@@ -1028,6 +1045,12 @@ class AstraConfig(Serializable):
     """Overrides ``index_cfg.loss_reduction`` in the Hessian-vector products.
     Used to replicate ASTRA; its theoretical interpretation is unclear."""
 
+    factors_on_cpu: bool = False
+    """Hold the Kronecker factors in CPU memory and move each module's to the GPU
+    only to precondition it, lowering peak GPU memory for slower steps. ``sgd`` also
+    holds the query and momentum there; ``cg`` holds the query, iterate, and
+    residual there."""
+
     lr: float = 0.01
     """Step size. Too large a step diverges; tune it by the logged objective."""
 
@@ -1046,6 +1069,28 @@ class AstraConfig(Serializable):
 
     seed: int = 0
     """Seeds the training batches, which are drawn separately for each query."""
+
+    checkpoint_interval: int = 0
+    """Steps between saves of each query's solver state. Enables resuming runs.
+    Resuming the run with ``num_steps`` updated to be <= the saved step
+    saves the solution."""
+
+    early_stop_window: int = 0
+    """Stop a query once the mean objective over the last ``early_stop_window``
+    steps is no more than ``early_stop_tol`` of its magnitude below the mean
+    over the window before."""
+
+    early_stop_tol: float = 0.01
+
+    keep_best: bool = False
+    """When true, return the SGD iterate with the lowest objective (evaluated on
+    a fixed validation batch when ``val_batch_size > 0``, or on each step's
+    batch otherwise). Disabled by default so stochastic mini-batch curvature
+    noise does not bias iterate selection."""
+
+    val_batch_size: int = 0
+    """Fixed validation batch size for SGD iterate selection (``keep_best``) and
+    early stopping. When 0, uses each step's training batch."""
 
 
 @dataclass
@@ -1106,6 +1151,11 @@ class HessianPipelineConfig:
     resume: bool = False
     """Skip pipeline steps whose output directory already exists."""
 
+    precondition_index: bool = False
+    """Apply ``H^-1/2`` to both the training and query gradients before they are
+    projected, and score by their dot product (P-SIFT). Needs
+    ``projection_target: global``."""
+
 
 @dataclass
 class MixConfig(Serializable):
@@ -1164,6 +1214,10 @@ class TrackstarConfig:
     resume: bool = False
     """Skip pipeline steps whose output directory already exists."""
 
+    checkpoint_interval: int = 0
+    """Documents between saves of a Hessian fit's running sums, so ``--resume``
+    continues an interrupted fit; 0 disables saving."""
+
 
 @dataclass
 class TrakConfig:
@@ -1199,3 +1253,7 @@ class TrakConfig:
 
     resume: bool = False
     """Skip pipeline steps whose output directory already exists."""
+
+    checkpoint_interval: int = 0
+    """Documents between saves of the Gram's running sums, so ``--resume``
+    continues an interrupted fit; 0 disables saving."""
