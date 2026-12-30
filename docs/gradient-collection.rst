@@ -153,4 +153,4 @@ See ``examples/tiny_method_demonstrations/moe_experts.yaml`` for an example that
 
 For programmatic usage, call ``bergson.expand_moe(model, "model.layers.*.mlp.experts")`` before building the Trainer.
 
-Expert gradient collection currently has several limitations. ``attribute_tokens`` is rejected because an expert's gradient rows are the tokens routed to it and do not line up with token positions. The router is untracked, being a 2D parameter rather than a module. And enabling MoE gradient collection currently disables a grouped-matmul kernel, which reduces performance somewhat.
+Expert gradient collection currently has several limitations. ``attribute_tokens`` is rejected because an expert's gradient rows are the tokens routed to it and do not line up with token positions. Span attribution with ``data.span_column`` is supported with ``score_cfg.token_influence: gradient`` mode attribution, where an expert's span gradient sums the span's tokens that were routed to it. The router is untracked, being a 2D parameter rather than a module. And enabling MoE gradient collection currently disables a grouped-matmul kernel, which reduces performance somewhat.

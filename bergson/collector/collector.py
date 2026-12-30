@@ -39,7 +39,7 @@ from bergson.gradients import (
 )
 from bergson.hessians.preconditioner import FactoredPreconditioner
 from bergson.moe import is_routed
-from bergson.spans import span_gather
+from bergson.spans import position_spans, routed_span_gather, span_gather
 from bergson.utils.logger import get_logger
 from bergson.utils.peft import set_peft_enabled
 from bergson.utils.utils import assert_type
@@ -128,6 +128,7 @@ class HookCollectorBase(ContextDecorator, ABC):
         self._bwd_hooks: list[RemovableHandle] = []
         self._current_collection_mask: Tensor | None = None
         self._current_spans: tuple[Tensor, Tensor] | None = None
+        self._current_position_spans: Tensor | None = None
 
         # Discover target modules using the static method
         self.target_info = self.discover_targets(
@@ -480,6 +481,7 @@ class HookCollectorBase(ContextDecorator, ABC):
         """
         self._current_collection_mask = collection_mask
         self._current_spans = spans
+        self._current_position_spans = None
         return self
 
     def collection_mask(self, module: nn.Module) -> Tensor | None:
@@ -495,15 +497,28 @@ class HookCollectorBase(ContextDecorator, ABC):
             return real
         return real & self._current_collection_mask.gather(1, positions.clamp(min=0))
 
+    def spans(self, module: nn.Module) -> tuple[Tensor, Tensor]:
+        """The ``(index, valid)`` pair gathering ``module``'s rows into the
+        batch's spans. Supports the ``_positions`` grid of an expanded MoE
+        expert, whose rows are gathered by their source sequence positions."""
+        assert self._current_spans is not None, "Span grouping missing for batch"
+        positions = getattr(module, "_positions", None)
+        if positions is None:
+            return self._current_spans
+
+        index, valid = self._current_spans
+        if self._current_position_spans is None:
+            mask = self._current_collection_mask
+            assert mask is not None, "Collection mask missing for batch"
+            self._current_position_spans = position_spans(index, valid, mask.shape)
+        return routed_span_gather(self._current_position_spans, positions, len(index))
+
     def __enter__(self):
         """Register forward and backward hooks on all target modules."""
-        if (self.attribute_tokens or self.attribute_spans) and any(
+        if self.attribute_tokens and any(
             is_routed(self.model.get_submodule(name)) for name in self.target_info
         ):
-            raise ValueError(
-                "Per-token and per-span attribution are incompatible with MoE "
-                "experts."
-            )
+            raise ValueError("Per-token attribution is incompatible with MoE experts.")
 
         for name in self.target_info:
             layer = self.model.get_submodule(name)
@@ -654,8 +669,7 @@ class HookCollectorBase(ContextDecorator, ABC):
             # Group the positions into spans, then let the per-example path sum
             # each span's outer products. Zeroing g at the padded positions
             # drops them from both that sum and the bias gradient's.
-            assert self._current_spans is not None, "Span grouping missing for batch"
-            index, valid = self._current_spans
+            index, valid = self.spans(module)
             g = g.flatten(0, 1)[index].masked_fill_(~valid.unsqueeze(-1), 0.0)
             a = a.flatten(0, 1)[index]  # [K, L, O], [K, L, I/q]
 
