@@ -1,6 +1,8 @@
 """Running an MoE layer's experts in batches must give the sums that hooks on every
 expert's projections do."""
 
+import copy
+import functools
 import os
 import socket
 from pathlib import Path
@@ -125,7 +127,7 @@ def fit(
         torch.save(gradient.cpu(), os.path.join(out, "gradient.pt"))
 
 
-def assert_same_fits(expected: Path, actual: Path, world_size: int = 1):
+def assert_same_fits(expected: Path, actual: Path, world_size: int = 1, **tolerance):
     for sub in (
         "activation_sharded",
         "gradient_sharded",
@@ -135,10 +137,12 @@ def assert_same_fits(expected: Path, actual: Path, world_size: int = 1):
         got = full_matrices(str(actual / sub), world_size)
         assert want.keys() == got.keys()
         for name in want:
-            torch.testing.assert_close(got[name], want[name], msg=f"{sub} {name}")
+            torch.testing.assert_close(
+                got[name], want[name], msg=f"{sub} {name}", **tolerance
+            )
     for file in ("num_positions.pt", "gradient.pt"):
         torch.testing.assert_close(
-            torch.load(actual / file), torch.load(expected / file)
+            torch.load(actual / file), torch.load(expected / file), **tolerance
         )
 
 
@@ -156,6 +160,33 @@ def test_batched_experts_match_hooks(tmp_path: Path, monkeypatch, family: str):
         monkeypatch.setattr(module, "MAX_ELEMENTS", 64)
     fit(0, 1, 0, str(small), family, local_bytes=float("inf"))
     assert_same_fits(hooks, small)
+
+
+@pytest.mark.parametrize("family", ["gpt_oss", "mixtral"])
+def test_grouped_experts_match_padded_ones(tmp_path: Path, monkeypatch, family: str):
+    """Fused weights are multiplied without padding, except in fp64 and in the
+    backward pass of layers with experts to fit."""
+    model = network(family).float()
+    weights = expert_layers(model)[0].fused_weights("up")
+    if weights is None:
+        pytest.skip("torch._grouped_mm is not available")
+
+    module = "tests.ekfac_tests.test_batched_experts.network"
+    monkeypatch.setattr(module, lambda _: copy.deepcopy(model))
+    padded, grouped, small = (tmp_path / n for n in ("padded", "grouped", "small"))
+    # The second layer's experts aren't fitted
+    names = HookCollectorBase.discover_targets(model)
+    fit_part = functools.partial(
+        fit, 0, 1, 0, target_modules={n for n in names if "layers.1.mlp" not in n}
+    )
+    fit_part(str(grouped), family)
+    # Batches of an expert or two
+    monkeypatch.setattr(batched_experts, "MAX_ELEMENTS", 1000)
+    fit_part(str(small), family)
+    monkeypatch.setattr(batched_experts, "can_group", lambda weights: False)
+    fit_part(str(padded), family)
+    for out in (grouped, small):
+        assert_same_fits(padded, out, rtol=1e-4, atol=1e-4)
 
 
 def test_long_documents_match_hooks(tmp_path: Path, monkeypatch):
