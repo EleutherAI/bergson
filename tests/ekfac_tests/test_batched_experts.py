@@ -1,0 +1,220 @@
+"""Running an MoE layer's experts in batches must give the sums that hooks on every
+expert's projections do."""
+
+import os
+import socket
+from pathlib import Path
+from typing import Any
+
+import pytest
+import torch
+import torch.distributed as dist
+import torch.multiprocessing as mp
+import torch.nn as nn
+
+import bergson.batched_experts as batched_experts
+import bergson.hessians.expert_sums as expert_sums
+from bergson.collector.collector import HookCollectorBase
+from bergson.gradients import GradientProcessor
+from bergson.hessians.eigenvectors import LambdaCollector
+from bergson.hessians.kfac import CovarianceCollector, add_gram
+from bergson.moe import expand_moe, expert_layers
+from bergson.utils.utils import get_device
+from tests.ekfac_tests.test_module_ownership import full_matrices
+from tests.test_moe import (
+    LIST_PATTERN,
+    NUM_LAYERS,
+    PATTERN,
+    ListExpert,
+    build_list_model,
+    build_model,
+)
+
+FAMILIES = ["gpt_oss", "mixtral", "qwen3_moe", "list"]
+RANKS = 3
+
+
+def network(family: str) -> nn.Module:
+    model: Any = build_list_model() if family == "list" else build_model(family)
+    expand_moe(model, LIST_PATTERN if family == "list" else PATTERN)
+    model.requires_grad_(False)
+    embedding = model.embed if family == "list" else model.get_input_embeddings()
+    embedding.requires_grad_(True)
+    return model.double()
+
+
+def token_batches(rank: int) -> list[tuple[torch.Tensor, torch.Tensor]]:
+    """Batches of padded documents, with other shapes on every rank."""
+    generator = torch.Generator().manual_seed(rank)
+    batches = []
+    for num_docs, seq_len in ((2 + rank, 9), (1, 5 + 3 * rank), (4 - rank, 6)):
+        x = torch.randint(0, 64, (num_docs, seq_len), generator=generator)
+        lengths = torch.randint(3, seq_len + 1, (num_docs, 1), generator=generator)
+        batches.append((x, torch.arange(seq_len) < lengths - 1))
+    return batches
+
+
+def random_eigenvectors(model: nn.Module, include_bias: bool):
+    """Random orthonormal activation and gradient eigenvectors of every module."""
+    generator = torch.Generator().manual_seed(1)
+    vectors_a, vectors_g = {}, {}
+    info = HookCollectorBase.discover_targets(model, include_bias=include_bias)
+    for name, (_, (o, i), bias) in info.items():
+        for vectors, dim in ((vectors_a, i + bias), (vectors_g, o)):
+            normal = torch.randn(dim, dim, dtype=torch.float64, generator=generator)
+            vectors[name] = torch.linalg.qr(normal)[0].contiguous()
+    return vectors_a, vectors_g
+
+
+def fit(
+    rank: int,
+    world_size: int,
+    port: int,
+    out: str,
+    family: str,
+    local_bytes: float = 0,
+    batched: bool = True,
+    target_modules: set[str] | None = None,
+):
+    """Save the covariances, position counts, corrections and input gradients of
+    ``world_size`` gloo ranks, or of every rank's batches in one process."""
+    os.makedirs(out, exist_ok=True)
+    batches = token_batches(rank)
+    if world_size > 1:
+        dist.init_process_group(
+            "gloo",
+            init_method=f"tcp://localhost:{port}",
+            rank=rank,
+            world_size=world_size,
+        )
+    else:
+        batches = [b for r in range(RANKS) for b in token_batches(r)]
+
+    device = get_device(0)
+    model = network(family).to(device)
+    include_bias = family == "gpt_oss"
+    kwargs: dict[str, Any] = dict(
+        model=model,
+        path=out,
+        dtype=torch.float64,
+        processor=GradientProcessor(include_bias=include_bias),
+        local_bytes=local_bytes,
+        target_modules=target_modules,
+    )
+    for collector in (
+        CovarianceCollector(**kwargs),
+        LambdaCollector(
+            **kwargs, eigenvectors=random_eigenvectors(model, include_bias)
+        ),
+    ):
+        if not batched:
+            collector.batch_experts = set
+        for x, mask in batches:
+            x, mask = x.to(device), mask.to(device)
+            with collector.with_batch(mask):
+                # The loss reaches the positions that aren't collected too.
+                (model(input_ids=x).logits ** 2).sum().backward()
+        collector.teardown()
+        if isinstance(collector, CovarianceCollector) and rank == 0:
+            torch.save(collector.num_positions, os.path.join(out, "num_positions.pt"))
+    gradient = next(p.grad for p in model.parameters() if p.grad is not None)
+    if world_size > 1:
+        dist.all_reduce(gradient)
+        dist.destroy_process_group()
+    if rank == 0:
+        torch.save(gradient.cpu(), os.path.join(out, "gradient.pt"))
+
+
+def assert_same_fits(expected: Path, actual: Path, world_size: int = 1):
+    for sub in (
+        "activation_sharded",
+        "gradient_sharded",
+        "eigenvalue_correction_sharded",
+    ):
+        want = full_matrices(str(expected / sub), 1)
+        got = full_matrices(str(actual / sub), world_size)
+        assert want.keys() == got.keys()
+        for name in want:
+            torch.testing.assert_close(got[name], want[name], msg=f"{sub} {name}")
+    for file in ("num_positions.pt", "gradient.pt"):
+        torch.testing.assert_close(
+            torch.load(actual / file), torch.load(expected / file)
+        )
+
+
+@pytest.mark.parametrize("family", FAMILIES)
+def test_batched_experts_match_hooks(tmp_path: Path, monkeypatch, family: str):
+    assert len(expert_layers(network(family))) == NUM_LAYERS
+
+    hooks, batched, small = (tmp_path / n for n in ("hooks", "batched", "small"))
+    fit(0, 1, 0, str(hooks), family, batched=False)
+    fit(0, 1, 0, str(batched), family)
+    assert_same_fits(hooks, batched)
+
+    # Corrections kept on the device, and groups of one expert or document
+    for module in (batched_experts, expert_sums):
+        monkeypatch.setattr(module, "MAX_ELEMENTS", 64)
+    fit(0, 1, 0, str(small), family, local_bytes=float("inf"))
+    assert_same_fits(hooks, small)
+
+
+# Every module's rows sent to its owner, some modules kept on every rank, and all
+@pytest.mark.parametrize("local_bytes", [0, 40_000, float("inf")])
+@pytest.mark.parametrize("family", ["gpt_oss", "list"])
+def test_batched_experts_match_hooks_across_ranks(
+    tmp_path: Path, monkeypatch, family: str, local_bytes: float
+):
+    # gloo can't send CUDA tensors, and the GPU rounds differently.
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "")
+    hooks, ranks = tmp_path / "hooks", tmp_path / "ranks"
+    with socket.socket() as s:
+        s.bind(("", 0))
+        port = s.getsockname()[1]
+    mp.spawn(fit, args=(1, port, str(hooks), family, 0, False), nprocs=1)
+    mp.spawn(fit, args=(RANKS, port, str(ranks), family, local_bytes), nprocs=RANKS)
+    assert_same_fits(hooks, ranks, RANKS)
+
+
+def test_part_of_a_layer_can_be_fitted(tmp_path: Path):
+    """``module_partitions`` can split a layer's experts between fits."""
+    prefix = "layers.0.mixer.experts"
+    targets = {f"{prefix}.0.up_proj", f"{prefix}.0.down_proj", f"{prefix}.2.up_proj"}
+    for name, batched in (("hooks", False), ("batched", True)):
+        out = str(tmp_path / name)
+        fit(0, 1, 0, out, "list", batched=batched, target_modules=targets)
+    assert_same_fits(tmp_path / "hooks", tmp_path / "batched")
+
+
+class ScaledExpert(ListExpert):
+    def forward(self, x):
+        return 2 * super().forward(x)
+
+
+def test_other_experts_keep_their_hooks(tmp_path: Path):
+    """Experts that compute something else are run one at a time, as modules."""
+    model: Any = build_list_model()
+    expand_moe(model, LIST_PATTERN)
+    model.layers[0].mixer.experts[0].__class__ = ScaledExpert
+    model.layers[1].mixer.experts[1].__class__ = ScaledExpert
+    assert expert_layers(model) == []
+
+    collector = CovarianceCollector(
+        model=model, dtype=torch.float32, path=str(tmp_path)
+    )
+    assert collector.batch_experts() == set()
+
+
+def test_add_grams_matches_add_gram():
+    x = torch.randn(3, 7, 5)
+    batched = list(torch.zeros(3, 5, 5))
+    expert_sums.add_grams(batched, x, block=2)
+    for rows, out in zip(x, batched):
+        expected = torch.zeros(5, 5)
+        add_gram(expected, rows)
+        torch.testing.assert_close(out.triu(), expected.triu())
+
+
+def test_group_by_size_covers_every_nonzero_size():
+    sizes = [0, 100, 3, 90, 1000, 5, 0, 95]
+    groups = batched_experts.group_by_size(sizes, max_items=2, max_rows=300)
+    assert groups == [([4], 1000), ([1, 7], 100), ([3], 90), ([5, 2], 5)]

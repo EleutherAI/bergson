@@ -21,6 +21,7 @@ from transformers import (
     MixtralConfig,
     Qwen3MoeConfig,
 )
+from transformers.activations import ACT2FN
 
 from bergson.collector.collector import CollectorComputer, HookCollectorBase
 from bergson.collector.gradient_collectors import GradientCollector
@@ -392,9 +393,10 @@ class ListExpert(nn.Module):
         super().__init__()
         self.up_proj = nn.Linear(size, inner, bias=False)
         self.down_proj = nn.Linear(inner, size, bias=False)
+        self.act_fn = ACT2FN["relu2"]
 
     def forward(self, x):
-        return self.down_proj(torch.relu(self.up_proj(x)) ** 2)
+        return self.down_proj(self.act_fn(self.up_proj(x)))
 
 
 class ListMoE(nn.Module):

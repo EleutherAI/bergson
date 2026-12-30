@@ -18,6 +18,15 @@ import torch
 import torch.nn as nn
 from torch import Tensor
 
+from bergson.batched_experts import (
+    EXPERT_SUMS_ATTR,
+    ExpertLayer,
+    ExpertSums,
+    computes_down_activation_up,
+    run_experts,
+    same_layout,
+)
+
 # The experts module only sees hidden states flattened to [N*S, hidden], so a
 # pre-hook on its parent records the batch size here for the forward to read.
 NUM_EXAMPLES_ATTR = "_bergson_num_examples"
@@ -83,6 +92,27 @@ def projection_names(experts: nn.Module) -> tuple[str, str]:
     return (up, "down_proj")
 
 
+def routed_pairs(
+    top_k_index: Tensor, top_k_weights: Tensor, num_tokens: int, num_experts: int
+) -> tuple[Tensor, Tensor, Tensor]:
+    """The expert, token and weight of every (token, expert) pair, sorted by expert
+    then token.
+
+    Expert-parallel layouts route padding past the last expert, which is dropped
+    here, and a token that names an expert twice gets the sum of its weights."""
+    top_k_index = top_k_index.reshape(num_tokens, -1)
+    top_k_weights = top_k_weights.reshape(num_tokens, -1)
+    token = torch.arange(num_tokens, device=top_k_index.device)
+    token = token.unsqueeze(1).expand_as(top_k_index)
+    valid = (top_k_index >= 0) & (top_k_index < num_experts)
+    key = top_k_index[valid] * num_tokens + token[valid]
+    key, order = key.sort(stable=True)
+    key, pair = torch.unique_consecutive(key, return_inverse=True)
+    weights = top_k_weights.new_zeros(key.shape[0])
+    weights = weights.index_add(0, pair, top_k_weights[valid][order])
+    return key // num_tokens, key % num_tokens, weights
+
+
 def route_experts(
     hidden_states: Tensor,
     top_k_index: Tensor,
@@ -90,6 +120,7 @@ def route_experts(
     num_examples: int,
     num_experts: int,
     run_expert: Callable[[int, Tensor, Tensor], Tensor],
+    sums: ExpertSums | None = None,
 ) -> Tensor:
     """Run each expert over the tokens routed to it and sum the weighted outputs.
 
@@ -101,6 +132,9 @@ def route_experts(
 
     An expert with no tokens still runs, or its backward hook never fires and
     the index comes up a module short.
+
+    With ``sums``, the experts run in batches that give it their rows instead of
+    calling ``run_expert``.
     """
     assert hidden_states.ndim == 2, f"Expected [N*S, hidden], got {hidden_states.shape}"
     num_tokens, hidden_dim = hidden_states.shape
@@ -109,21 +143,11 @@ def route_experts(
     ), f"{num_tokens} tokens do not divide into {num_examples} examples"
     seq_len = num_tokens // num_examples
 
-    top_k_index = top_k_index.reshape(num_tokens, -1)
-    top_k_weights = top_k_weights.reshape(num_tokens, -1)
-
-    # Every (token, expert) pair, sorted by expert then token. Expert-parallel
-    # layouts route padding past the last expert, which is dropped here, and a
-    # token that names an expert twice gets the sum of its weights.
-    token = torch.arange(num_tokens, device=top_k_index.device)
-    token = token.unsqueeze(1).expand_as(top_k_index)
-    valid = (top_k_index >= 0) & (top_k_index < num_experts)
-    key = top_k_index[valid] * num_tokens + token[valid]
-    key, order = key.sort(stable=True)
-    key, pair = torch.unique_consecutive(key, return_inverse=True)
-    weights = top_k_weights.new_zeros(key.shape[0])
-    weights = weights.index_add(0, pair, top_k_weights[valid][order])
-    expert, token = key // num_tokens, key % num_tokens
+    expert, token, weights = routed_pairs(
+        top_k_index, top_k_weights, num_tokens, num_experts
+    )
+    if sums is not None:
+        return run_experts(sums, hidden_states, expert, token, weights, num_examples)
     example, pos = token // seq_len, token % seq_len
 
     # Each pair's column in its expert's [N, width] grid: its rank among the
@@ -131,7 +155,7 @@ def route_experts(
     group = expert * num_examples + example
     group_sizes = torch.bincount(group, minlength=num_experts * num_examples)
     group_starts = group_sizes.cumsum(0) - group_sizes
-    col = torch.arange(key.shape[0], device=key.device) - group_starts[group]
+    col = torch.arange(len(token), device=token.device) - group_starts[group]
     group_sizes = group_sizes.view(num_experts, num_examples)
     counts = group_sizes.sum(1).tolist()
     widths = group_sizes.max(1).values.clamp(min=1).tolist()
@@ -189,6 +213,7 @@ def moe_forward(
         getattr(self, NUM_EXAMPLES_ATTR),
         self.num_experts,  # type: ignore[arg-type]
         run_expert,
+        getattr(self, EXPERT_SUMS_ATTR, None),
     )
 
 
@@ -218,6 +243,7 @@ def module_list_moe_forward(
         getattr(self, NUM_EXAMPLES_ATTR),
         len(experts),
         run_expert,
+        getattr(self, EXPERT_SUMS_ATTR, None),
     )
     return out.view(*hidden_states.shape[:-1], out.shape[-1])
 
@@ -344,3 +370,50 @@ def expand_moe(model: nn.Module, patterns: str) -> list[str]:
             f"e.g. 'model.layers.*.mlp.experts'."
         )
     return names
+
+
+def expert_layers(model: nn.Module) -> list[ExpertLayer]:
+    """The MoE layers of ``model`` expanded by :func:`expand_moe` whose experts can
+    run in batches. An ``nn.ModuleList`` of experts that compute anything other
+    than ``down_proj(act_fn(up_proj(x)))`` can't."""
+    layers = []
+    for name, module in model.named_modules():
+        if not hasattr(module, NUM_EXAMPLES_ATTR):
+            continue
+
+        if hasattr(module, "expert_0"):
+            ups, down = projection_names(module)
+            experts = [
+                module.get_submodule(f"expert_{i}")
+                for i in range(int(module.num_experts))  # type: ignore[arg-type]
+            ]
+            prefixes = [f"expert_{i}" for i in range(len(experts))]
+            gated = ups == "gate_up_proj"
+            activation = module._apply_gate if gated else module.act_fn
+            transposed = bool(module.is_transposed)
+        else:
+            experts = module.experts
+            assert isinstance(experts, nn.ModuleList)
+            if not (computes_down_activation_up(experts[0]) and same_layout(experts)):
+                continue
+            ups, down = "up_proj", "down_proj"
+            prefixes = [f"experts.{i}" for i in range(len(experts))]
+            activation, transposed = experts[0].act_fn, False
+
+        path = f"{name}." if name else ""
+        layers.append(
+            ExpertLayer(
+                router=module,
+                names={
+                    which: [f"{path}{prefix}.{projection}" for prefix in prefixes]
+                    for which, projection in (("up", ups), ("down", down))
+                },
+                projections={
+                    which: [expert.get_submodule(projection) for expert in experts]
+                    for which, projection in (("up", ups), ("down", down))
+                },
+                activation=activation,  # type: ignore[arg-type]
+                transposed=transposed,
+            )
+        )
+    return layers

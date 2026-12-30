@@ -106,6 +106,28 @@ class OwnerGathers:
         while self.bytes > self.max_bytes and len(self.pending) > 1:
             self._finish()
 
+    def exchange(
+        self,
+        x: Tensor,
+        send_sizes: list[int],
+        recv_sizes: list[int],
+        then: Callable[[Tensor], None],
+    ) -> None:
+        """Send ``x``'s rows, ``send_sizes[r]`` of them to each rank ``r`` in
+        order, and receive ``recv_sizes[r]`` from each. ``then`` runs on the ranks
+        that receive any, in turn with the gathers'."""
+        received = x.new_empty(sum(recv_sizes), *x.shape[1:])
+        work = dist.all_to_all_single(
+            received, x, recv_sizes, send_sizes, async_op=True
+        )
+        nbytes = x.nbytes + received.nbytes
+        self.pending.append(
+            (work, x, received if len(received) else None, then, nbytes)
+        )
+        self.bytes += nbytes
+        while self.bytes > self.max_bytes and len(self.pending) > 1:
+            self._finish()
+
     def flush(self) -> None:
         """Wait for every gather sent and run the owners' ``then``."""
         while self.pending:

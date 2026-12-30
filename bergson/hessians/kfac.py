@@ -8,6 +8,7 @@ import torch.nn as nn
 from torch import Tensor
 
 from bergson.collector.collector import HookCollectorBase
+from bergson.hessians.expert_sums import ExpertCovariances, attach_expert_sums
 from bergson.hessians.sharded_computation import (
     BackgroundSaves,
     OwnerGathers,
@@ -162,6 +163,9 @@ class CovarianceCollector(HookCollectorBase):
             )
             self._rows = max(count for (count,) in counts)
         return self
+
+    def batch_experts(self) -> set[str]:
+        return attach_expert_sums(self, ExpertCovariances)
 
     def forward_hook(self, module: nn.Module, a: Tensor) -> None:
         """Compute activation covariance: A^T @ A."""
