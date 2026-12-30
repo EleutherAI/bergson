@@ -32,7 +32,7 @@ from bergson.training.query import compute_query_gradients
 from bergson.utils.math import weighted_causal_lm_ce
 from bergson.validate import mean_query_loss, per_doc_query_losses
 
-TINY = "trl-internal-testing/tiny-Phi3ForCausalLM-3"
+TINY = "EleutherAI/tiny-Phi3ForCausalLM-3"
 
 
 def _model():

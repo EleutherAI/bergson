@@ -33,7 +33,9 @@ def _run(overwrite: bool, tmp_path) -> dict[str, bool]:
         return stub
 
     index_cfg = IndexConfig(
-        run_path=str(tmp_path / "run"), model="sshleifer/tiny-gpt2", overwrite=overwrite
+        run_path=str(tmp_path / "run"),
+        model="EleutherAI/tiny-random-gpt2",
+        overwrite=overwrite,
     )
     hessian_cfg = HessianConfig(method="ekfac", ev_correction=True)
     au_cfg = ApproxUnrollingConfig(

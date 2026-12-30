@@ -17,9 +17,9 @@ from bergson.score.token_influence import output_token_influence, query_directio
 
 from .test_score import _write_query_index
 
-MODEL = "trl-internal-testing/tiny-Phi3ForCausalLM-3"
+MODEL = "EleutherAI/tiny-Phi3ForCausalLM-3"
 # GPT-2 keeps its weights [in, out] in HF Conv1D modules.
-CONV1D_MODEL = "hf-internal-testing/tiny-random-gpt2"
+CONV1D_MODEL = "EleutherAI/tiny-random-gpt2"
 
 
 def _dataset(tmp_path: Path) -> str:

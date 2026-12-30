@@ -30,7 +30,7 @@ from bergson.utils.worker_utils import extract_peft_target_modules
 
 
 def _create_model():
-    config = AutoConfig.from_pretrained("trl-internal-testing/tiny-Phi3ForCausalLM-3")
+    config = AutoConfig.from_pretrained("EleutherAI/tiny-Phi3ForCausalLM-3")
     return AutoModelForCausalLM.from_config(config, torch_dtype=torch.float32)
 
 
@@ -209,7 +209,7 @@ def test_load_factored_gpt2_conv1d_orientation(tmp_path):
     """
     from transformers.pytorch_utils import Conv1D
 
-    model = AutoModelForCausalLM.from_pretrained("hf-internal-testing/tiny-random-gpt2")
+    model = AutoModelForCausalLM.from_pretrained("EleutherAI/tiny-random-gpt2")
     opt_state = _create_fake_factored_optimizer_state(model)
     opt_path = tmp_path / "optimizer.pt"
     torch.save(opt_state, opt_path)
@@ -445,7 +445,7 @@ def test_include_bias_false_leaves_bias_unset(tmp_path):
 
 
 def _create_peft_model() -> PeftModel:
-    config = AutoConfig.from_pretrained("trl-internal-testing/tiny-Phi3ForCausalLM-3")
+    config = AutoConfig.from_pretrained("EleutherAI/tiny-Phi3ForCausalLM-3")
     base = AutoModelForCausalLM.from_config(config, torch_dtype=torch.float32)
     model = get_peft_model(
         base,
@@ -669,7 +669,7 @@ def test_load_peft_hf_two_group_checkpoint(tmp_path):
     the old positional convention."""
     # tiny-random-gpt2's Conv1D layers have biases, so bias="lora_only" yields
     # trainable (no-decay) bias params.
-    base = AutoModelForCausalLM.from_pretrained("hf-internal-testing/tiny-random-gpt2")
+    base = AutoModelForCausalLM.from_pretrained("EleutherAI/tiny-random-gpt2")
     model = get_peft_model(
         base,
         LoraConfig(

@@ -8,7 +8,7 @@ from transformers import AutoModelForCausalLM, Mxfp4Config, PreTrainedModel
 from bergson.config import IndexConfig
 from bergson.utils.worker_utils import setup_model_and_peft
 
-MODEL = "trl-internal-testing/tiny-GptOssForCausalLM"
+MODEL = "EleutherAI/tiny-GptOssForCausalLM"
 
 
 def load(tmp_path, moe_experts=""):

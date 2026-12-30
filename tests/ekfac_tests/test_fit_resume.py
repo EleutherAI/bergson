@@ -266,7 +266,7 @@ def _resume_worker(rank, port, root, phase, results):
         world_size=WORLD_SIZE,
     )
     torch.manual_seed(42)
-    config = AutoConfig.from_pretrained("trl-internal-testing/tiny-Phi3ForCausalLM-3")
+    config = AutoConfig.from_pretrained("EleutherAI/tiny-Phi3ForCausalLM-3")
     model = AutoModelForCausalLM.from_config(config, torch_dtype=torch.float32)
     batches = [[i] for i in range(rank, len(DIST_DOCS), WORLD_SIZE)]
     fit = {"docs": DIST_DOCS, "batches": batches}
@@ -408,7 +408,7 @@ def _autocorrelation_resume_worker(rank, port, root, projection_target, results)
         world_size=WORLD_SIZE,
     )
     torch.manual_seed(42)
-    config = AutoConfig.from_pretrained("trl-internal-testing/tiny-Phi3ForCausalLM-3")
+    config = AutoConfig.from_pretrained("EleutherAI/tiny-Phi3ForCausalLM-3")
     model = AutoModelForCausalLM.from_config(config, torch_dtype=torch.float32)
     batches = [[i] for i in range(rank, len(DIST_DOCS), WORLD_SIZE)]
     fit = {"docs": DIST_DOCS, "batches": batches}

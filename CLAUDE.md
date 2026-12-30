@@ -30,6 +30,8 @@ Mark tests requiring GPUs with `@pytest.mark.skipif(not torch.cuda.is_available(
 
 Accelerate tests with `pytest -n 8 --dist loadgroup` or similar.
 
+Load tiny test models from the copies under `EleutherAI/` on the Hugging Face hub (`tiny-Phi3ForCausalLM-3`, `tiny-GptOssForCausalLM`, `tiny-GPTNeoXForCausalLM`, `tiny-LlamaForCausalLM-3.2`, `tiny-random-Lfm2ForCausalLM`, `tiny-random-gpt2`). Don't point tests at other organizations' test repositories (`trl-internal-testing`, `hf-internal-testing`, ...): they get renamed and re-uploaded with different sizes. If a test needs a new tiny model, copy it to `EleutherAI/` first.
+
 ### Environment Setup
 
 You can pull secrets from .env.

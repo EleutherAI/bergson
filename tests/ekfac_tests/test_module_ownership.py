@@ -40,7 +40,7 @@ MODELS = {
     "dense": ("EleutherAI/pythia-14m", "embed_out", ""),
     # Fused experts see their own [N, S], unlike the batch's.
     "moe": (
-        "trl-internal-testing/tiny-GptOssForCausalLM",
+        "EleutherAI/tiny-GptOssForCausalLM",
         "lm_head",
         "model.layers.*.mlp.experts",
     ),

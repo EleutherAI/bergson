@@ -9,7 +9,7 @@ from bergson.cli.commands import GnhUnroll
 from bergson.config.config_io import read_config
 from bergson.data import load_scores_loss_signed
 
-MODEL = "trl-internal-testing/tiny-Phi3ForCausalLM-3"
+MODEL = "EleutherAI/tiny-Phi3ForCausalLM-3"
 
 
 def _options(tmp_path, **query) -> dict:
