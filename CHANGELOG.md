@@ -1,6 +1,15 @@
 # CHANGELOG
 
 
+## v2.13.3 (2026-12-30)
+
+### Bug Fixes
+
+- Take the validation baseline from the mean query loss and remove ckpt_avg_k
+  ([#652](https://github.com/EleutherAI/bergson/pull/652),
+  [`d4b2ead`](https://github.com/EleutherAI/bergson/commit/d4b2ead522b63d7c123d7172d56f0fe46e3e7a6a))
+
+
 ## v2.13.2 (2026-12-30)
 
 ### Bug Fixes
