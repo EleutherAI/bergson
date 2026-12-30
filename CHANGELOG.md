@@ -1,6 +1,20 @@
 # CHANGELOG
 
 
+## v2.12.1 (2026-12-30)
+
+### Bug Fixes
+
+- Keep a zero query gradient at zero when unit normalizing at score time
+  ([#642](https://github.com/EleutherAI/bergson/pull/642),
+  [`222dfe9`](https://github.com/EleutherAI/bergson/commit/222dfe956ba77f5711a0e259e3e1f4ad30373242))
+
+### Documentation
+
+- Host memory under FSDP and ASTRA ([#597](https://github.com/EleutherAI/bergson/pull/597),
+  [`02b5cf0`](https://github.com/EleutherAI/bergson/commit/02b5cf0642cbe4a62cc6baa6cc49dd019d3633e7))
+
+
 ## v2.12.0 (2026-12-29)
 
 ### Bug Fixes
