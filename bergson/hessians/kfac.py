@@ -283,9 +283,10 @@ class CovarianceCollector(HookCollectorBase):
         holders = self.copies.get((name, kind))
         if holders is not None:
             holder = holders[self.group]
+            at_owner = holder == self.owners[name]
 
             def add_here(stacked: Tensor):
-                if holder == self.owners[name]:
+                if at_owner:
                     add_gram(covariances[name], stacked)
                 else:
                     add_gram(self.partials[(name, kind)], stacked)
@@ -309,6 +310,7 @@ class CovarianceCollector(HookCollectorBase):
             "num_positions": self.num_positions,
             "aliases": self.aliases,
             "batches": self._batches,
+            "partials": self._named_partials(),
         }
 
     def load_state_dict(self, state: dict) -> None:
@@ -320,12 +322,19 @@ class CovarianceCollector(HookCollectorBase):
         self._batches = state.get("batches", 0)
         for name in self.aliases:
             self.A_cov_dict.pop(name, None)
+            self.partials.pop((name, "A"), None)
         restore_sums("A_cov", state["A_cov"], self.A_cov_dict)
         restore_sums("S_cov", state["S_cov"], self.S_cov_dict)
+        restore_sums("partials", state.get("partials", {}), self._named_partials())
         self.num_positions = dict(state["num_positions"])
+
+    def _named_partials(self) -> dict[str, Tensor]:
+        """This rank's sums for its NUMA node, keyed by kind and module."""
+        return {f"{kind}:{name}": sums for (name, kind), sums in self.partials.items()}
 
     def _add_partials(self) -> None:
         """Add each NUMA node's sums to the owner's covariance."""
+        assert self.owners is not None
         for key, holders in sorted(self.copies.items()):
             name, kind = key
             if kind == "A" and name in self.aliases:

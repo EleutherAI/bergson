@@ -1,6 +1,7 @@
 """Covariances summed per NUMA node and added at teardown must match one
 process's."""
 
+import io
 import os
 import socket
 from pathlib import Path
@@ -21,9 +22,13 @@ from tests.ekfac_tests.test_utils import rank_batches, run_batches, small_networ
 GROUPS = [[0], [1, 2]]
 
 
-def fit(rank: int, world_size: int, port: int, root: str, numa_bytes: float):
+def fit(
+    rank: int, world_size: int, port: int, root: str, numa_bytes: float, resume: bool
+):
     """Covariances over ``world_size`` gloo ranks on the NUMA nodes in
-    ``GROUPS``, or over every rank's batches in one process."""
+    ``GROUPS``, or over every rank's batches in one process. With ``resume``,
+    the ranks stop after their first batch and a new collector goes on from
+    their saved state."""
     if world_size > 1:
         dist.init_process_group(
             "gloo",
@@ -36,13 +41,27 @@ def fit(rank: int, world_size: int, port: int, root: str, numa_bytes: float):
     else:
         batches = [b for r in range(CPU_RANKS) for b in rank_batches(r)]
     out = os.path.join(root, f"fit{world_size}")
-    collector = CovarianceCollector(
-        model=small_network(),
-        path=out,
-        dtype=torch.float64,
-        processor=GradientProcessor(include_bias=True),
-        numa_bytes=numa_bytes,
-    )
+
+    def new_collector() -> CovarianceCollector:
+        return CovarianceCollector(
+            model=small_network(),
+            path=out,
+            dtype=torch.float64,
+            processor=GradientProcessor(include_bias=True),
+            numa_bytes=numa_bytes,
+        )
+
+    collector = new_collector()
+    if resume and world_size > 1:
+        x, mask = batches[0]
+        with collector.with_batch(mask):
+            (collector.model(x) ** 2 * mask[..., None]).sum().backward()
+        saved = io.BytesIO()
+        torch.save(collector.state_dict(), saved)
+        saved.seek(0)
+        collector = new_collector()
+        collector.load_state_dict(torch.load(saved, weights_only=True))
+        batches = batches[1:]
     run_batches(collector, batches)
     if world_size > 1:
         if rank == 0:
@@ -50,15 +69,20 @@ def fit(rank: int, world_size: int, port: int, root: str, numa_bytes: float):
         dist.destroy_process_group()
 
 
-@pytest.mark.parametrize("numa_bytes", [500, float("inf")])
-def test_numa_copies_match_one_process(tmp_path: Path, monkeypatch, numa_bytes: float):
+@pytest.mark.parametrize(
+    "numa_bytes,resume", [(500, False), (float("inf"), False), (float("inf"), True)]
+)
+def test_numa_copies_match_one_process(
+    tmp_path: Path, monkeypatch, numa_bytes: float, resume: bool
+):
     # gloo can't gather CUDA tensors.
     monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "")
     with socket.socket() as s:
         s.bind(("", 0))
         port = s.getsockname()[1]
-    mp.spawn(fit, args=(1, port, str(tmp_path), numa_bytes), nprocs=1)
-    mp.spawn(fit, args=(CPU_RANKS, port, str(tmp_path), numa_bytes), nprocs=CPU_RANKS)
+    args = (port, str(tmp_path), numa_bytes, resume)
+    mp.spawn(fit, args=(1, *args), nprocs=1)
+    mp.spawn(fit, args=(CPU_RANKS, *args), nprocs=CPU_RANKS)
 
     copies = torch.load(tmp_path / f"fit{CPU_RANKS}" / "copies.pt")
     assert copies
