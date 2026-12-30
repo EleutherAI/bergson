@@ -22,9 +22,9 @@ from transformers import (
     AutoModelForCausalLM,
     AutoTokenizer,
     BitsAndBytesConfig,
-    Mxfp4Config,
     PreTrainedModel,
 )
+from transformers.utils.quantization_config import Mxfp4Config
 
 from bergson.config.config import (
     AttributionConfig,
