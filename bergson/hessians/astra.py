@@ -234,8 +234,10 @@ class Astra:
             raise ValueError(
                 "ASTRA needs inversion='damped_inverse' or 'absolute_damped_inverse'."
             )
-        if astra_cfg.device_map_auto and index_cfg.fsdp:
-            raise ValueError("ASTRA's device_map_auto can't be combined with fsdp.")
+        if astra_cfg.gpus_per_process > 1 and index_cfg.fsdp:
+            raise ValueError(
+                "ASTRA's gpus_per_process > 1 can't be combined with fsdp."
+            )
 
         self.paths = paths
         self.cfg = astra_cfg
@@ -260,12 +262,12 @@ class Astra:
         rank = dist.get_rank() if self.shared else 0
         self.owned = [n for n in self.names if self.owner[n] == rank]
 
-        # Under device_map_auto each module's factors go to its layer's GPU
+        # With several GPUs per process each module's factors go to its layer's GPU
         self.preconditioner = FactoredPreconditioner.from_path(
             paths.hessian_path,
             inversion_cfg=inversion_cfg,
             ev_correction=ev_correction,
-            device="cpu" if astra_cfg.device_map_auto else self.store_device,
+            device="cpu" if astra_cfg.gpus_per_process > 1 else self.store_device,
             compute_device=self.device if astra_cfg.factors_on_cpu else None,
             modules=self.owned,
         )
@@ -287,7 +289,7 @@ class Astra:
 
         model, _ = setup_model_and_peft(
             index_cfg,
-            device_map_auto=astra_cfg.device_map_auto,
+            device_map_auto=astra_cfg.gpus_per_process > 1,
             attn_implementation="eager",
         )
         model.eval()
@@ -300,7 +302,7 @@ class Astra:
             astra_cfg.loss_reduction,
             astra_cfg.micro_batch_size,
         )
-        if astra_cfg.device_map_auto and not astra_cfg.factors_on_cpu:
+        if astra_cfg.gpus_per_process > 1 and not astra_cfg.factors_on_cpu:
             self.preconditioner.to_devices(
                 {n: self.hvp.layers[n].weight.device for n in self.owned}
             )
@@ -640,8 +642,8 @@ def astra_worker(
     factors. Under FSDP or ``share_documents`` the ranks refine every query
     together, each taking a share of every batch's documents and holding the
     factors of a share of the modules."""
-    # Under device_map_auto a rank sees only its own GPUs, numbered from 0
-    gpu = 0 if astra_cfg.device_map_auto else local_rank
+    # A rank with several GPUs sees only its own, numbered from 0
+    gpu = 0 if astra_cfg.gpus_per_process > 1 else local_rank
     device = get_device(gpu)
     if torch.cuda.is_available():
         torch.cuda.set_device(device)

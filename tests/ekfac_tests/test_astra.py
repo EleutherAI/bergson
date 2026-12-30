@@ -22,7 +22,11 @@ from bergson.config import (
 )
 from bergson.data import create_index, load_gradients
 from bergson.hessians.astra import Astra, AstraPaths, GaussNewtonProduct
-from bergson.hessians.pipeline import _run_astra, hessian_pipeline
+from bergson.hessians.pipeline import (
+    _astra_index_cfg,
+    _run_astra,
+    hessian_pipeline,
+)
 from bergson.utils.logger import get_logger
 
 requires_multi_gpu = pytest.mark.skipif(
@@ -301,14 +305,14 @@ def solve(kfac_run):
     """Refine the queries once per solver, way of sharing the documents, factor
     placement and model placement: in this process, or on two ranks under FSDP
     or ``share_documents``; with the factors on the GPU or the CPU; with each
-    process's model on one GPU or loaded under ``device_map_auto``."""
+    ASTRA process's model on one GPU or loaded over ``gpus_per_process``."""
     index_cfg, hessian_cfg = kfac_run
     run, cache = index_cfg.run_path, {}
 
     def refine(
-        solver: str, sharing: str | None, on_cpu: bool, device_map_auto: bool = False
+        solver: str, sharing: str | None, on_cpu: bool, gpus_per_process: int = 1
     ) -> Tensor:
-        key = (solver, sharing, on_cpu, device_map_auto)
+        key = (solver, sharing, on_cpu, gpus_per_process)
         if key not in cache:
             out = f"{run}/astra_" + "_".join(str(k) for k in key)
             cfg = index_cfg
@@ -326,7 +330,7 @@ def solve(kfac_run):
                 lr=1e-4,
                 factors_on_cpu=on_cpu,
                 share_documents=sharing == "share_documents",
-                device_map_auto=device_map_auto,
+                gpus_per_process=gpus_per_process,
             )
             _run_astra(
                 cfg,
@@ -361,25 +365,45 @@ def test_astra_sharing_documents_matches_unshared(solve, solver, sharing):
 
 @requires_four_gpus
 @pytest.mark.parametrize("solver", ["sgd", "cg"])
-@pytest.mark.parametrize("sharing", [None, "share_documents"])
-def test_astra_device_map_auto_matches_one_gpu(solve, solver, sharing):
-    """With ``device_map_auto``, one process over all four GPUs or two processes
-    over two GPUs each reach the solutions of one GPU per process."""
+@pytest.mark.parametrize(
+    "sharing,gpus_per_process",
+    [(None, 4), (None, 2), ("share_documents", 2), ("fsdp", 2)],
+)
+def test_astra_gpus_per_process_matches_one_gpu(
+    solve, solver, sharing, gpus_per_process
+):
+    """ASTRA processes of several GPUs each, which split the queries or share
+    the documents, reach the solutions of one process on one GPU, also when FSDP
+    is set for the other steps."""
     refine, init = solve
-    one_gpu = refine(solver, sharing, False)
-    mapped = refine(solver, sharing, False, device_map_auto=True)
+    one_gpu = refine(solver, None, False)
+    several = refine(solver, sharing, False, gpus_per_process)
     moved = (one_gpu - init).norm()
     assert moved > 0
-    assert (mapped - one_gpu).norm() < 1e-2 * moved
+    assert (several - one_gpu).norm() < 1e-2 * moved
 
 
-def test_astra_device_map_auto_refuses_fsdp():
-    with pytest.raises(ValueError, match="device_map_auto"):
+def test_astra_gpus_per_process_sets_the_process_count(monkeypatch):
+    """With ``gpus_per_process`` above 1 the ASTRA step sizes its own process
+    count from the visible GPUs and drops FSDP."""
+    monkeypatch.setattr(torch.cuda, "device_count", lambda: 8)
+    index_cfg = IndexConfig(
+        run_path="", fsdp=True, distributed=DistributedConfig(nproc_per_node=8)
+    )
+    assert _astra_index_cfg(index_cfg, AstraConfig()) is index_cfg
+    cfg = _astra_index_cfg(index_cfg, AstraConfig(gpus_per_process=4))
+    assert (cfg.fsdp, cfg.distributed.nproc_per_node) == (False, 2)
+    with pytest.raises(ValueError, match="gpus_per_process"):
+        _astra_index_cfg(index_cfg, AstraConfig(gpus_per_process=3))
+
+
+def test_astra_gpus_per_process_refuses_fsdp():
+    with pytest.raises(ValueError, match="gpus_per_process"):
         Astra(
             AstraPaths("query", "init", "hessian", "run"),
             IndexConfig(run_path="", fsdp=True),
             InversionConfig(),
-            AstraConfig(device_map_auto=True),
+            AstraConfig(gpus_per_process=2),
             ev_correction=False,
             device="cpu",
         )

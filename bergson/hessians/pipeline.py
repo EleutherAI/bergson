@@ -11,6 +11,7 @@ import torch
 from ..build import build_query
 from ..cli.commands import Score
 from ..config.config import (
+    AstraConfig,
     HessianConfig,
     HessianPipelineConfig,
     IndexConfig,
@@ -204,6 +205,23 @@ def hessian_pipeline(
         print(f"Step timings (s): {durations} | total {total:.1f}s")
 
 
+def _astra_index_cfg(index_cfg: IndexConfig, astra_cfg: AstraConfig) -> IndexConfig:
+    """``index_cfg`` as the ASTRA step runs it. With ``astra.gpus_per_process``
+    above 1 the step runs one process per that many visible GPUs, each loading
+    the whole model, in place of ``nproc_per_node`` processes and FSDP."""
+    per_process = astra_cfg.gpus_per_process
+    if per_process == 1:
+        return index_cfg
+    visible = torch.cuda.device_count()
+    if visible < per_process or visible % per_process:
+        raise ValueError(
+            f"astra.gpus_per_process={per_process} must divide the {visible} "
+            "visible GPUs."
+        )
+    distributed = replace(index_cfg.distributed, nproc_per_node=visible // per_process)
+    return replace(index_cfg, fsdp=False, distributed=distributed)
+
+
 def _run_astra(
     index_cfg: IndexConfig,
     hessian_cfg: HessianConfig,
@@ -233,6 +251,8 @@ def _run_astra(
         run_path=str(part),
         checkpoint_path=str(checkpoints),
     )
+    astra_cfg = hessian_pipeline_cfg.astra
+    index_cfg = _astra_index_cfg(index_cfg, astra_cfg)
     launch_distributed_run(
         "astra",
         astra_worker,
@@ -240,16 +260,11 @@ def _run_astra(
             paths,
             index_cfg,
             hessian_pipeline_cfg.inversion_cfg,
-            hessian_pipeline_cfg.astra,
+            astra_cfg,
             hessian_cfg.ev_correction,
         ],
         index_cfg.distributed,
-        # Under device_map_auto each process gets an equal share of the GPUs
-        gpus_per_process=(
-            max(1, torch.cuda.device_count() // index_cfg.distributed.nproc_per_node)
-            if hessian_pipeline_cfg.astra.device_map_auto
-            else 1
-        ),
+        gpus_per_process=astra_cfg.gpus_per_process,
     )
     promote_step(out_path)
     if checkpoints.is_dir():
