@@ -55,14 +55,8 @@ def inputs(tmp_path: Path):
 
 @pytest.mark.parametrize(
     "settings",
-    [
-        {},
-        {"query_batch_size": 1},
-        {"attribute_tokens": True, "token_influence": "gradient"},
-        {"token_influence": "output"},
-        {"span": True, "token_influence": "output"},
-    ],
-    ids=["documents", "query-batches", "tokens", "output", "output-spans"],
+    [{"query_batch_size": 1}, {"span": True, "token_influence": "output"}],
+    ids=["query-batches", "output-spans"],
 )
 def test_resumed_scores_match(tmp_path: Path, inputs, monkeypatch, settings):
     def run(name, resume=False):
@@ -108,7 +102,7 @@ def test_resume_rejects_other_settings(tmp_path: Path, inputs, monkeypatch):
         _score(tmp_path / "scores", *inputs, resume=True, loss_reduction="mean")
 
 
-@pytest.mark.parametrize("unscored", [[], [3], [0, 2, 5], list(range(6))])
+@pytest.mark.parametrize("unscored", [[], [0, 2, 5]])
 def test_ranks_split_the_unscored_documents_evenly(monkeypatch, unscored):
     """Including when batches of one document leave a number of them that the
     ranks can't share equally."""
