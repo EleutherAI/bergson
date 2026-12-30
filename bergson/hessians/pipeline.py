@@ -6,7 +6,9 @@ from copy import deepcopy
 from dataclasses import replace
 from pathlib import Path
 
+import numpy as np
 import torch
+from safetensors import safe_open
 
 from ..build import build_query
 from ..cli.commands import Score
@@ -26,7 +28,7 @@ from ..score.score import score_dataset
 from ..utils.step_state import partial_path, prepare_step, promote_step
 from ..utils.worker_utils import validate_run_path
 from .apply_hessian import EkfacConfig, apply_worker
-from .astra import AstraPaths, astra_worker
+from .astra import AstraPaths, astra_worker, save_adam_preconditioner
 from .hessian_approximations import approximate_hessians
 
 
@@ -228,25 +230,42 @@ def _astra_index_cfg(index_cfg: IndexConfig, astra_cfg: AstraConfig) -> IndexCon
 def run_astra(
     index_cfg: IndexConfig,
     query_path: str,
-    init_path: str,
+    init_path: str | None,
     out_path: str,
     hessian_path: str,
     inversion_cfg: InversionConfig,
     astra_cfg: AstraConfig,
     ev_correction: bool,
+    adam_preconditioner_path: str | None = None,
 ):
-    """Refine the solutions in ``init_path`` and write them to ``out_path``."""
+    """Refine the solutions in ``init_path`` and write them to ``out_path``.
+
+    With ``adam_preconditioner_path`` (see :class:`AstraPaths`), or one built
+    here from ``astra_cfg.adam_optimizer_state``, the damping comes from it
+    instead of ``inversion_cfg`` and ``init_path`` is unused."""
     if index_cfg.distributed.nnode > 1:
         raise ValueError("ASTRA runs on a single node.")
     if index_cfg.projection_dim > 0:
         raise ValueError("ASTRA needs projection_dim=0.")
 
-    init = load_gradients(init_path)
-    with open(f"{init_path}/info.json") as f:
-        grad_sizes = json.load(f)["grad_sizes"]
+    built_path = f"{out_path}.adam_preconditioner.safetensors"
+    if astra_cfg.adam_optimizer_state and not adam_preconditioner_path:
+        save_adam_preconditioner(index_cfg, astra_cfg, hessian_path, built_path)
+        adam_preconditioner_path = built_path
+
+    if adam_preconditioner_path:
+        init_path, dtype = None, np.dtype(np.float32)
+        with safe_open(adam_preconditioner_path, framework="pt") as f:
+            shapes = {n: f.get_slice(n).get_shape() for n in f.keys()}
+        grad_sizes = {n: o * i for n, (o, i) in shapes.items()}
+    else:
+        assert init_path is not None
+        dtype = load_gradients(init_path).dtype
+        with open(f"{init_path}/info.json") as f:
+            grad_sizes = json.load(f)["grad_sizes"]
     part = partial_path(out_path)
-    create_index(part, init.shape[0], grad_sizes, init.dtype)
-    shutil.copy(f"{init_path}/processor_config.yaml", part)
+    create_index(part, load_gradients(query_path).shape[0], grad_sizes, dtype)
+    shutil.copy(f"{init_path or query_path}/processor_config.yaml", part)
 
     checkpoints = Path(f"{out_path}.checkpoints")
     paths = AstraPaths(
@@ -255,6 +274,7 @@ def run_astra(
         hessian_path=hessian_path,
         run_path=str(part),
         checkpoint_path=str(checkpoints),
+        adam_preconditioner_path=adam_preconditioner_path,
     )
     index_cfg = _astra_index_cfg(index_cfg, astra_cfg)
     launch_distributed_run(
@@ -267,3 +287,5 @@ def run_astra(
     promote_step(out_path)
     if checkpoints.is_dir():
         shutil.rmtree(checkpoints)
+    if adam_preconditioner_path == built_path:
+        Path(built_path).unlink()

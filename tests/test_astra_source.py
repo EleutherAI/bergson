@@ -86,8 +86,8 @@ def test_average_checkpoints_with_their_own_model_code(tmp_path):
     assert type(averaged).__name__ == "CustomLM"
 
 
-def test_astra_source_rejects_the_adam_variant(tmp_path):
-    with pytest.raises(ValueError, match="SGD variant"):
+def test_astra_source_rejects_a_single_optimizer_state(tmp_path):
+    with pytest.raises(ValueError, match="use_adam_preconditioner"):
         approx_unrolling_pipeline(
             IndexConfig(run_path=str(tmp_path / "run"), model=TOKENIZER),
             HessianConfig(method="kfac", ev_correction=True),
@@ -96,17 +96,38 @@ def test_astra_source_rejects_the_adam_variant(tmp_path):
                 segments=1,
                 lr_list=[0.05],
                 step_size_list=[10],
-                use_adam_preconditioner=True,
-                astra=AstraConfig(num_steps=1),
+                astra=AstraConfig(
+                    num_steps=1, adam_optimizer_state="state", adam_lr_times_steps=0.5
+                ),
             ),
         )
 
 
-def test_astra_source_solves_the_damped_segment_hessians(tmp_path, monkeypatch):
-    """Each segment's query solves ``(G + 1 / (lr K)) x = q`` with ``G`` the
-    Gauss-Newton Hessian at the mean of the segment's checkpoint weights. A
+def _save_second_moments(path: str, seed: int, beta2=0.99, eps=1e-3, step=20):
+    """Write an ``optimizer.pt`` with random second moments beside the
+    checkpoint and return each weight's bias-corrected ones, by name."""
+    model = AutoModelForCausalLM.from_pretrained(path)
+    gen = torch.Generator().manual_seed(seed)
+    state, v_hat = {}, {}
+    for i, (name, p) in enumerate(model.named_parameters()):
+        v = 0.01 * torch.rand(p.shape, generator=gen) ** 4
+        state[i] = {"exp_avg_sq": v, "step": step}
+        v_hat[name] = v.double() / (1 - beta2**step)
+    group = {"params": list(state), "betas": (0.9, beta2), "eps": eps}
+    torch.save({"state": state, "param_groups": [group]}, f"{path}/optimizer.pt")
+    return v_hat
+
+
+@pytest.mark.parametrize("adam", [False, True])
+def test_astra_source_solves_the_damped_segment_hessians(tmp_path, monkeypatch, adam):
+    """Each segment's query solves ``(G + D) x = q`` with ``G`` the Gauss-Newton
+    Hessian at the mean of the segment's checkpoint weights. ``D`` is
+    ``1 / (lr K)`` for SGD and ``M / (lr K) + weight_decay * M`` for Adam, with
+    ``M = sqrt(v_hat) + eps`` from the segment's mean second moments. A
     restarted run solves only the segments without a solution."""
     paths = _checkpoints(tmp_path, [0, 1, 2, 3])
+    eps, weight_decay = 1e-3, 0.7
+    v_hats = [_save_second_moments(p, i, eps=eps) for i, p in enumerate(paths)]
     ids = torch.randint(16, (6, 8), generator=torch.Generator().manual_seed(0))
     data = Dataset.from_dict({"input_ids": ids.tolist()})
     data.save_to_disk(str(tmp_path / "data"))
@@ -128,12 +149,28 @@ def test_astra_source_solves_the_damped_segment_hessians(tmp_path, monkeypatch):
         lr_list=lrs,
         step_size_list=steps,
         momentum=0.0,
+        use_adam_preconditioner=adam,
         query=QuerySetConfig(
             dataset=str(tmp_path / "data"), split="train[:2]", aggregation="none"
         ),
         # Full-batch CG reaches the exact solution
-        astra=AstraConfig(num_steps=100, solver="cg", batch_size=len(data)),
+        astra=AstraConfig(
+            num_steps=100,
+            solver="cg",
+            batch_size=len(data),
+            lr=0.1,
+            adam_weight_decay=weight_decay,
+            adam_loss_scale=3.0,
+        ),
     )
+    refined, step_sizes = [], []
+
+    def record(index_cfg, query_path, init_path, out_path, *args, **kwargs):
+        refined.append(out_path)
+        step_sizes.append(args[2].lr)
+        run_astra(index_cfg, query_path, init_path, out_path, *args, **kwargs)
+
+    monkeypatch.setattr(approx_unrolling_math, "run_astra", record)
     approx_unrolling_pipeline(index_cfg, hessian_cfg, unrolling_cfg)
     assert (run / "scores").exists()
 
@@ -165,20 +202,23 @@ def test_astra_source_solves_the_damped_segment_hessians(tmp_path, monkeypatch):
             ]
         )
         q = torch.from_numpy(load_gradients(queries[l]).copy()).double()
-        damping = 1 / (lrs[l] * steps[l])
-        expected = torch.linalg.solve(h + damping * torch.eye(dim), q.T).T
+        damping = torch.full((dim,), 1 / (lrs[l] * steps[l])).double()
+        if adam:
+            # GPT-2's Conv1D weights are the transpose of the [O, I] gradients
+            m = [
+                ((v_hats[2 * l][k] + v_hats[2 * l + 1][k]) / 2).sqrt().T + eps
+                for k in (f"transformer.{n}.weight" for n in names)
+            ]
+            scale = 3.0 * (1 / (lrs[l] * steps[l]) + weight_decay)
+            damping = scale * torch.cat([v.flatten() for v in m])
+        assert step_sizes[l] == pytest.approx(0.1 * damping.mean().item(), rel=1e-5)
+        expected = torch.linalg.solve(h + damping.diag(), q.T).T
 
         solved = load_gradients(run / f"segment_{l}" / "query_grad_segment")
         actual = torch.from_numpy(solved.copy()).double()
         assert (actual - expected).norm() / expected.norm() < 1e-3
 
-    refined = []
-
-    def record(index_cfg, query_path, init_path, out_path, *args, **kwargs):
-        refined.append(out_path)
-        run_astra(index_cfg, query_path, init_path, out_path, *args, **kwargs)
-
-    monkeypatch.setattr(approx_unrolling_math, "run_astra", record)
+    refined.clear()
     unsolved = run / "segment_1" / "query_grad_segment"
     before = load_gradients(unsolved).copy()
     shutil.rmtree(unsolved)

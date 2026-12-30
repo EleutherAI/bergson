@@ -19,7 +19,8 @@ query_grad_0.. query_grad_{L-1} and save at
    ``<run>/segment_{l}/query_grad/`` (query_grad_{L-1} is just the top-level query).
 7. Phase 2: Apply per-segment F_segment on query_grad_l to build query_grad_segment at
    ``<run>/segment_{l}/query_grad_segment/``, or with ``approx_unrolling_cfg.astra``
-   solve ``(G_l + 1 / (lr K)_l)^-1 query_grad_l`` with ASTRA (ASTRA-SOURCE).
+   solve ``(G_l + 1 / (lr K)_l)^-1 query_grad_l`` with ASTRA (ASTRA-SOURCE), or
+   ``(G_l + M_l / (lr K)_l)^-1 query_grad_l`` for Adam's ``M_l = sqrt(v_hat) + eps``.
 8. Phase 3: per-segment scores at ``<run>/segment_{l}/scores/``, summed
    into ``<run>/scores/``.
 """
@@ -111,8 +112,11 @@ def approx_unrolling_pipeline(
 
     astra_cfg = approx_unrolling_cfg.astra
     if astra_cfg.num_steps > 0:
-        if approx_unrolling_cfg.use_adam_preconditioner:
-            raise ValueError("ASTRA-SOURCE supports the SGD variant only.")
+        if astra_cfg.adam_optimizer_state:
+            raise ValueError(
+                "ASTRA-SOURCE reads each checkpoint's optimizer state; set "
+                "use_adam_preconditioner instead of astra.adam_optimizer_state."
+            )
         if index_cfg.distributed.nnode > 1:
             raise ValueError("ASTRA runs on a single node.")
 
@@ -284,6 +288,7 @@ def approx_unrolling_pipeline(
             query_grad_paths=query_grad_paths,
             segment_checkpoints=segment_checkpoints,
             astra_cfg=astra_cfg,
+            preconditioner_paths=[str(p) for p in preconditioner_paths] or None,
         )
     else:
         query_grad_segment_paths = walk_query_phase2(

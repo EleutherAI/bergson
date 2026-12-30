@@ -129,6 +129,15 @@ def resolve(cfg: ApproxUnrollingConfig) -> ApproxUnrollingConfig:
         cfg.momentum = derive_momentum(training_cfg)
         filled.append(f"momentum={cfg.momentum}")
 
+    if (
+        training_cfg.optimizer == "adamw"
+        and cfg.use_adam_preconditioner
+        and cfg.astra.num_steps > 0
+        and cfg.astra.adam_weight_decay is None
+    ):
+        cfg.astra.adam_weight_decay = training_cfg.weight_decay
+        filled.append(f"astra.adam_weight_decay={training_cfg.weight_decay}")
+
     if filled:
         logger.info("Filled from run %s: %s", trainer_run, ", ".join(filled))
 

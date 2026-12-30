@@ -8,6 +8,7 @@ from typing import Callable
 
 import numpy as np
 import torch
+from safetensors.torch import load_file
 from torch import Tensor
 from transformers import AutoModelForCausalLM
 
@@ -314,6 +315,13 @@ def average_checkpoints(
     promote_step(out_path)
 
 
+def _mean_inverse(preconditioner_path: str) -> float:
+    """The mean of ``1 / P`` over every module's weights."""
+    grids = load_file(preconditioner_path).values()
+    total = sum(p.double().reciprocal().sum().item() for p in grids)
+    return total / sum(p.numel() for p in grids)
+
+
 def walk_query_phase2_astra(
     index_cfg: IndexConfig,
     method: str,
@@ -321,11 +329,18 @@ def walk_query_phase2_astra(
     query_grad_paths: list[Path],
     segment_checkpoints: list[list[str]],
     astra_cfg: AstraConfig,
+    preconditioner_paths: list[str] | None = None,
 ) -> list[Path]:
     """Phase 2 of ASTRA-SOURCE: solve ``(G_l + 1 / (lr K)_l) x = query_grad_l``
     with ASTRA, ``G_l`` the Gauss-Newton Hessian at the mean of segment ``l``'s
     checkpoint weights, starting from the segment's damped EKFAC inverse. The
     step size is ``astra_cfg.lr / (lr K)_l``.
+
+    ``preconditioner_paths``, each segment's ``P = 1 / (sqrt(v_hat) + eps)``,
+    selects the Adam variant. In the coordinates ``P^-1/2 x`` that SOURCE
+    unrolls Adam in (Bae et al. 2024, App. C) the same substitution gives the
+    damping ``P^-1 / (lr K)_l``, to which AdamW's weight decay ``wd`` adds
+    ``wd P^-1``. The step size is ``astra_cfg.lr`` times the mean damping.
 
     Outputs that already exist are reused unless ``index_cfg.overwrite`` is set."""
     base = Path(index_cfg.run_path)
@@ -340,13 +355,21 @@ def walk_query_phase2_astra(
             continue
 
         hessian_path = segment_dir / method
-        damping = 1.0 / lr_times_steps_per_segment[l]
+        segment_astra_cfg = astra_cfg
+        adam_path = preconditioner_paths[l] if preconditioner_paths else None
+        if adam_path:
+            segment_astra_cfg = replace(
+                astra_cfg, adam_lr_times_steps=lr_times_steps_per_segment[l]
+            )
+            damping = segment_astra_cfg.adam_damping_scale() * _mean_inverse(adam_path)
+        else:
+            damping = 1.0 / lr_times_steps_per_segment[l]
         inversion_cfg = InversionConfig(
             inversion="absolute_damped_inverse", damping_factor=damping
         )
 
         init_path = segment_dir / "query_grad_segment_init"
-        if prepare_step(init_path, resume=resume):
+        if not adam_path and prepare_step(init_path, resume=resume):
             launch_distributed_run(
                 "apply_hessian",
                 apply_worker,
@@ -374,12 +397,13 @@ def walk_query_phase2_astra(
         run_astra(
             astra_index_cfg,
             str(query_grad_paths[l]),
-            str(init_path),
+            None if adam_path else str(init_path),
             str(dst),
             str(hessian_path),
             inversion_cfg,
-            replace(astra_cfg, lr=astra_cfg.lr * damping),
+            replace(segment_astra_cfg, lr=astra_cfg.lr * damping),
             ev_correction=True,
+            adam_preconditioner_path=adam_path,
         )
 
     return query_grad_segment_paths
