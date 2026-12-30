@@ -22,6 +22,10 @@ from bergson.utils.utils import start_gradient
 # experts run by run_experts.
 EXPERT_SUMS_ATTR = "_bergson_expert_sums"
 
+# Set on the module that routes an MoE layer's tokens to the dtype its experts are
+# multiplied in, when their weights may be stored in a narrower one.
+EXPERT_DTYPE_ATTR = "_bergson_expert_dtype"
+
 MAX_ELEMENTS = 1 << 27
 """Largest tensor to form for a group of experts, unless one expert's is larger."""
 
@@ -69,6 +73,15 @@ class ExpertLayer:
     transposed: bool
     """Whether the weights are [in, out]."""
 
+    dtype: torch.dtype
+    """The dtype the weights are multiplied in."""
+
+    def parameters(self) -> list[nn.Parameter]:
+        """The parameters that hold the experts' weights and biases."""
+        experts = getattr(self.router, "experts", None)
+        module = experts if isinstance(experts, nn.ModuleList) else self.router
+        return list(module.parameters())
+
     def features(self, which: str) -> tuple[int, int]:
         """The input and output widths of the "up" or "down" projections."""
         weight = self.projections[which][0].weight
@@ -86,8 +99,9 @@ class ExpertLayer:
         )
 
     def weights(self, which: str, experts: list[int]) -> Tensor:
-        """The projections' weights, [experts, in, out]."""
+        """The projections' weights in ``dtype``, [experts, in, out]."""
         stacked = torch.stack([self.projections[which][e].weight for e in experts])
+        stacked = stacked.to(self.dtype)
         return stacked if self.transposed else stacked.mT
 
     def project(

@@ -20,6 +20,13 @@ from transformers.core_model_loading import (
 
 INDEX_NAME = "model.safetensors.index.json"
 
+SAFETENSORS_DTYPES = {
+    "BF16": torch.bfloat16,
+    "F16": torch.float16,
+    "F32": torch.float32,
+    "F64": torch.float64,
+}
+
 
 def chunk_bounds(n: int, world: int, rank: int) -> tuple[int, int]:
     """Bounds of ``rank``'s piece of dim 0 under ``Shard(0)`` (``torch.chunk``)."""
@@ -179,6 +186,17 @@ class ShardReader:
 
         sliced = self._handle(filename).get_slice(key)[lo:hi]  # type: ignore[attr-defined]
         return sliced.to(param.dtype).contiguous()
+
+    def stored_dtype(self, path: str) -> torch.dtype | None:
+        """The dtype the checkpoint holds ``path`` in, or None if it has no such
+        tensor or stores the parts of ``path`` in several dtypes."""
+        key = checkpoint_key(path)
+        dtypes = {
+            self._handle(self.weight_map[source]).get_slice(source).get_dtype()  # type: ignore[attr-defined]
+            for source in self.sources.get(key, [key])
+            if source in self.weight_map
+        }
+        return SAFETENSORS_DTYPES.get(dtypes.pop()) if len(dtypes) == 1 else None
 
     def _tensor(self, key: str) -> torch.Tensor:
         return self._handle(self.weight_map[key]).get_tensor(key)  # type: ignore[attr-defined]
