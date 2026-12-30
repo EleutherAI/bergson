@@ -558,31 +558,24 @@ def _module_count(
 
 def eigendecompose_owned(
     covariances: dict[str, Tensor],
-    shapes: dict[str, tuple[int, ...]],
-    owners: dict[str, int] | None,
     total_processed: int | Tensor,
-    output_path: str,
     dtype: torch.dtype,
     num_positions: dict[str, int] | None = None,
-    saves: BackgroundSaves | None = None,
 ) -> tuple[dict[str, Tensor], dict[str, Tensor]]:
-    """Eigendecompose the covariances this rank owns, in full, from memory.
-
-    ``owners`` maps every module in ``shapes`` to its rank, or is ``None`` in a
-    single process. Saves this rank's row shard of every module's eigenvectors
-    to ``output_path`` in ``dtype``, the layout :func:`compute_eigendecomposition`
-    writes, on ``saves``' thread when given.
+    """Eigendecompose the covariances this rank owns, in full, from memory. No
+    rank waits for another, so do this for the activations and the gradients
+    before :func:`save_eigenvectors`: a rank can own mostly modules whose large
+    side is the same one.
 
     Each covariance is divided by its module's entry in ``num_positions``, the
     positions it summed, when given, else by ``total_processed``. The two differ
     for an MoE expert, which only sums the positions routed to it.
 
-    Returns the eigenvectors of the modules this rank owns, in full, on this
-    rank's device, and this rank's row shard of every module's eigenvalues on
-    the CPU. Empties ``covariances`` as it goes, so each covariance is freed once
-    its eigenvectors exist.
+    Returns the eigenvectors and eigenvalues of those modules in ``dtype``, on
+    this rank's device. Empties ``covariances`` as it goes, so each covariance is
+    freed once its eigenvectors exist.
     """
-    rank = dist.get_rank() if owners is not None else 0
+    rank = dist.get_rank() if dist.is_initialized() else 0
     device = get_device(rank)
     total_processed = torch.as_tensor(total_processed, device=device)
 
@@ -598,7 +591,28 @@ def eigendecompose_owned(
         values, vectors = _eigh(key, covariances.pop(key), count, dtype)
         eigenvectors[key] = vectors
         eigenvalues[key] = values
+    return eigenvectors, eigenvalues
 
+
+def save_eigenvectors(
+    eigenvectors: dict[str, Tensor],
+    eigenvalues: dict[str, Tensor],
+    shapes: dict[str, tuple[int, ...]],
+    owners: dict[str, int] | None,
+    output_path: str,
+    dtype: torch.dtype,
+    saves: BackgroundSaves | None = None,
+) -> dict[str, Tensor]:
+    """Save this rank's row shard of every module's eigenvectors to ``output_path``
+    in ``dtype``, the layout :func:`compute_eigendecomposition` writes, on
+    ``saves``' thread when given.
+
+    ``eigenvectors`` and ``eigenvalues`` are those :func:`eigendecompose_owned`
+    returned. ``owners`` maps every module in ``shapes`` to its rank, or is ``None``
+    in a single process. Returns this rank's row shard of every module's
+    eigenvalues on the CPU."""
+    rank = dist.get_rank() if owners is not None else 0
+    device = get_device(rank)
     shards = eigenvectors
     value_shards = {key: values.cpu() for key, values in eigenvalues.items()}
     if owners is not None:
@@ -614,7 +628,7 @@ def eigendecompose_owned(
     os.makedirs(output_path, exist_ok=True)
     save_shards(shards, os.path.join(output_path, f"shard_{rank}.safetensors"), saves)
     get_logger().info(f"Saved eigenvectors to {output_path}")
-    return eigenvectors, value_shards
+    return value_shards
 
 
 def compute_eigendecomposition(
