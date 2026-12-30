@@ -8,21 +8,22 @@ from safetensors.torch import save_file
 from torch import Tensor
 
 from bergson.collector.collector import HookCollectorBase
-from bergson.hessians.sharded_computation import ShardedMul
+from bergson.hessians.sharded_computation import ShardedMul, restore_sums
 from bergson.utils.utils import assert_type
 
 
 @dataclass(kw_only=True)
 class ShampooCollector(HookCollectorBase):
     """
-    Collects activation and gradient covariances for TKFAC.
+    Collects activation and gradient covariances for Shampoo.
 
     Computes:
-        A_shampoo = sum over batches of Grad @ Grad.T  for activations
-        S_shampoo = sum over batches of Grad.T @ Grad for gradients * trace(A_cov)
+        A_shampoo = sum over batches of (Grad.T @ Grad) / trace  for activations
+        S_shampoo = sum over batches of (Grad @ Grad.T)  for gradients
 
-
-    where X is input activations [N*S, I] and G is output gradients [N*S, O].
+    where Grad = G.T @ X is the batch gradient [O, I], X is input activations
+    [N*S, I], G is output gradients [N*S, O], and trace is the trace of the
+    summed activation factor.
     """
 
     dtype: torch.dtype
@@ -42,7 +43,7 @@ class ShampooCollector(HookCollectorBase):
         )
 
     def forward_hook(self, module: nn.Module, a: Tensor) -> None:
-        """Compute activation covariance: A^T @ A."""
+        """Store the input activations for the backward hook."""
 
         mask = self.collection_mask(module)
         assert mask is not None, "Collection mask not set for forward hook."
@@ -60,7 +61,7 @@ class ShampooCollector(HookCollectorBase):
         module._inputs = a_bi
 
     def backward_hook(self, module: nn.Module, g: Tensor) -> None:
-        """Compute gradient covariance: G^T @ G."""
+        """Accumulate gradient and activation covariances, A.T @ A and G.T @ G."""
         name = assert_type(str, module._name)
         S_shampoo_po = self.S_shampoo_dict[name]
         A_shampoo_ki = self.A_shampoo_dict[name]
@@ -94,6 +95,15 @@ class ShampooCollector(HookCollectorBase):
         # Accumulate
         S_shampoo_po.add_(update_slice_po)
         A_shampoo_ki.add_(update_slice_ki)
+
+    def state_dict(self) -> dict:
+        """The running sums this rank holds, so an interrupted fit can resume."""
+        return {"A_shampoo": self.A_shampoo_dict, "S_shampoo": self.S_shampoo_dict}
+
+    def load_state_dict(self, state: dict) -> None:
+        """Restore sums saved by :meth:`state_dict`."""
+        restore_sums("A_shampoo", state["A_shampoo"], self.A_shampoo_dict)
+        restore_sums("S_shampoo", state["S_shampoo"], self.S_shampoo_dict)
 
     def process_batch(self, indices: list[int], **kwargs) -> None:
         """No per-batch processing needed for covariance collection."""

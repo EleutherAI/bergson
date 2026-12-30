@@ -131,7 +131,7 @@ def get_gradient_dtype(model) -> torch.dtype:
     if len(dtypes) == 1:
         return dtypes.pop()
     else:
-        dtypes_by_priority = sorted(dtypes, key=lambda x: dtypes_by_priority[x])
+        dtypes_by_priority = sorted(dtypes, key=lambda x: DTYPE_BY_PRIORITY[x])
         print(
             f"Multiple gradient dtypes found: {dtypes}. Using {dtypes_by_priority[0]}."
         )

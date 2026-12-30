@@ -13,6 +13,7 @@ import hashlib
 import json
 import os
 import random
+import shutil
 from pathlib import Path
 from typing import Callable
 
@@ -20,10 +21,11 @@ import numpy as np
 import torch
 import torch.distributed as dist
 import torch.nn.functional as F
+from datasets import Dataset
 from peft import PeftModel
 from scipy.stats import pearsonr, spearmanr
 from tqdm import tqdm
-from transformers import AutoModelForCausalLM, AutoTokenizer
+from transformers import AutoModelForCausalLM, AutoTokenizer, PreTrainedModel
 from transformers.utils.logging import (
     disable_progress_bar as hf_disable_pbar,
 )
@@ -40,17 +42,104 @@ from .config.validation import (
     WeightStepConfig,
 )
 from .data import load_scores_loss_signed, pad_and_tensor
-from .magic.data_stream import (
+from .distributed import launch_distributed_run
+from .training.data_stream import (
     DataStream,
     Padding,
     mask_padded_rows,
     pad_dataset_to_batch_size,
 )
-from .magic.grad_accum import loss_denom, split_batch
-from .magic.trainer import TrainerState, prepare_trainer
+from .training.fsdp import full_state_dict
+from .training.grad_accum import loss_denom, split_batch
+from .training.query import (
+    build_contrast_stream,
+    build_query_stream,
+    compute_contrasted_query_gradients,
+)
+from .training.run import (
+    build_train_stream,
+    init_worker,
+    load_train_dataset,
+    main_node_first,
+    prepare_run_path,
+    prepare_trained_state,
+    save_model,
+)
+from .training.trainer import TrainerState, prepare_trainer
 from .utils.csv_writer import CSVWriter
 from .utils.utils import get_device, simple_parse_kwargs_string
 from .utils.worker_utils import apply_logit_scale, setup_data_pipeline
+
+
+def _retrain_dir(run_cfg, name: str) -> str:
+    return os.path.join(run_cfg.run_path, "retrain_checkpoints", name)
+
+
+def run_retrain(trainer, state, stream, run_cfg, name: str):
+    """Run one leave-k-out retrain, checkpointing on the run's ``save_mode``."""
+    step_kwargs = dict(
+        fsdp=run_cfg.fsdp,
+        max_grad_norm=run_cfg.max_grad_norm,
+        grad_accum_steps=run_cfg.grad_accum_steps,
+    )
+    if run_cfg.save_mode == "final":
+        for x in stream:
+            state = trainer.step(state, x, inplace=True, **step_kwargs)
+        return state
+    return trainer.train(
+        state,
+        stream,
+        inplace=True,
+        save_dir=_retrain_dir(run_cfg, name),
+        save_mode=run_cfg.save_mode,
+        save_interval=run_cfg.save_interval,
+        resume=run_cfg.resume,
+        keep_last=1,
+        **step_kwargs,
+    )
+
+
+def drop_retrain_checkpoints(run_cfg, name: str) -> None:
+    """Delete a finished retrain's checkpoints."""
+    if run_cfg.save_mode == "final":
+        return
+    if dist.is_initialized():
+        dist.barrier()
+    if not dist.is_initialized() or dist.get_rank() == 0:
+        shutil.rmtree(_retrain_dir(run_cfg, name), ignore_errors=True)
+
+
+def scores_are_per_token(score_path: str) -> bool:
+    """Whether a store's scores load as a ``[docs, seq_len]`` token grid, as
+    per-token and span stores do."""
+    info_path = os.path.join(score_path, "info.json")
+    if not os.path.isfile(info_path):
+        return False
+    with open(info_path) as f:
+        info = json.load(f)
+    return bool(info.get("attribute_tokens") or info.get("attribute_spans"))
+
+
+def save_baseline_model(
+    run_cfg: ValidationConfig,
+    fwd_state: TrainerState,
+    model: PreTrainedModel | PeftModel,
+    global_rank: int,
+) -> None:
+    """Save the trained model to ``retrained/base`` when ``save_models`` is set.
+
+    It is the query baseline that ``evaluate_retrained`` reads for the
+    leave-k-out family. A sliced run leaves it to the process that starts at 0.
+    """
+    trails_slice = isinstance(run_cfg.method, LDSConfig) and run_cfg.method.start != 0
+    if run_cfg.save_models and not trails_slice:
+        save_model(
+            run_cfg,
+            fwd_state,
+            model,
+            os.path.join(run_cfg.run_path, "retrained", "base"),
+            global_rank,
+        )
 
 
 def bank_loss_cache_key(
@@ -189,27 +278,6 @@ def mean_query_loss(
         dist.all_reduce(total)
         dist.all_reduce(tokens)
     return total / tokens
-
-
-def build_contrast_stream(
-    run_cfg: ValidationConfig, device: torch.device | str, rank: int
-) -> DataStream | None:
-    """The ``query.contrast`` stream, padded like the query stream, or None."""
-    if run_cfg.query.contrast is None:
-        return None
-    ds, n = setup_data_pipeline(run_cfg, run_cfg.query.contrast)
-    ds, n, padding = pad_dataset_to_batch_size(
-        ds, run_cfg.batch_size, n, "Contrast", rank
-    )
-    stream = DataStream(
-        ds,
-        run_cfg.batch_size,
-        device=device,
-        input_key=run_cfg.query.contrast.prompt_column,
-        weight_shape=(n,),
-    )
-    padding.zero_weights(stream.weights.data)
-    return stream
 
 
 def report_multi_query_validation(
@@ -515,7 +583,7 @@ def tail_filter_retrain(
         )
         return loss.reshape(1).cpu()
 
-    def retrain_and_eval(removed: torch.Tensor) -> torch.Tensor:
+    def retrain_and_eval(removed: torch.Tensor, name: str) -> torch.Tensor:
         """Query losses after retraining with ``removed`` down-weighted."""
         trainer, fwd_state, model = prepare_trainer(run_cfg, rank, schedule)
         fwd_state.detach_()
@@ -524,15 +592,7 @@ def tail_filter_retrain(
         padding.zero_weights(stream.weights.data)
         stream.weights.view(-1)[removed] = run_cfg.subset_weight
 
-        for x in stream:
-            fwd_state = trainer.step(
-                fwd_state,
-                x,
-                inplace=True,
-                fsdp=run_cfg.fsdp,
-                max_grad_norm=run_cfg.max_grad_norm,
-                grad_accum_steps=run_cfg.grad_accum_steps,
-            )
+        fwd_state = run_retrain(trainer, fwd_state, stream, run_cfg, name)
 
         with fwd_state.activate(model):
             return eval_losses(model)
@@ -577,7 +637,7 @@ def tail_filter_retrain(
         removed = _select_filter_slice(
             flat_scores, valid_indices, q, num_filtered, method.name
         )
-        losses = retrain_and_eval(removed)
+        losses = retrain_and_eval(removed, f"query_{q}")
 
         base_loss = baseline_vec[q].item()
         filtered_loss = losses[q].item()
@@ -585,6 +645,7 @@ def tail_filter_retrain(
         filter_csv.writerow(
             q, len(removed), base_loss, filtered_loss, filter_changes[q].item()
         )
+        drop_retrain_checkpoints(run_cfg, f"query_{q}")
         if global_rank == 0:
             pbar.set_postfix(
                 {"mean_loss_change": filter_changes[: q + 1].mean().item()}
@@ -624,10 +685,14 @@ def tail_filter_retrain(
         random_baseline = baseline_vec
         random_losses = torch.stack(
             [
-                retrain_and_eval(x)
-                for x in tqdm(subsets, desc="random", disable=global_rank != 0)
+                retrain_and_eval(x, f"random_{j}")
+                for j, x in enumerate(
+                    tqdm(subsets, desc="random", disable=global_rank != 0)
+                )
             ]
         )
+        for j in range(len(subsets)):
+            drop_retrain_checkpoints(run_cfg, f"random_{j}")
         source = "retrained here"
     else:
         if global_rank == 0:
@@ -791,15 +856,7 @@ def validate_scores(
             flat_w = stream.weights.view(-1)
             flat_w[: len(step_scores)] -= lr * step_scores.to(flat_w)
 
-            for x in stream:
-                fwd_state = trainer.step(
-                    fwd_state,
-                    x,
-                    inplace=True,
-                    fsdp=run_cfg.fsdp,
-                    max_grad_norm=run_cfg.max_grad_norm,
-                    grad_accum_steps=run_cfg.grad_accum_steps,
-                )
+            fwd_state = run_retrain(trainer, fwd_state, stream, run_cfg, f"lr_{lr:g}")
 
             if multi_query:
                 with fwd_state.activate(model):
@@ -814,6 +871,7 @@ def validate_scores(
                     csv_writer.writerow(
                         lr, q, diff_vec[q].item(), lr * predicted[q].item()
                     )
+                drop_retrain_checkpoints(run_cfg, f"lr_{lr:g}")
                 if global_rank == 0:
                     print(
                         f"lr {lr:g}: mean diff {diff_vec.mean():.6f} "
@@ -826,6 +884,7 @@ def validate_scores(
                     )
                 diff = baseline - loss.item()
                 csv_writer.writerow(lr, diff, lr * predicted.mean().item())
+                drop_retrain_checkpoints(run_cfg, f"lr_{lr:g}")
                 if global_rank == 0:
                     print(
                         f"lr {lr:g}: diff {diff:.6f} "
@@ -913,8 +972,11 @@ def validate_scores(
         # evaluate_retrained needs this to reuse the models. The first
         # process owns the shared files.
         if start == 0:
-            with open(os.path.join(run_cfg.run_path, "subsets.json"), "w") as f:
+            # Write then rename: a filter can read this file while the bank resumes.
+            path = os.path.join(run_cfg.run_path, "subsets.json")
+            with open(path + ".tmp", "w") as f:
                 json.dump([s.tolist() for s in subsets], f)
+            os.replace(path + ".tmp", path)
 
     pbar = tqdm(subsets[start:stop], desc="Validating", disable=global_rank != 0)
     for i, subset in enumerate(pbar, start=start):
@@ -925,23 +987,21 @@ def validate_scores(
         padding.zero_weights(stream.weights.data)
         stream.weights.view(-1)[subset] = run_cfg.subset_weight
 
-        for x in stream:
-            fwd_state = trainer.step(
-                fwd_state,
-                x,
-                inplace=True,
-                fsdp=run_cfg.fsdp,
-                max_grad_norm=run_cfg.max_grad_norm,
-                grad_accum_steps=run_cfg.grad_accum_steps,
-            )
+        fwd_state = run_retrain(trainer, fwd_state, stream, run_cfg, f"subset_{i}")
 
-        if save_models and global_rank == 0:
-            out_dir = os.path.join(run_cfg.run_path, "retrained", f"subset_{i}")
-            os.makedirs(out_dir, exist_ok=True)
+        if save_models:
+            # Gather on every rank, save on rank 0.
             with fwd_state.activate(model), torch.no_grad():
-                model.save_pretrained(out_dir, safe_serialization=True)
-            if retrained_tokenizer is not None:
-                retrained_tokenizer.save_pretrained(out_dir)
+                state = full_state_dict(model)
+            if global_rank == 0:
+                out_dir = os.path.join(run_cfg.run_path, "retrained", f"subset_{i}")
+                os.makedirs(out_dir, exist_ok=True)
+                model.save_pretrained(
+                    out_dir, state_dict=state, safe_serialization=True
+                )
+                if retrained_tokenizer is not None:
+                    retrained_tokenizer.save_pretrained(out_dir)
+            del state
 
         if multi_query:
             assert flat_scores is not None
@@ -958,6 +1018,7 @@ def validate_scores(
                 val_csv_writer.writerow(
                     i, q, diff_vec[q].item(), score_sum_vec[q].item()
                 )
+            drop_retrain_checkpoints(run_cfg, f"subset_{i}")
 
             if global_rank == 0:
                 diffs.append(diff_vec.tolist())
@@ -988,6 +1049,7 @@ def validate_scores(
         else:
             score_sum = None
             val_csv_writer.writerow(i, diff)
+        drop_retrain_checkpoints(run_cfg, f"subset_{i}")
 
         if global_rank == 0:
             diffs.append(diff)
@@ -1048,6 +1110,102 @@ def validate_scores(
         )
 
 
+def worker(
+    global_rank: int,
+    rank: int,
+    world_size: int,
+    train_dataset: Dataset,
+    query_dataset: Dataset,
+    num_train_docs: int,
+    num_query_docs: int,
+    run_cfg: ValidationConfig,
+    score_path: str = "",
+    baseline_model: str = "",
+):
+    init_worker(run_cfg, global_rank, rank, world_size)
+
+    train_dataset, stream, padding = build_train_stream(
+        run_cfg,
+        train_dataset,
+        num_train_docs,
+        rank,
+        global_rank,
+        bool(score_path) and scores_are_per_token(score_path),
+    )
+
+    schedule = run_cfg.lr_schedule.get_schedule(len(stream))
+    ckpts_path = os.path.join(run_cfg.run_path, "checkpoints")
+    # The leave-k-out retrains still start from run_cfg.model.
+    _, fwd_state, model = prepare_trained_state(
+        run_cfg, stream, schedule, ckpts_path, rank, global_rank, baseline_model
+    )
+    save_baseline_model(run_cfg, fwd_state, model, global_rank)
+
+    _, query_stream, query_padding, num_query_docs = build_query_stream(
+        run_cfg, query_dataset, num_query_docs, get_device(rank), global_rank
+    )
+    # Only the baseline loss is needed; free the gradients before retraining.
+    query_grads, baseline, contrast_stream = compute_contrasted_query_gradients(
+        run_cfg, fwd_state, model, query_stream, ckpts_path, global_rank
+    )
+    del query_grads
+
+    if score_path:
+        scores, multi_query = load_scores_loss_signed(score_path)
+    else:
+        scores, multi_query = None, False
+        if global_rank == 0:
+            print(
+                f"No --scores given: building {run_cfg.run_path} as an unscored "
+                "LDS retrain bank (doc count only, exclude_zero_scores=False)."
+            )
+    stream.requires_grad = False
+
+    validate_scores(
+        run_cfg,
+        scores,
+        multi_query,
+        global_rank=global_rank,
+        rank=rank,
+        schedule=schedule,
+        stream=stream,
+        query_stream=query_stream,
+        contrast_stream=contrast_stream,
+        fwd_state=fwd_state,
+        model=model,
+        baseline=baseline,
+        num_query_docs=num_query_docs,
+        query_padding=query_padding,
+        padding=padding,
+        num_train_docs=num_train_docs,
+    )
+
+
+def run_validation(
+    run_cfg: ValidationConfig, *, score_path: str = "", baseline_model: str = ""
+):
+    """Validate the scores at ``score_path`` by retraining on ``run_cfg``.
+
+    The full-data model is trained here unless ``baseline_model`` gives one.
+    Without a ``score_path`` the retrains are run and saved as an unscored
+    LDS retrain bank.
+    """
+    if not isinstance(run_cfg, ValidationConfig):
+        raise TypeError("validation requires a ValidationConfig")
+
+    prepare_run_path(run_cfg)
+    with main_node_first(run_cfg):
+        train_ds, train_n = load_train_dataset(run_cfg)
+        query_ds, query_n = setup_data_pipeline(run_cfg, run_cfg.query)
+
+    launch_distributed_run(
+        "run_validation",
+        worker,
+        [train_ds, query_ds, train_n, query_n, run_cfg, score_path, baseline_model],
+        run_cfg.distributed,
+    )
+
+
 def evaluate_retrained(
     run_cfg: ValidationConfig,
     retrained_dir: str | list[str],
@@ -1084,7 +1242,7 @@ def evaluate_retrained(
         subset_lists = json.load(f)
     subsets = [torch.tensor(s, dtype=torch.long) for s in subset_lists]
 
-    # Load per-query attribution scores (mirrors run_magic's score loading).
+    # Load per-query attribution scores (mirrors the validation worker's score loading).
     scores, multi_query = load_scores_loss_signed(score_path)
     if not multi_query:
         assert (
@@ -1120,7 +1278,7 @@ def evaluate_retrained(
         weight_shape=(query_n,),
     )
     query_padding.zero_weights(query_stream.weights.data)
-    contrast_stream = build_contrast_stream(run_cfg, device, 0)
+    contrast_stream = build_contrast_stream(run_cfg, run_cfg.query, device, 0)
 
     hf_disable_pbar()
     hf_set_verbosity_error()

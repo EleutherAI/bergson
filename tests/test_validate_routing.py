@@ -1,4 +1,4 @@
-"""Which phases of ``run_magic`` -- train, score, validate -- a command runs."""
+"""Which phases -- train, score, validate -- a command runs."""
 
 import csv
 
@@ -7,9 +7,9 @@ from datasets import Dataset
 
 from bergson.cli.commands import Magic, Validate
 from bergson.config.config_io import read_config
-from bergson.magic.cli import run_magic
+from bergson.validate import run_validation
 
-MODEL = "trl-internal-testing/tiny-Phi3ForCausalLM"
+MODEL = "trl-internal-testing/tiny-Phi3ForCausalLM-3"
 
 
 def _datasets(tmp_path) -> dict:
@@ -99,7 +99,7 @@ def test_validation_needs_a_validation_config(tmp_path):
 
     cfg = TrainingConfig(run_path=str(tmp_path), model=MODEL)
     with pytest.raises(TypeError, match="ValidationConfig"):
-        run_magic(cfg, validate=True)
+        run_validation(cfg, score_path="s")  # type: ignore[reportArgumentType]
 
 
 def test_lds_retrain_bank_can_be_built_without_scores(tmp_path):

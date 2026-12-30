@@ -158,6 +158,8 @@ def normalize_and_aggregate_grads(
     # Per-item unit normalization
     if unit_normalize:
         norms = torch.cat(list(grads.values()), dim=1).norm(dim=1, keepdim=True)
+        # Keep a zero gradient at zero, as the Builder does.
+        norms.clamp_min_(torch.finfo(torch.float32).eps)
         grads = {k: v / norms for k, v in grads.items()}
 
     # Aggregate across items

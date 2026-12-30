@@ -129,26 +129,28 @@ By default Bergson collects gradients for named parameter matrices, but per-atte
 Collect GRPO Loss Gradients
 ---------------------------
 
-Where a reward signal is available we compute gradients using a weighted advantage estimate based on Dr. GRPO:
+For RL rollouts, include advantages for a Dr. GRPO policy gradient, e.g. as logged by a GRPO trainer, as a dataset column and specify the column name with ``--advantage_column``:
 
 .. code-block:: bash
 
-   bergson build <output_path> --model <model_name> --dataset <dataset_name> --reward_column <reward_column_name>
+   bergson build <output_path> --model <model_name> --dataset <dataset_name> --advantage_column <advantage_column_name>
 
 Mixture-of-Experts Models
 -------------------------
 
-Gradients for fused MoE modules, which do not use ``nn.Linear``, can be collected using:
+We support gradient collection for models with fused MoE modules, which don't use ``nn.Linear``, and models where each expert is its own module in an ``nn.ModuleList`` that's called in an ``moe()`` method.
+
+To collect gradients for fused MoE modules, specify the fused modules' hookpoints, which are listed in ``model.named_modules()``, as a comma-separated list of globs:
 
 .. code-block:: bash
 
    bergson build <output_path> --model openai/gpt-oss-20b --dataset <dataset_name> \
        --moe_experts "model.layers.*.mlp.experts"
 
-The value is a comma-separated list of globs over ``model.named_modules()``. Collection runs on the base model, so the index names the new modules ``layers.0.mlp.experts.expert_3.gate_up_proj``, which ``filter_modules`` globs match like any other. See ``examples/moe_experts.yaml``.
+On-disk indices will then save expert gradients under full module names defined with respect to the base model, e.g. ``layers.0.mlp.experts.expert_3.gate_up_proj``.
 
-When collecting MoE gradients a grouped-matmul kernel is disabled, reducing performance somewhat.
+See ``examples/tiny_method_demonstrations/moe_experts.yaml`` for an example that includes excluding specific experts using ``filter_modules``.
 
 For programmatic usage, call ``bergson.expand_moe(model, "model.layers.*.mlp.experts")`` before building the Trainer.
 
-``attribute_tokens`` is rejected because an expert's gradient rows are the tokens routed to it and do not line up with token positions. The router is untracked, being a 2D parameter rather than a module; on gpt-oss-20b it holds about 92K of 21B parameters.
+Expert gradient collection currently has several limitations. ``attribute_tokens`` is rejected because an expert's gradient rows are the tokens routed to it and do not line up with token positions. Span attribution with ``data.span_column`` is supported with ``score_cfg.token_influence: gradient`` mode attribution, where an expert's span gradient sums the span's tokens that were routed to it. The router is untracked, being a 2D parameter rather than a module. And enabling MoE gradient collection currently disables a grouped-matmul kernel, which reduces performance somewhat.

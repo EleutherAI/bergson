@@ -1,4 +1,5 @@
 import gc
+import json
 import os
 import shutil
 import warnings
@@ -16,6 +17,8 @@ from bergson.collector.collector import (
     CollectorComputer,
     HookCollectorBase,
     fwd_bwd_hessian_factory,
+    rng_state,
+    set_rng_state,
 )
 from bergson.config.config import AttentionConfig, HessianConfig, IndexConfig
 from bergson.data import allocate_batches
@@ -31,8 +34,10 @@ from bergson.hessians.eigenvectors import (
     eigendecompose_owned,
     save_uncorrected_eigenvalues,
 )
+from bergson.hessians.foof import FoofCollector
 from bergson.hessians.kfac import CovarianceCollector
 from bergson.hessians.shampoo import ShampooCollector
+from bergson.hessians.sharded_computation import BackgroundSaves
 from bergson.hessians.tkfac import TraceCovarianceCollector
 from bergson.utils.utils import (
     convert_precision_to_torch,
@@ -46,6 +51,7 @@ from bergson.utils.worker_utils import (
 
 HESSIAN_APPROXIMATIONS = {
     "kfac": CovarianceCollector,
+    "foof": FoofCollector,
     "tkfac": TraceCovarianceCollector,
     "shampoo": ShampooCollector,
 }
@@ -77,6 +83,21 @@ def partition_modules(names: list[str], num_partitions: int) -> list[list[str]]:
     return groups
 
 
+def merge_files(files: list[str], out_path: str):
+    """Save the tensors of every safetensors file in ``files`` to ``out_path``.
+
+    The loaded tensors map their source files until they're freed, and on NFS
+    a deleted file that's still mapped keeps its directory from being removed.
+    Returning frees them before ``merge_partitions`` deletes the sources."""
+    merged = {}
+    with ExitStack() as stack:
+        for f in files:
+            handle = stack.enter_context(safe_open(f, framework="pt", device="cpu"))
+            for key in handle.keys():
+                merged[key] = handle.get_tensor(key)
+        save_file(merged, out_path)
+
+
 def merge_partitions(run_path: str | os.PathLike, num_partitions: int, rank: int):
     """Merge this rank's shard from every ``partition_{i}`` under ``run_path`` into
     the run's factor stores; rank 0 then deletes the partition directories."""
@@ -93,14 +114,8 @@ def merge_partitions(run_path: str | os.PathLike, num_partitions: int, rank: int
             missing = [f for f, ok in zip(files, present) if not ok]
             raise FileNotFoundError(f"Partition shards missing for {sub}: {missing}")
 
-        merged = {}
-        with ExitStack() as stack:
-            for f in files:
-                handle = stack.enter_context(safe_open(f, framework="pt", device="cpu"))
-                for key in handle.keys():
-                    merged[key] = handle.get_tensor(key)
-            os.makedirs(os.path.join(run_path, sub), exist_ok=True)
-            save_file(merged, os.path.join(run_path, sub, shard))
+        os.makedirs(os.path.join(run_path, sub), exist_ok=True)
+        merge_files(files, os.path.join(run_path, sub, shard))
 
     dist.barrier() if dist.is_initialized() else None
     if rank == 0:
@@ -145,6 +160,15 @@ def approximate_hessians(
             f"projection; got index_cfg.projection_dim={index_cfg.projection_dim}. "
             "Set projection_dim=0."
         )
+    if hessian_cfg.method == "foof" and hessian_cfg.ev_correction:
+        raise ValueError(
+            "FOOF has no gradient covariance to correct; set ev_correction=False."
+        )
+    if hessian_cfg.method == "autocorrelation" and hessian_cfg.checkpoint_interval:
+        raise ValueError(
+            "The autocorrelation Hessian can't be checkpointed; "
+            "set checkpoint_interval=0."
+        )
 
     if hessian_cfg.method == "autocorrelation" and index_cfg.projection_dim == 0:
         warnings.warn(
@@ -171,6 +195,11 @@ def approximate_hessians(
     rank = index_cfg.distributed.rank
     if rank == 0:
         shutil.move(index_cfg.partial_run_path, index_cfg.run_path)
+        if hessian_cfg.checkpoint_interval:
+            # The finished fit no longer needs what a resume reads.
+            shutil.rmtree(
+                os.path.join(index_cfg.run_path, "checkpoint"), ignore_errors=True
+            )
 
     return index_cfg.run_path
 
@@ -317,12 +346,30 @@ def fit_factored_hessians(
         "path": path,
     }
 
-    collector = collect_hessians(**kwargs)
-    if not do_eigendecomposition and isinstance(collector, CovarianceCollector):
-        # Only the eigendecomposition reads the covariances kept in memory.
-        collector.A_cov_dict.clear()
-        collector.S_cov_dict.clear()
-    _release_device_memory()
+    # The shards are written while the fit goes on
+    saves = BackgroundSaves()
+    kwargs["saves"] = saves
+
+    # A resumed fit only reruns the phases its marker does not record.
+    settings = None
+    if hessian_cfg.checkpoint_interval > 0:
+        settings = _checkpoint_settings(index_cfg, hessian_cfg)
+    device = torch.device(model.device)  # type: ignore[attr-defined]
+    done = _load_phase(path, settings, device) if settings else None
+    finished = FIT_PHASES.index(done["phase"]) + 1 if done else 0
+    num_positions = done["num_positions"] if done else None
+
+    collector = None
+    if finished < 1:
+        collector = collect_hessians(**kwargs)
+        if not do_eigendecomposition and isinstance(collector, CovarianceCollector):
+            # Only the eigendecomposition reads the covariances kept in memory.
+            collector.A_cov_dict.clear()
+            collector.S_cov_dict.clear()
+        if isinstance(collector, CovarianceCollector):
+            num_positions = collector.num_positions
+        _release_device_memory()
+        _save_phase(path, "covariance", num_positions, settings, device, saves)
 
     dist.barrier() if dist.is_initialized() else None
 
@@ -330,6 +377,7 @@ def fit_factored_hessians(
     world_size = dist.get_world_size() if dist.is_initialized() else 1
 
     if not do_eigendecomposition:
+        saves.wait()
         return
 
     total_processed = torch.load(
@@ -339,48 +387,68 @@ def fit_factored_hessians(
     )
 
     eigenvectors = None
-    if isinstance(collector, CovarianceCollector):
-        # Each rank still holds the covariances it owns, so skip the files.
-        eigenvectors_a, eigenvalues_a = eigendecompose_owned(
-            collector.A_cov_dict,
-            collector.A_shapes,
-            collector.owners,
-            total_processed,
-            os.path.join(path, "eigen_activation_sharded"),
-            collector.dtype,
-        )
-        eigenvectors_g, eigenvalues_g = eigendecompose_owned(
-            collector.S_cov_dict,
-            collector.S_shapes,
-            collector.owners,
-            total_processed,
-            os.path.join(path, "eigen_gradient_sharded"),
-            collector.dtype,
-        )
-        eigenvectors = (eigenvectors_a, eigenvectors_g)
-    else:
-        eigenvalues_a = compute_eigendecomposition(
-            os.path.join(path, "activation_sharded"),
+    # Written during the correction pass, which takes the eigenvectors from memory
+    eigen_saves = BackgroundSaves()
+    if finished < 2:
+        if isinstance(collector, CovarianceCollector):
+            # Each rank still holds the covariances it owns, so skip the files.
+            eigenvectors_a, eigenvalues_a = eigendecompose_owned(
+                collector.A_cov_dict,
+                collector.A_shapes,
+                collector.owners,
+                total_processed,
+                os.path.join(path, "eigen_activation_sharded"),
+                collector.dtype,
+                num_positions=num_positions,
+                saves=eigen_saves,
+            )
+            eigenvectors_g, eigenvalues_g = eigendecompose_owned(
+                collector.S_cov_dict,
+                collector.S_shapes,
+                collector.owners,
+                total_processed,
+                os.path.join(path, "eigen_gradient_sharded"),
+                collector.dtype,
+                num_positions=num_positions,
+                saves=eigen_saves,
+            )
+            eigenvectors = (eigenvectors_a, eigenvectors_g)
+        else:
+            eigenvalues_a = compute_eigendecomposition(
+                os.path.join(path, "activation_sharded"),
+                total_processed=total_processed,
+                num_positions=num_positions,
+            )
+            eigenvalues_g = compute_eigendecomposition(
+                os.path.join(path, "gradient_sharded"),
+                total_processed=total_processed,
+                num_positions=num_positions,
+            )
+
+        dist.barrier() if dist.is_initialized() else None
+
+        save_uncorrected_eigenvalues(
+            partial_run_path=path,
+            eigenvalues_a=eigenvalues_a,
+            eigenvalues_g=eigenvalues_g,
             total_processed=total_processed,
+            rank=rank,
+            world_size=world_size,
+            num_documents=len(data),
+            num_positions=num_positions,
+            saves=eigen_saves,
         )
-        eigenvalues_g = compute_eigendecomposition(
-            os.path.join(path, "gradient_sharded"),
-            total_processed=total_processed,
+        # A checkpointed fit waits for the eigenvector files here.
+        _save_phase(
+            path, "eigendecomposition", num_positions, settings, device, eigen_saves
         )
 
-    dist.barrier() if dist.is_initialized() else None
-
-    save_uncorrected_eigenvalues(
-        partial_run_path=path,
-        eigenvalues_a=eigenvalues_a,
-        eigenvalues_g=eigenvalues_g,
-        total_processed=total_processed,
-        rank=rank,
-        world_size=world_size,
-        num_documents=len(data),
-    )
-
-    if hessian_cfg.ev_correction:
+    if hessian_cfg.ev_correction and finished < 3:
+        # Without eigenvectors in memory, the collector reads them from `path`.
+        # The covariances are on disk before the correction pass, so a crash in
+        # it keeps them for a rerun from the eigendecomposition; the
+        # eigenvectors keep writing during the pass.
+        saves.wait()
         collect_hessians(
             **kwargs,
             ev_correction=True,
@@ -388,6 +456,73 @@ def fit_factored_hessians(
             eigenvectors=eigenvectors,
         )
         _release_device_memory()
+        _save_phase(path, "ev_correction", num_positions, settings, device, saves)
+    eigen_saves.wait()
+    saves.wait()
+
+
+FIT_PHASES = ("covariance", "eigendecomposition", "ev_correction")
+
+
+def _save_phase(
+    path: str,
+    phase: str,
+    num_positions: dict[str, int] | None,
+    settings: dict | None,
+    device: torch.device,
+    saves: BackgroundSaves,
+):
+    """Record that the fit under ``path`` finished ``phase``, with the counts
+    the later phases divide by and each rank's RNG state, so a resume can start
+    after it. ``settings`` is None when the fit is not checkpointed."""
+    if settings is None:
+        return
+    # A resume reads the phase's files, so they are whole before it is recorded.
+    saves.wait()
+    rank = dist.get_rank() if dist.is_initialized() else 0
+    # Named by phase so it always matches the marker, even if a crash comes
+    # between writing the two.
+    rng_file = os.path.join(path, "checkpoint", f"rng_{phase}_rank_{rank}.pt")
+    os.makedirs(os.path.dirname(rng_file), exist_ok=True)
+    torch.save(rng_state(device), rng_file + ".tmp")
+    os.replace(rng_file + ".tmp", rng_file)
+
+    dist.barrier() if dist.is_initialized() else None
+    if rank == 0:
+        file = os.path.join(path, "checkpoint", "fit_phase.json")
+        marker = {"phase": phase, "num_positions": num_positions, **settings}
+        with open(file + ".tmp", "w") as f:
+            json.dump(marker, f)
+        os.replace(file + ".tmp", file)
+    dist.barrier() if dist.is_initialized() else None
+
+
+def _load_phase(path: str, settings: dict, device: torch.device) -> dict | None:
+    """The last phase the fit under ``path`` recorded, if any, restoring this
+    rank's RNG state from then. A fit recorded with other ``settings`` is an
+    error."""
+    file = os.path.join(path, "checkpoint", "fit_phase.json")
+    if not os.path.exists(file):
+        return None
+    with open(file) as f:
+        done = json.load(f)
+    changed = [key for key, value in settings.items() if done.get(key) != value]
+    if changed:
+        raise ValueError(f"Cannot resume from {file}: {', '.join(changed)} changed")
+    rank = dist.get_rank() if dist.is_initialized() else 0
+    rng_file = os.path.join(path, "checkpoint", f"rng_{done['phase']}_rank_{rank}.pt")
+    set_rng_state(torch.load(rng_file, weights_only=True), device)
+    return done
+
+
+def _checkpoint_settings(index_cfg: IndexConfig, hessian_cfg: HessianConfig) -> dict:
+    """The settings a fit's saved sums depend on."""
+    return {
+        "model": index_cfg.model,
+        "method": hessian_cfg.method,
+        "hessian_dtype": hessian_cfg.hessian_dtype,
+        "use_dataset_labels": hessian_cfg.use_dataset_labels,
+    }
 
 
 def _release_device_memory():
@@ -413,12 +548,14 @@ def collect_hessians(
     path: str | None = None,
     num_documents: int = 1,
     eigenvectors: tuple[dict[str, Tensor], dict[str, Tensor]] | None = None,
+    saves: BackgroundSaves | None = None,
 ) -> HookCollectorBase:
     """
     Compute Hessian approximations using the hooks specified in the collector.
     If ev_correction is True, uses LambdaCollector to compute eigenvalue corrections.
     ``path`` overrides where the collector writes. ``eigenvectors`` are passed to
-    the LambdaCollector. Returns the finished collector.
+    the LambdaCollector. The K-FAC collectors save their shards on ``saves``'
+    thread when given. Returns the finished collector.
     """
 
     hessian_dtype = convert_precision_to_torch(hessian_cfg.hessian_dtype)
@@ -432,16 +569,26 @@ def collect_hessians(
         "processor": GradientProcessor(include_bias=index_cfg.include_bias),
         "dtype": hessian_dtype,
     }
+    local_bytes = 0.0
+    if torch.cuda.is_available():
+        total = torch.cuda.get_device_properties(torch.cuda.current_device())
+        local_bytes = hessian_cfg.local_factor_memory * total.total_memory
     desc = f"Approximating Hessians with {hessian_cfg.method}"
     if ev_correction:
         collector = LambdaCollector(
             **collector_args,
+            local_bytes=local_bytes,
             eigen_path=eigen_path,
             output_subdir=output_subdir,
             num_documents=num_documents,
             eigenvectors=eigenvectors,
+            saves=saves,
         )
         desc += " (eigenvalue correction)"
+    elif hessian_cfg.method == "kfac":
+        collector = CovarianceCollector(
+            **collector_args, local_bytes=local_bytes, saves=saves
+        )
     else:
         collector = HESSIAN_APPROXIMATIONS[hessian_cfg.method](**collector_args)
 
@@ -451,6 +598,13 @@ def collect_hessians(
         collector=collector,
         batches=batches,
         cfg=index_cfg,
+        checkpoint_path=os.path.join(
+            collector_args["path"],
+            "checkpoint",
+            "ev_correction" if ev_correction else "covariance",
+        ),
+        checkpoint_interval=hessian_cfg.checkpoint_interval,
+        checkpoint_settings=_checkpoint_settings(index_cfg, hessian_cfg),
     )
 
     computer.forward_backward = fwd_bwd_hessian_factory(index_cfg, hessian_cfg)

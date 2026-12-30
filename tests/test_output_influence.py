@@ -7,16 +7,17 @@ import pytest
 import torch
 import torch.nn.functional as F
 from datasets import Dataset
-from transformers import AutoModelForCausalLM
+from transformers import AutoModelForCausalLM, GPTNeoXConfig, GPTNeoXForCausalLM
 
 from bergson.collector.gradient_collectors import GradientCollector
 from bergson.config import IndexConfig, PreprocessConfig, ScoreConfig
 from bergson.data import load_scores
 from bergson.score.score import score_dataset
+from bergson.score.token_influence import output_token_influence, query_directions
 
 from .test_score import _write_query_index
 
-MODEL = "trl-internal-testing/tiny-Phi3ForCausalLM"
+MODEL = "trl-internal-testing/tiny-Phi3ForCausalLM-3"
 # GPT-2 keeps its weights [in, out] in HF Conv1D modules.
 CONV1D_MODEL = "hf-internal-testing/tiny-random-gpt2"
 
@@ -36,11 +37,11 @@ def _dataset(tmp_path: Path) -> str:
     return path
 
 
-def _query(tmp_path: Path, model, dataset: str, num_queries: int) -> Path:
+def _query(tmp_path: Path, model, dataset: str, num_queries: int, **kwargs) -> Path:
     shapes = GradientCollector(
         model.base_model,
         data=Dataset.load_from_disk(dataset),
-        cfg=IndexConfig(run_path=str(tmp_path)),
+        cfg=IndexConfig(run_path=str(tmp_path), **kwargs),
     ).shapes()
     rng = torch.Generator().manual_seed(0)
     grads = {
@@ -57,8 +58,9 @@ def _score(
     name,
     dataset,
     query_path,
-    token_influence: Literal["gradient", "output"],
+    token_influence: Literal["gradient", "output", "input", "input_slope"],
     model=MODEL,
+    input_window: int | None = None,
     **kwargs,
 ):
     cfg = IndexConfig(run_path=str(tmp_path / name), model=model, **kwargs)
@@ -66,11 +68,12 @@ def _score(
     cfg.distributed.nproc_per_node = 1
     # Keep the advantage column.
     cfg.drop_columns = False
-    score_dataset(
-        cfg,
-        ScoreConfig(query_path=str(query_path), token_influence=token_influence),
-        PreprocessConfig(),
+    score_cfg = ScoreConfig(
+        query_path=str(query_path),
+        token_influence=token_influence,
+        input_window=input_window,
     )
+    score_dataset(cfg, score_cfg, PreprocessConfig())
     return load_scores(tmp_path / name)
 
 
@@ -86,8 +89,8 @@ def _score(
 def test_output_influence_matches_gradient_scores(
     tmp_path: Path, loss_reduction, filter_modules, model_name
 ):
-    """Per-document output influence scores equal the gradient dot products, and
-    per-token scores sum to them. The saved dataset carries the same losses."""
+    """Per-token output influence scores sum to the gradient dot products, and
+    the saved dataset carries the same losses."""
     model = AutoModelForCausalLM.from_pretrained(model_name, dtype=torch.float32)
     dataset = _dataset(tmp_path)
     query_path = _query(tmp_path, model, dataset, num_queries=2)
@@ -101,9 +104,6 @@ def test_output_influence_matches_gradient_scores(
     expected = _score(
         tmp_path, "grad", dataset, query_path, token_influence="gradient", **common
     )[:]
-    docs = _score(
-        tmp_path, "output", dataset, query_path, token_influence="output", **common
-    )
     tokens = _score(
         tmp_path,
         "output_tokens",
@@ -114,7 +114,6 @@ def test_output_influence_matches_gradient_scores(
         **common,
     )
 
-    np.testing.assert_allclose(docs[:], expected, rtol=1e-4, atol=1e-5)
     assert tokens.offsets is not None
     summed = np.stack(
         [
@@ -125,12 +124,9 @@ def test_output_influence_matches_gradient_scores(
     np.testing.assert_allclose(summed, expected, rtol=1e-4, atol=1e-5)
 
     grad_data = Dataset.load_from_disk(str(tmp_path / "grad" / "data.hf"))
-    for name in ("output", "output_tokens"):
-        data = Dataset.load_from_disk(str(tmp_path / name / "data.hf"))
-        assert data.column_names == grad_data.column_names
-        np.testing.assert_allclose(
-            data["loss"], grad_data["loss"], rtol=1e-4, atol=1e-5
-        )
+    data = Dataset.load_from_disk(str(tmp_path / "output_tokens" / "data.hf"))
+    assert data.column_names == grad_data.column_names
+    np.testing.assert_allclose(data["loss"], grad_data["loss"], rtol=1e-4, atol=1e-5)
 
 
 def test_output_influence_token_rows_are_single_loss_terms(tmp_path: Path):
@@ -182,10 +178,49 @@ def test_output_influence_token_rows_are_single_loss_terms(tmp_path: Path):
     [({"projection_dim": 16}, "projection_dim"), ({"precision": "int8"}, "int8")],
 )
 def test_output_influence_rejects_unsupported(tmp_path: Path, setting, match):
-    cfg = IndexConfig(run_path=str(tmp_path / "scores"), **setting)
+    """Per-token scoring defaults to output token influence, which raises on
+    settings it can't reproduce."""
+    cfg = IndexConfig(
+        run_path=str(tmp_path / "scores"), attribute_tokens=True, **setting
+    )
     with pytest.raises(ValueError, match=match):
-        score_dataset(
-            cfg,
-            ScoreConfig(query_path="unused", token_influence="output"),
-            PreprocessConfig(),
-        )
+        score_dataset(cfg, ScoreConfig(query_path="unused"), PreprocessConfig())
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA not available")
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
+def test_output_influence_half_precision_cuda(dtype):
+    """Output influence runs in half precision on CUDA, where the forward-mode
+    derivative of layer norm is float32 (pytorch/pytorch#207119)."""
+    torch.manual_seed(0)
+    cfg = GPTNeoXConfig(
+        vocab_size=100,
+        hidden_size=64,
+        num_hidden_layers=2,
+        num_attention_heads=4,
+        intermediate_size=256,
+        rotary_pct=0.25,
+        attn_implementation="eager",
+    )
+    model = GPTNeoXForCausalLM(cfg).cuda().eval()
+    model.requires_grad_(False)
+    targets = GradientCollector.discover_targets(model.base_model, None, False, None)
+    query = {
+        name: torch.randn(info[1].numel(), 2, device="cuda")
+        for name, info in targets.items()
+    }
+    x = torch.randint(0, 100, (2, 16), device="cuda")
+    index_cfg = IndexConfig(run_path="unused", model="unused")
+
+    expected, _ = output_token_influence(
+        model, x, x.clone(), query_directions(model, query, targets), index_cfg
+    )
+    model.to(dtype)
+    scores, losses = output_token_influence(
+        model, x, x.clone(), query_directions(model, query, targets), index_cfg
+    )
+
+    assert scores.shape == expected.shape == (2, 15, 2)
+    assert torch.isfinite(scores).all() and torch.isfinite(losses).all()
+    corr = torch.corrcoef(torch.stack([scores.flatten(), expected.flatten()]))[0, 1]
+    assert corr > 0.99

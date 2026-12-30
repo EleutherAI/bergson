@@ -1,8 +1,10 @@
-Always test your changes. Ensure your scripts or CLI commands run without issues for 3 minutes+ (at minimum). If you find an error unrelated to your task, at minimum communicate the exact error when you have completed your task and offer to investigate and fix it.
+Always test your changes. Ensure your scripts or CLI commands run without issues for 3 minutes+ (at minimum).
 
 Compare comments to human-written examples in the codebase and match style: imperative summary line, second paragraph only for a mechanism you can't derive.
 
 Don't coin terms or use jargon. Don't write code or comments containing specialized terms not already in the codebase without permission.
+
+EK-FAC factors and ASTRA's Gauss-Newton products are on the same scale when using the conventional settings rather than the exact paper replication (see the Bergson leaderboard for an example). For example, in a 7B model we tested, tr G / tr P was 0.75. When ASTRA only tolerates tiny step sizes or its objective at the EK-FAC solution is hundreds of times its linear term, that is curvature EK-FAC misses along the directions its own inverse amplifies, which ASTRA exists to correct: don't rescale the factors or look for a scaling bug.
 
 ## Project Structure and Conventions
 

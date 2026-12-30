@@ -80,13 +80,16 @@ def load(path: Path) -> torch.Tensor:
     return torch.from_numpy(np.asarray(load_gradients(path))).float()
 
 
-def down_project(name: str, block: torch.Tensor, dim: int) -> torch.Tensor:
+def down_project(
+    name: str, block: torch.Tensor, dim: int, projection_type: str
+) -> torch.Tensor:
     """``name``'s global projection of ``block``, as the index draws it."""
+    o, i = MODULES[name]
     return project_global(
         HookCollectorBase.projection_identifier(name, "single", None),
-        block.to(DEVICE),
+        block.view(-1, o, i).to(DEVICE),
         dim,
-        "rademacher",
+        projection_type,  # type: ignore[arg-type]
         "jl",
     ).cpu()
 
@@ -98,11 +101,18 @@ def fixture(tmp_path: Path) -> Path:
     return tmp_path
 
 
-def test_global_sum_matches_projecting_each_module(fixture: Path):
+@pytest.mark.parametrize("projection_type", ["rademacher", "hadamard"])
+def test_global_sum_matches_projecting_each_module(fixture: Path, projection_type: str):
     """The one vector is the sum of each module's own global projection."""
     unprojected = load(apply(fixture, "plain", projection_dim=0))
     projected = load(
-        apply(fixture, "global", projection_dim=PROJ_DIM, projection_target="global")
+        apply(
+            fixture,
+            "global",
+            projection_dim=PROJ_DIM,
+            projection_target="global",
+            projection_type=projection_type,
+        )
     )
     assert projected.shape == (NUM_QUERIES, PROJ_DIM)
 
@@ -110,7 +120,7 @@ def test_global_sum_matches_projecting_each_module(fixture: Path):
     offset = 0
     for name, (o, i) in MODULES.items():
         expected += down_project(
-            name, unprojected[:, offset : offset + o * i], PROJ_DIM
+            name, unprojected[:, offset : offset + o * i], PROJ_DIM, projection_type
         )
         offset += o * i
     torch.testing.assert_close(projected, expected)

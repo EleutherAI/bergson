@@ -5,6 +5,7 @@ SGD preconditioned by that same inverse."""
 import json
 import math
 import warnings
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal
@@ -12,15 +13,17 @@ from typing import Literal
 import numpy as np
 import torch
 import torch.autograd.forward_ad as fwAD
+import torch.distributed as dist
 import torch.nn.functional as F
 from datasets import Dataset
 from torch import Tensor
-from torch.func import functional_call
 
 from bergson.config import AstraConfig, IndexConfig, InversionConfig
 from bergson.data import column_offsets, load_gradients, pad_and_tensor
+from bergson.distributed import init_dist
 from bergson.gradients import LayerAdapter
 from bergson.hessians.preconditioner import FactoredPreconditioner
+from bergson.utils.forward_ad import NormTangentDtype
 from bergson.utils.logger import get_logger
 from bergson.utils.utils import get_device, numpy_to_tensor
 from bergson.utils.worker_utils import setup_data_pipeline, setup_model_and_peft
@@ -39,6 +42,10 @@ class AstraPaths:
 
     run_path: str
     """Where the refined solutions are written, in ``init_path``'s layout."""
+
+    checkpoint_path: str | None = None
+    """Where each query's solver state is saved every ``checkpoint_interval``
+    steps."""
 
 
 class GaussNewtonProduct:
@@ -62,6 +69,7 @@ class GaussNewtonProduct:
         self.names = names
         self.mean_reduction = (loss_reduction or index_cfg.loss_reduction) == "mean"
         self.micro_batch_size = micro_batch_size
+        self.fsdp = index_cfg.fsdp
         self.device = next(model.parameters()).device
 
         param_names = {id(p): n for n, p in model.named_parameters()}
@@ -76,11 +84,8 @@ class GaussNewtonProduct:
         }
         for layer in self.layers.values():
             layer.requires_grad_(True)
-        params = dict(model.named_parameters())
-        self.params = {
-            k: params[k]
-            for k in [*self.weight_names.values(), *self.bias_names.values()]
-        }
+        self.rank = dist.get_rank() if dist.is_initialized() else 0
+        self.world_size = dist.get_world_size() if dist.is_initialized() else 1
 
     def _to_params(self, name: str, v: Tensor) -> dict[str, Tensor]:
         """Split a flat ``[O, I]`` (``[O, I + 1]`` with bias) vector into the
@@ -111,18 +116,29 @@ class GaussNewtonProduct:
 
     def __call__(self, v: dict[str, Tensor], indices: list[int]) -> dict[str, Tensor]:
         """``H_B v`` on the documents ``indices``, a mean over documents like the
-        fitted Hessians."""
+        fitted Hessians. Each rank of a process group takes every
+        ``world_size``-th document, and the ranks sum their shares."""
         out = {name: torch.zeros_like(v[name]) for name in self.names}
-        for start in range(0, len(indices), self.micro_batch_size):
-            chunk = indices[start : start + self.micro_batch_size]
-            for name, h in self._product(v, chunk, len(indices)).items():
+        share = indices[self.rank :: self.world_size]
+        # Every rank runs as many micro-batches as the largest share needs, as
+        # FSDP's forwards and backwards gather parameters from every rank
+        largest = math.ceil(len(indices) / self.world_size)
+        for start in range(0, largest, self.micro_batch_size):
+            chunk = share[start : start + self.micro_batch_size]
+            scale = 1.0 if chunk else 0.0
+            chunk = chunk or indices[:1]
+            for name, h in self._product(v, chunk, len(indices), scale).items():
                 out[name] += h
+        if self.world_size > 1:
+            for h in out.values():
+                dist.all_reduce(h)
         return out
 
     def _product(
-        self, v: dict[str, Tensor], indices: list[int], batch_size: int
+        self, v: dict[str, Tensor], indices: list[int], batch_size: int, scale: float
     ) -> dict[str, Tensor]:
-        """This chunk's share of the product over a batch of ``batch_size``."""
+        """This chunk's share of the product over a batch of ``batch_size``,
+        times ``scale``."""
         batch = self.data[indices]
         x, y, _, _ = pad_and_tensor(
             batch["input_ids"],
@@ -134,16 +150,26 @@ class GaussNewtonProduct:
         for name in self.names:
             tangents.update(self._to_params(name, v[name]))
 
-        with fwAD.dual_level():
-            duals = {k: fwAD.make_dual(p, tangents[k]) for k, p in self.params.items()}
-            out = functional_call(self.model, duals, (x,)).logits[:, :-1]
+        # FSDP's hooks take no tangents in a forward that records a graph, so
+        # under FSDP the JVP's forward records none and a second forward does
+        grad_mode = torch.no_grad() if self.fsdp else nullcontext()
+        with (
+            fwAD.dual_level(),
+            grad_mode,
+            NormTangentDtype(),
+            self._forward_params(tangents) as params,
+        ):
+            out = self.model(x).logits[:, :-1]
             logits, jvp = fwAD.unpack_dual(out)
             assert jvp is not None
             jvp = jvp.detach()
+        if self.fsdp:
+            with self._forward_params() as params:
+                logits = self.model(x).logits[:, :-1]
 
         # Cross-entropy's Hessian in the logits, diag(p) - p p^T, per position.
         mask = (y[:, 1:] != -100).to(logits.dtype)
-        weight = mask / batch_size
+        weight = mask / batch_size * scale
         if self.mean_reduction:
             weight = weight / mask.sum(1, keepdim=True).clamp_min(1)
         with torch.no_grad():
@@ -152,9 +178,48 @@ class GaussNewtonProduct:
             hjvp *= weight[..., None]
         del jvp, probs
 
-        grads = torch.autograd.grad(logits, list(self.params.values()), hjvp)
-        grads = dict(zip(self.params, grads))
+        grads = torch.autograd.grad(logits, list(params.values()), hjvp)
+        grads = dict(zip(params, grads))
         return {name: self._to_flat(name, grads) for name in self.names}
+
+    @contextmanager
+    def _forward_params(self, tangents: dict[str, Tensor] | None = None):
+        """The layers' parameters as their forwards run with them, FSDP's
+        gathered ones under FSDP, made dual tensors with ``tangents`` if given."""
+        params: dict[str, Tensor] = {}
+        attrs = {
+            n: [("weight", self.weight_names[n])]
+            + ([("bias", self.bias_names[n])] if n in self.bias_names else [])
+            for n in self.names
+        }
+
+        def swap_in(name):
+            def hook(layer, args):
+                for attr, key in attrs[name]:
+                    p = originals[name, attr] = layer._parameters[attr]
+                    if tangents is not None:
+                        p = fwAD.make_dual(p, tangents[key].to(p.dtype))
+                    layer._parameters[attr] = params[key] = p
+
+            return hook
+
+        def swap_out(name):
+            def hook(layer, args, output):
+                for attr, _ in attrs[name]:
+                    layer._parameters[attr] = originals.pop((name, attr))
+
+            return hook
+
+        originals: dict[tuple[str, str], Tensor] = {}
+        handles = []
+        for n, layer in self.layers.items():
+            handles.append(layer.register_forward_pre_hook(swap_in(n)))
+            handles.append(layer.register_forward_hook(swap_out(n)))
+        try:
+            yield params
+        finally:
+            for handle in handles:
+                handle.remove()
 
 
 class Astra:
@@ -171,20 +236,21 @@ class Astra:
     ):
         if inversion_cfg.inversion not in ("damped_inverse", "absolute_damped_inverse"):
             raise ValueError(
-                "ASTRA needs inversion='damped_inverse' or "
-                "'absolute_damped_inverse'."
+                "ASTRA needs inversion='damped_inverse' or 'absolute_damped_inverse'."
             )
 
         self.paths = paths
         self.cfg = astra_cfg
         self.logger = get_logger("Astra")
         self.device = device
+        self.store_device = "cpu" if astra_cfg.factors_on_cpu else device
 
         self.preconditioner = FactoredPreconditioner.from_path(
             paths.hessian_path,
             inversion_cfg=inversion_cfg,
             ev_correction=ev_correction,
-            device=self.device,
+            device=self.store_device,
+            compute_device=self.device if astra_cfg.factors_on_cpu else None,
         )
         self.names = list(self.preconditioner.lambdas)
         self.damping = {
@@ -192,7 +258,7 @@ class Astra:
             * (
                 1.0
                 if inversion_cfg.inversion == "absolute_damped_inverse"
-                else lam.mean()
+                else lam.to(device).mean()
             )
             for n, lam in self.preconditioner.lambdas.items()
         }
@@ -210,48 +276,285 @@ class Astra:
         )
         self.num_docs = len(data)
 
-    def _read_row(self, mmap: np.memmap, offsets, row: int) -> dict[str, Tensor]:
+    def _read_row(
+        self, mmap: np.memmap, offsets, row: int, device: str | None = None
+    ) -> dict[str, Tensor]:
         with warnings.catch_warnings():
             warnings.filterwarnings(
                 "ignore", message="The given NumPy array is not writable"
             )
             return {
                 n: numpy_to_tensor(mmap[row, slice(*offsets[n])]).to(
-                    self.device, torch.float32
+                    device or self.device, torch.float32
                 )
                 for n in self.names
             }
 
+    def _objective(
+        self, x: dict[str, Tensor], q: dict[str, Tensor], hx: dict[str, Tensor]
+    ) -> tuple[float, float]:
+        """Return ``(objective, scale_free_objective)`` given ``hx = H_B x``."""
+        curv = sum((x[n] @ (hx[n] + self.damping[n] * x[n])).item() for n in self.names)
+        qx = sum((x[n] @ q[n].to(x[n].device)).item() for n in self.names)
+        scale_free = -(qx * qx) / (2 * curv) if curv > 0 else float("nan")
+        return curv / 2 - qx, scale_free
+
+    def _sample_indices(
+        self, gen: torch.Generator, pool: list[int] | None
+    ) -> list[int]:
+        if pool is not None:
+            idx = torch.randperm(len(pool), generator=gen)[
+                : self.cfg.batch_size
+            ].tolist()
+            return [pool[i] for i in idx]
+        return torch.randperm(self.num_docs, generator=gen)[
+            : self.cfg.batch_size
+        ].tolist()
+
     def refine(self, q: dict[str, Tensor], x: dict[str, Tensor], row: int):
-        """Momentum SGD from ``x`` on ``x^T (H + D) x / 2 - x^T q``."""
+        """Minimize ``x^T (H + D) x / 2 - x^T q`` from ``x``. With
+        ``keep_best=True``, the SGD solver returns the visited iterate with the
+        lowest objective (on the fixed validation batch if ``val_batch_size > 0``);
+        otherwise it returns the final iterate."""
         gen = torch.Generator().manual_seed(self.cfg.seed * 1_000_003 + row)
-        buf = {n: torch.zeros_like(x[n]) for n in self.names}
-        lr = self.cfg.lr
-        for step in range(self.cfg.num_steps):
-            if step > 0 and step % self.cfg.lr_decay_interval == 0:
-                lr *= self.cfg.lr_decay
+        if self.cfg.solver == "cg":
             indices = torch.randperm(self.num_docs, generator=gen)[
                 : self.cfg.batch_size
             ].tolist()
+            return self._cg(q, x, row, indices)
+        val_indices: list[int] | None = None
+        train_pool: list[int] | None = None
+        if self.cfg.val_batch_size > 0:
+            val_gen = torch.Generator().manual_seed(self.cfg.seed * 1_000_003 + row + 1)
+            perm = torch.randperm(self.num_docs, generator=val_gen).tolist()
+            n_val = min(self.cfg.val_batch_size, self.num_docs)
+            val_indices = perm[:n_val]
+            if self.num_docs - n_val >= self.cfg.batch_size:
+                train_pool = perm[n_val:]
+        q = {n: q[n].to(self.store_device) for n in self.names}
+        buf = {n: torch.zeros_like(q[n]) for n in self.names}
+        lr, start, objectives, val_objectives = self.cfg.lr, 0, [], []
+        best: dict | None = None
+        state = self._load_state(row)
+        if state is not None:
+            start, lr, objectives = state["step"], state["lr"], state["objectives"]
+            val_objectives = state.get("val_objectives", [])
+            gen.set_state(state["generator"])
+            x = {n: state["x"][n].to(x[n]) for n in self.names}
+            buf = {n: state["momentum"][n].to(buf[n]) for n in self.names}
+            if "best_x" in state:
+                best = {k: state[f"best_{k}"] for k in ("step", "objective", "x")}
+            self.logger.info(f"query {row}: resuming from step {start}")
+        for step in range(start, self.cfg.num_steps):
+            if step > 0 and step % self.cfg.lr_decay_interval == 0:
+                lr *= self.cfg.lr_decay
+            indices = self._sample_indices(gen, train_pool)
             hx = self.hvp(x, indices)
-            residual = {
-                n: (hx[n] + self.damping[n] * x[n] - q[n])[None] for n in self.names
-            }
-            if step % 50 == 0 or step == self.cfg.num_steps - 1:
-                objective = torch.stack(
-                    [
-                        (x[n] @ (hx[n] + self.damping[n] * x[n])) / 2 - x[n] @ q[n]
-                        for n in self.names
-                    ]
-                ).sum()
+            obj, scale_free = self._objective(x, q, hx)
+            objectives.append(obj)
+            if val_indices is not None:
+                val_obj, val_sf = self._objective(x, q, self.hvp(x, val_indices))
+                val_objectives.append(val_obj)
                 self.logger.info(
-                    f"query {row} step {step}: objective {objective.item():.6g}"
+                    f"query {row} step {step}: objective {obj:.6g}, "
+                    f"scale-free objective {scale_free:.6g}, "
+                    f"val objective {val_obj:.6g}, "
+                    f"val scale-free objective {val_sf:.6g}"
                 )
-            direction = self.preconditioner.apply(residual)
+                track_objectives = val_objectives
+            else:
+                self.logger.info(
+                    f"query {row} step {step}: objective {obj:.6g}, "
+                    f"scale-free objective {scale_free:.6g}"
+                )
+                track_objectives = objectives
+            if self.cfg.keep_best and (
+                best is None or track_objectives[-1] < best["objective"]
+            ):
+                best = {
+                    "step": step,
+                    "objective": track_objectives[-1],
+                    "x": {n: x[n].detach().to("cpu", copy=True) for n in self.names},
+                }
             for n in self.names:
-                buf[n].mul_(self.cfg.momentum).add_(direction[n][0])
-                x[n].sub_(buf[n], alpha=lr)
+                residual = hx.pop(n) + self.damping[n] * x[n] - q[n].to(self.device)
+                direction = self.preconditioner.apply({n: residual[None]})[n][0]
+                velocity = buf[n].to(self.device).mul_(self.cfg.momentum)
+                velocity.add_(direction)
+                x[n].sub_(velocity, alpha=lr)
+                buf[n] = velocity.to(self.store_device)
+            if self._stalled(track_objectives):
+                self.logger.info(
+                    f"query {row}: objective stopped falling at step {step}"
+                )
+                break
+            interval = self.cfg.checkpoint_interval
+            if interval and (step + 1) % interval == 0:
+                self._save_state(
+                    row,
+                    step + 1,
+                    objectives,
+                    x=x,
+                    momentum=buf,
+                    lr=lr,
+                    generator=gen.get_state(),
+                    **({"val_objectives": val_objectives} if val_indices else {}),
+                    **({f"best_{k}": v for k, v in best.items()} if best else {}),
+                )
+        if self.cfg.keep_best and best is not None:
+            final_indices = (
+                val_indices
+                if val_indices is not None
+                else self._sample_indices(gen, train_pool)
+            )
+            final_obj, _ = self._objective(x, q, self.hvp(x, final_indices))
+            if best["objective"] < final_obj:
+                self.logger.info(
+                    f"query {row}: keeping the iterate of step {best['step']} "
+                    f"(objective {best['objective']:.6g} vs final {final_obj:.6g})"
+                )
+                x = {n: best["x"][n].to(x[n]) for n in self.names}
         return x
+
+    def _stalled(self, objectives: list[float]) -> bool:
+        """Whether the mean objective over the last window fell by no more than
+        ``early_stop_tol`` of the mean over the window before."""
+        w = self.cfg.early_stop_window
+        if not w or len(objectives) < 2 * w:
+            return False
+        before = float(np.mean(objectives[-2 * w : -w]))
+        last = float(np.mean(objectives[-w:]))
+        return before - last <= self.cfg.early_stop_tol * abs(before)
+
+    def _settings(self) -> dict:
+        """Settings a saved state must share to be resumed."""
+        keep = ("solver", "loss_reduction", "lr", "momentum", "batch_size")
+        keep += ("lr_decay", "lr_decay_interval", "seed")
+        keep += ("keep_best", "val_batch_size")
+        return {k: getattr(self.cfg, k) for k in keep} | {
+            "query_path": str(self.paths.query_path),
+            "init_path": str(self.paths.init_path),
+            "damping": {n: float(d) for n, d in self.damping.items()},
+        }
+
+    def _state_file(self, row: int) -> Path | None:
+        if not self.cfg.checkpoint_interval or not self.paths.checkpoint_path:
+            return None
+        return Path(self.paths.checkpoint_path) / f"query_{row}.pt"
+
+    def _save_state(self, row: int, step: int, objectives: list[float], **values):
+        """Save a query's solver state, with each dict of tensors moved to the CPU."""
+        path = self._state_file(row)
+        if path is None or self.hvp.rank != 0:
+            return
+        path.parent.mkdir(parents=True, exist_ok=True)
+        state = {"step": step, "objectives": objectives, "settings": self._settings()}
+        for k, v in values.items():
+            state[k] = {n: v[n].cpu() for n in self.names} if isinstance(v, dict) else v
+        tmp = path.with_suffix(".tmp")
+        torch.save(state, tmp)
+        tmp.replace(path)
+
+    def _load_state(self, row: int) -> dict | None:
+        path = self._state_file(row)
+        if path is None or not path.exists():
+            return None
+        state = torch.load(path)
+        if state["settings"] != self._settings():
+            self.logger.warning(f"query {row}: {path} has other settings; ignoring it")
+            return None
+        return state
+
+    def _damped_product(
+        self, v: dict[str, Tensor], indices: list[int]
+    ) -> dict[str, Tensor]:
+        """``(H_B + D) v`` on the documents ``indices``."""
+        hv = self.hvp(v, indices)
+        return {n: hv[n] + self.damping[n] * v[n] for n in self.names}
+
+    def _precondition_module(self, name: str, r: Tensor) -> Tensor:
+        return self.preconditioner.apply({name: r[None]})[name][0]
+
+    def _precondition(self, r: dict[str, Tensor]) -> dict[str, Tensor]:
+        return {n: self._precondition_module(n, r[n]) for n in self.names}
+
+    def _dot(self, u: dict[str, Tensor], v: dict[str, Tensor]) -> float:
+        return sum((u[n].double() @ v[n].double()).item() for n in self.names)
+
+    def _cg(
+        self, q: dict[str, Tensor], x: dict[str, Tensor], row: int, indices: list[int]
+    ):
+        """Preconditioned conjugate gradients on the documents ``indices``.
+
+        Holds ``q``, ``x`` and ``r`` on ``store_device`` and preconditions one
+        module at a time so ``factors_on_cpu`` bounds GPU solver state to ``p``
+        and ``ap`` (matching SGD's two-vector footprint).
+        """
+        orig_device = next(iter(x.values())).device
+        device = getattr(self, "device", orig_device)
+        store_device = getattr(self, "store_device", orig_device)
+        q = {n: q[n].to(store_device) for n in self.names}
+
+        state = self._load_state(row)
+        if state is not None:
+            start, objectives, rz = state["step"], state["objectives"], state["rz"]
+            x = {n: state["x"][n].to(store_device, x[n].dtype) for n in self.names}
+            r = {
+                n: state["residual"][n].to(store_device, x[n].dtype) for n in self.names
+            }
+            p = {n: state["direction"][n].to(device, x[n].dtype) for n in self.names}
+            self.logger.info(f"query {row}: resuming from step {start}")
+        else:
+            x_dev = {n: x[n].to(device) for n in self.names}
+            ax = self._damped_product(x_dev, indices)
+            del x_dev
+            x = {n: x[n].to(store_device) for n in self.names}
+            r, p = {}, {}
+            rz = 0.0
+            for n in self.names:
+                r_n = q[n] - ax.pop(n).to(store_device)
+                z_n = self._precondition_module(n, r_n)
+                rz += (r_n.to(z_n.device, torch.float64) @ z_n.double()).item()
+                r[n] = r_n
+                p[n] = z_n.to(device, copy=True)
+            start, objectives = 0, []
+        for step in range(start, self.cfg.num_steps):
+            # With r = q - (H_B + D) x, the objective is -(q + r)^T x / 2.
+            objectives.append(-(self._dot(q, x) + self._dot(r, x)) / 2)
+            self.logger.info(f"query {row} step {step}: objective {objectives[-1]:.6g}")
+            ap = self._damped_product(p, indices)
+            pap = self._dot(p, ap)
+            if pap <= 0:
+                self.logger.warning(f"query {row} step {step}: curvature {pap:.3g}")
+                break
+            alpha = rz / pap
+            z = {}
+            rz_new = 0.0
+            for n in self.names:
+                ap_n = ap.pop(n)
+                x[n].add_(p[n].to(store_device), alpha=alpha)
+                r[n].sub_(ap_n.to(store_device), alpha=alpha)
+                z_n = self._precondition_module(n, r[n])
+                rz_new += (r[n].to(z_n.device, torch.float64) @ z_n.double()).item()
+                z[n] = z_n.to(store_device)
+            rz, rz_old = rz_new, rz
+            if rz == 0:
+                self.logger.info(f"query {row}: residual reached 0 at step {step}")
+                break
+            beta = rz / rz_old
+            for n in self.names:
+                p[n].mul_(beta).add_(z.pop(n).to(device))
+            if self._stalled(objectives):
+                self.logger.info(
+                    f"query {row}: objective stopped falling at step {step}"
+                )
+                break
+            interval = self.cfg.checkpoint_interval
+            if interval and (step + 1) % interval == 0:
+                self._save_state(
+                    row, step + 1, objectives, x=x, residual=r, direction=p, rz=rz
+                )
+        return {n: x[n].to(orig_device) for n in self.names}
 
     def run(self, rows: range):
         query = load_gradients(self.paths.query_path)
@@ -267,12 +570,17 @@ class Astra:
             shape=init.shape,
         )
         for row in rows:
-            q = self._read_row(query, query_offsets, row)
-            x = self._read_row(init, offsets, row)
+            # Read query (and CG's iterate) onto store_device so factors_on_cpu
+            # keeps them off the GPU
+            q = self._read_row(query, query_offsets, row, self.store_device)
+            x_device = self.store_device if self.cfg.solver == "cg" else self.device
+            x = self._read_row(init, offsets, row, x_device)
             x = self.refine(q, x, row)
-            for n in self.names:
-                out[row, slice(*offsets[n])] = x[n].cpu().numpy()
-            out.flush()
+            # Under FSDP every rank refines every row to the same solution
+            if self.hvp.rank == 0:
+                for n in self.names:
+                    out[row, slice(*offsets[n])] = x[n].cpu().numpy()
+                out.flush()
 
 
 def astra_worker(
@@ -286,12 +594,17 @@ def astra_worker(
     ev_correction: bool,
 ):
     """Refine this rank's share of the queries; each rank holds the full
-    factors, so no process group is needed."""
+    factors. Under FSDP the ranks refine every query together, each taking a
+    share of every batch's documents."""
     device = get_device(local_rank)
     if torch.cuda.is_available():
         torch.cuda.set_device(device)
 
     num_queries = load_gradients(paths.init_path).shape[0]
-    per_rank = math.ceil(num_queries / world_size)
-    rows = range(rank * per_rank, min((rank + 1) * per_rank, num_queries))
+    if index_cfg.fsdp:
+        init_dist(rank, local_rank, world_size)
+        rows = range(num_queries)
+    else:
+        per_rank = math.ceil(num_queries / world_size)
+        rows = range(rank * per_rank, min((rank + 1) * per_rank, num_queries))
     Astra(paths, index_cfg, inversion_cfg, astra_cfg, ev_correction, device).run(rows)

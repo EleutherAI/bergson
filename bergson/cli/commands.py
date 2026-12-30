@@ -6,9 +6,10 @@ import lower-level commands for config serialization without importing the
 corresponding CLI entrypoint.
 """
 
+import warnings
 from dataclasses import dataclass
 from pathlib import Path
-from typing import cast
+from typing import ClassVar, cast
 
 from simple_parsing import Serializable
 from simple_parsing.helpers.serialization import register_decoding_fn
@@ -19,6 +20,7 @@ from ..config.config import (
     HessianConfig,
     HessianPipelineConfig,
     IndexConfig,
+    LissaConfig,
     MetasmoothnessConfig,
     MixConfig,
     PreprocessConfig,
@@ -34,6 +36,7 @@ from ..config.config import (
 from ..config.config_io import save_run_config
 from ..config.validation import LDSConfig, migrate_query_config
 from ..diagnose import DiagnoseConfig, diagnose
+from ..gnh_unroll.cli import GnhUnrollConfig, run_gnh_unroll
 from ..hessians.hessian_approximations import approximate_hessians
 from ..magic import MagicConfig, run_magic
 from ..magic.metasmoothness import run_metasmoothness
@@ -41,8 +44,9 @@ from ..process_grads import mix_autocorrelation_matrices
 from ..query.query_index import query
 from ..recall.recall import run_recall
 from ..score.score import score_dataset
+from ..training.run import run_training
 from ..utils.worker_utils import validate_run_path
-from ..validate import evaluate_retrained
+from ..validate import evaluate_retrained, run_validation
 
 register_decoding_fn(cast(type, str | list[str]), lambda v: v)
 
@@ -101,8 +105,8 @@ class Build(Serializable):
 
 
 @dataclass
-class Ekfac(Serializable):
-    """Run the full EKFAC influence pipeline end-to-end."""
+class Influence(Serializable):
+    """Run the Hessian-preconditioned influence pipeline end-to-end."""
 
     index_cfg: IndexConfig
 
@@ -138,6 +142,26 @@ class Ekfac(Serializable):
         )
 
 
+# TODO Lucia Quirke delete 12/2026
+@dataclass
+class Ekfac(Influence):
+    """Deprecated name of ``influence``."""
+
+    def execute(self):
+        warnings.warn(
+            "The `ekfac` command is deprecated; use `influence`",
+            FutureWarning,
+            stacklevel=2,
+        )
+        Influence(
+            self.index_cfg,
+            self.hessian_cfg,
+            self.score_cfg,
+            self.preprocess_cfg,
+            self.hessian_pipeline_cfg,
+        ).execute()
+
+
 @dataclass
 class Hessian(Serializable):
     """Approximate Hessian matrices using KFAC or EKFAC."""
@@ -153,32 +177,66 @@ class Hessian(Serializable):
 
 
 @dataclass
+class Lissa(Serializable):
+    """Run LiSSA influence (damped Gauss-Newton Hessian) end-to-end."""
+
+    index_cfg: IndexConfig
+
+    score_cfg: ScoreConfig
+
+    preprocess_cfg: PreprocessConfig
+
+    lissa_cfg: LissaConfig
+
+    def execute(self):
+        from ..hessians.lissa import lissa_pipeline
+
+        save_run_config(self, self.index_cfg.run_path)
+        lissa_pipeline(
+            self.index_cfg, self.score_cfg, self.preprocess_cfg, self.lissa_cfg
+        )
+
+
+def validate_run_scores(cfg: ValidationConfig):
+    """Run ``validate`` on ``<run_path>/scores`` with ``cfg``'s training options."""
+    run_path = Path(cfg.run_path)
+    base = run_path / "retrained" / "base"
+    shared = {
+        k: v
+        for k, v in cfg.to_dict().items()
+        if k in ValidationConfig.__dataclass_fields__
+    }
+    Validate.from_dict(
+        shared
+        | {
+            "scores": str(run_path / "scores"),
+            "baseline_model": str(base) if base.exists() else "",
+            "resume": True,
+        }
+    ).execute()
+    # The validation step wrote its own config over this run's.
+    save_run_config(cfg, run_path)
+
+
+@dataclass
+class GnhUnroll(GnhUnrollConfig):
+    """Run unrolled Gauss-Newton attribution through an AdamW training run."""
+
+    cli_name: ClassVar[str] = "gnh-unroll"
+
+    def execute(self):
+        run_gnh_unroll(self)
+
+
+@dataclass
 class Magic(MagicConfig):
     """Run MAGIC attribution."""
 
     def execute(self):
         """Run MAGIC attribution, then validate the scores unless skipped."""
         run_magic(self)
-        if self.skip_validation:
-            return
-
-        run_path = Path(self.run_path)
-        base = run_path / "retrained" / "base"
-        shared = {
-            k: v
-            for k, v in self.to_dict().items()
-            if k in ValidationConfig.__dataclass_fields__
-        }
-        Validate.from_dict(
-            shared
-            | {
-                "scores": str(run_path / "scores"),
-                "baseline_model": str(base) if base.exists() else "",
-                "resume": True,
-            }
-        ).execute()
-        # The validation step wrote its own config over this run's.
-        save_run_config(self, run_path)
+        if not self.skip_validation:
+            validate_run_scores(self)
 
 
 @dataclass
@@ -341,7 +399,7 @@ class Train(TrainingConfig):
 
     def execute(self):
         """Train the model."""
-        run_magic(self)
+        run_training(self)
 
 
 @dataclass
@@ -385,9 +443,6 @@ class Validate(ValidationConfig):
         if isinstance(self.method, LDSConfig) and self.method.subsets == "bank":
             evaluate_retrained(self, self.method.paths, score_path=self.scores)
         else:
-            run_magic(
-                self,
-                score_path=self.scores,
-                validate=True,
-                baseline_model=self.baseline_model,
+            run_validation(
+                self, score_path=self.scores, baseline_model=self.baseline_model
             )

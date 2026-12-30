@@ -39,8 +39,13 @@ def run(rank: int, world_size: int, port: int, owned: bool, out: dict):
     processor = GradientProcessor()
     process_autocorrelation_matrices(processor, hessians, NUM_ROWS, SIZES, rank)
     if rank == 0:
+        # As arrays: a tensor sent through a manager hangs on macOS.
         out.update(
-            hessians=dict(processor.hessians), eigen=dict(processor.hessians_eigen)
+            hessians={n: h.numpy() for n, h in processor.hessians.items()},
+            eigen={
+                n: tuple(t.numpy() for t in pair)
+                for n, pair in processor.hessians_eigen.items()
+            },
         )
     dist.destroy_process_group()
 
@@ -56,7 +61,7 @@ def test_eigen_matches_summed_gram(owned: bool):
 
     for name in SIZES:
         expected = full_gram(name, world_size)
-        torch.testing.assert_close(out["hessians"][name], expected)
-        eigvals, eigvecs = out["eigen"][name]
+        torch.testing.assert_close(torch.from_numpy(out["hessians"][name]), expected)
+        eigvals, eigvecs = map(torch.from_numpy, out["eigen"][name])
         torch.testing.assert_close(eigvals, torch.linalg.eigvalsh(expected))
         torch.testing.assert_close(eigvecs @ torch.diag(eigvals) @ eigvecs.mT, expected)

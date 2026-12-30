@@ -4,8 +4,8 @@ import pytest
 import torch
 import torchopt
 
-from bergson.magic.data_stream import DataStream
-from bergson.magic.trainer import Trainer
+from bergson.training.data_stream import DataStream
+from bergson.training.trainer import Trainer
 from bergson.utils.logging import wandb_log_fn
 
 

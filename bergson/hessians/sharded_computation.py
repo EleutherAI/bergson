@@ -1,9 +1,17 @@
+import math
+import threading
+from collections import deque
+from typing import Callable, Hashable, TypeVar
+
+import safetensors.torch
 import torch
 import torch.distributed as dist
 from jaxtyping import Float
 from torch import Tensor
 
 from bergson.utils.utils import get_device
+
+K = TypeVar("K", bound=Hashable)
 
 
 def shard_bounds(dim: int, rank: int, world_size: int) -> tuple[int, int]:
@@ -52,18 +60,63 @@ def gather_batch_shapes(*sizes: int, device: str | torch.device) -> list[list[in
     return gathered.view(dist.get_world_size(), len(sizes)).tolist()
 
 
-def gather_to_owner(x: Tensor, rows: int, owner: int) -> Tensor | None:
-    """Stack every rank's ``x`` on ``owner``, each padded with zero rows to
-    ``rows`` so the ranks send the same shape; ``None`` on the other ranks."""
-    padded = x.new_zeros(rows, *x.shape[1:])
-    padded[: x.shape[0]] = x
-    if dist.get_rank() != owner:
-        dist.gather(padded, dst=owner)
-        return None
+def local_modules(sizes: dict[K, int], budget: float) -> set[K]:
+    """The keys of ``sizes`` whose factors every rank keeps, smallest first
+    while their sizes in bytes fit in ``budget``. Every rank computes the same
+    set."""
+    kept, used = set(), 0
+    for name in sorted(sizes, key=lambda n: (sizes[n], n)):
+        if used + sizes[name] > budget:
+            break
+        kept.add(name)
+        used += sizes[name]
+    return kept
 
-    stacked = padded.new_empty(dist.get_world_size() * rows, *x.shape[1:])
-    dist.gather(padded, list(stacked.split(rows)), dst=owner)
-    return stacked
+
+class OwnerGathers:
+    """Gathers of every rank's rows to a module's owner, sent without waiting
+    for them to arrive, so ranks don't stop for each other at every module.
+
+    Each gather's ``then`` runs on the owner with the stacked rows, in the
+    order the gathers were sent. At most ``max_bytes`` of rows wait at once."""
+
+    def __init__(self, max_bytes: int = 1 << 30):
+        self.max_bytes = max_bytes
+        self.pending: deque = deque()
+        self.bytes = 0
+
+    def send(
+        self, x: Tensor, rows: int, owner: int, then: Callable[[Tensor], None]
+    ) -> None:
+        """Send ``x`` padded with zero rows to ``rows``, so the ranks send the
+        same shape."""
+        padded = x.new_zeros(rows, *x.shape[1:])
+        padded[: x.shape[0]] = x
+        stacked = None
+        if dist.get_rank() == owner:
+            stacked = padded.new_empty(dist.get_world_size() * rows, *x.shape[1:])
+            work = dist.gather(
+                padded, list(stacked.split(rows)), dst=owner, async_op=True
+            )
+        else:
+            work = dist.gather(padded, dst=owner, async_op=True)
+        nbytes = padded.nbytes + (stacked.nbytes if stacked is not None else 0)
+        self.pending.append((work, padded, stacked, then, nbytes))
+        self.bytes += nbytes
+        while self.bytes > self.max_bytes and len(self.pending) > 1:
+            self._finish()
+
+    def flush(self) -> None:
+        """Wait for every gather sent and run the owners' ``then``."""
+        while self.pending:
+            self._finish()
+
+    def _finish(self) -> None:
+        work, _, stacked, then, nbytes = self.pending.popleft()
+        work.wait()
+        self.bytes -= nbytes
+        if stacked is not None:
+            then(stacked)
 
 
 def owned_to_row_shards(
@@ -72,34 +125,131 @@ def owned_to_row_shards(
     owners: dict[str, int],
     dtype: torch.dtype,
     device: str | torch.device,
+    max_bytes: int = 1 << 31,
 ) -> dict[str, Tensor]:
     """This rank's row shard of every matrix, on the CPU, from ``owned``, the
-    matrices this rank owns in full. One matrix at a time is sent from its owner,
-    which sends each rank only its rows."""
+    matrices this rank owns in full. The matrices go in groups of at most
+    ``max_bytes``, each one all-to-all exchange of every owner's rows for every
+    rank."""
     rank, world_size = dist.get_rank(), dist.get_world_size()
-    shards = {}
+    itemsize = torch.empty((), dtype=dtype).element_size()
+    shards: dict[str, Tensor] = {}
+
+    def bounds(name: str, r: int) -> tuple[int, int]:
+        return shard_bounds(shapes[name][0], r, world_size)
+
+    def numel(name: str, r: int) -> int:
+        start, end = bounds(name, r)
+        return (end - start) * math.prod(shapes[name][1:])
+
+    groups, group, group_bytes = [], [], 0
     for name, shape in shapes.items():
-        owner = owners[name]
-        # Rank 0's shard is the largest; the others are padded to its size so
-        # every rank receives the same shape.
-        _, rows = shard_bounds(shape[0], 0, world_size)
-        received = torch.empty((rows, *shape[1:]), device=device, dtype=dtype)
-        blocks = None
-        if rank == owner:
-            full = owned[name].to(device, dtype).contiguous()
-            blocks = []
-            for r in range(world_size):
-                block = full[slice(*shard_bounds(shape[0], r, world_size))]
-                if len(block) < rows:
-                    block = torch.cat(
-                        [block, block.new_zeros(rows - len(block), *shape[1:])]
-                    )
-                blocks.append(block)
-        dist.scatter(received, blocks, src=owner)
-        start, end = shard_bounds(shape[0], rank, world_size)
-        shards[name] = received[: end - start].cpu()
-        del received, blocks
-    return shards
+        nbytes = math.prod(shape) * itemsize
+        if group and group_bytes + nbytes > max_bytes:
+            groups.append(group)
+            group, group_bytes = [], 0
+        group.append(name)
+        group_bytes += nbytes
+    if group:
+        groups.append(group)
+
+    for group in groups:
+        mine = {
+            name: owned[name].to(device, dtype)
+            for name in group
+            if owners[name] == rank
+        }
+        send = [
+            matrix[slice(*bounds(name, r))].flatten()
+            for r in range(world_size)
+            for name, matrix in mine.items()
+        ]
+        send_sizes = [sum(numel(name, r) for name in mine) for r in range(world_size)]
+        recv_names = [
+            [name for name in group if owners[name] == src] for src in range(world_size)
+        ]
+        recv_sizes = [sum(numel(name, rank) for name in names) for names in recv_names]
+        received = torch.empty(sum(recv_sizes), device=device, dtype=dtype)
+        dist.all_to_all_single(
+            received,
+            torch.cat(send) if send else received.new_empty(0),
+            recv_sizes,
+            send_sizes,
+        )
+        del send, mine
+        received = received.cpu()
+        offset = 0
+        for names in recv_names:
+            for name in names:
+                start, end = bounds(name, rank)
+                count = numel(name, rank)
+                # A copy of its own, since safetensors won't save shared storage
+                shards[name] = (
+                    received[offset : offset + count]
+                    .view(end - start, *shapes[name][1:])
+                    .clone()
+                )
+                offset += count
+    # Every shard in the order of ``shapes``, as before
+    return {name: shards[name] for name in shapes}
+
+
+def restore_sums(label: str, saved: dict[str, Tensor], sums: dict[str, Tensor]):
+    """Copy a checkpoint's ``saved`` running sums into ``sums`` in place, so a
+    fit with different modules or sharding is an error."""
+    if saved.keys() != sums.keys():
+        raise ValueError(f"Saved {label} modules do not match this fit")
+    for name, tensor in saved.items():
+        # copy_ would broadcast a single saved row into the whole sum.
+        if tensor.shape != sums[name].shape:
+            raise ValueError(f"Saved {label} for {name} has another shape")
+        sums[name].copy_(tensor)
+
+
+class BackgroundSaves:
+    """Files written on a thread, so the fit goes on while the disk works.
+
+    ``save`` serializes the tensors at once, which holds the interpreter for
+    the copy, and writes the bytes on the thread, which releases it."""
+
+    def __init__(self):
+        self.threads: list[threading.Thread] = []
+        self.errors: list[BaseException] = []
+
+    def save(self, tensors: dict[str, Tensor], path: str) -> None:
+        data = safetensors.torch.save(
+            {k: v.cpu().contiguous() for k, v in tensors.items()}
+        )
+
+        def write():
+            try:
+                with open(path, "wb") as f:
+                    f.write(data)
+            except BaseException as e:
+                self.errors.append(e)
+
+        # Not a daemon, so a crash elsewhere leaves the file to finish
+        thread = threading.Thread(target=write)
+        thread.start()
+        self.threads.append(thread)
+
+    def wait(self) -> None:
+        """Wait for every file, raising the first error a write hit."""
+        for thread in self.threads:
+            thread.join()
+        self.threads.clear()
+        if self.errors:
+            raise self.errors[0]
+
+
+def save_shards(
+    tensors: dict[str, Tensor], path: str, saves: BackgroundSaves | None
+) -> None:
+    """Save ``tensors`` to ``path`` on ``saves``' thread, or now when none is given."""
+    if saves is None:
+        safetensors.torch.save_file(tensors, path)
+    else:
+        saves.save(tensors, path)
 
 
 class ShardedMul:
