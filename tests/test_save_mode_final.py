@@ -1,6 +1,6 @@
 """Tests for save_mode='final': post-training state only, no trajectory."""
 
-from bergson.magic.trainer import next_save_index
+from bergson.training.trainer import next_save_index
 
 
 def test_final_schedules_nothing_before_the_end():

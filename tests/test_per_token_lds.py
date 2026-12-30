@@ -13,7 +13,7 @@ import torch
 from datasets import Dataset
 
 from bergson.data import load_scores_loss_signed
-from bergson.magic.data_stream import DataStream
+from bergson.training.data_stream import DataStream
 
 
 def test_datastream_serves_reweighted_per_token_weights():
@@ -122,7 +122,7 @@ def test_datastream_indexes_per_token_weights_by_example():
 def test_pad_rows_get_a_synthetic_example_id():
     """Pad rows copy the last example, so they are routed to one synthetic
     example id past the real ones and its weight row is zeroed."""
-    from bergson.magic.data_stream import pad_dataset_to_batch_size
+    from bergson.training.data_stream import pad_dataset_to_batch_size
 
     data = Dataset.from_dict({"input_ids": [[1, 2]] * 3, "example_ids": [2, 0, 1]})
     padded, _, padding = pad_dataset_to_batch_size(data, 4, 3, "Train", 0)

@@ -40,15 +40,15 @@ from .config.validation import (
     WeightStepConfig,
 )
 from .data import load_scores_loss_signed, pad_and_tensor
-from .magic.data_stream import (
+from .training.data_stream import (
     DataStream,
     Padding,
     mask_padded_rows,
     pad_dataset_to_batch_size,
 )
-from .magic.fsdp import full_state_dict
-from .magic.grad_accum import loss_denom, split_batch
-from .magic.trainer import TrainerState, prepare_trainer
+from .training.fsdp import full_state_dict
+from .training.grad_accum import loss_denom, split_batch
+from .training.trainer import TrainerState, prepare_trainer
 from .utils.csv_writer import CSVWriter
 from .utils.utils import get_device, simple_parse_kwargs_string
 from .utils.worker_utils import apply_logit_scale, setup_data_pipeline

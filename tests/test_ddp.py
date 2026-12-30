@@ -15,7 +15,7 @@ from transformers import AutoConfig, AutoModelForCausalLM
 from bergson.distributed import grad_tree
 from bergson.magic import BackwardState, DataStream, Trainer
 from bergson.magic.cli import compute_query_gradients
-from bergson.magic.data_stream import pad_dataset_to_batch_size
+from bergson.training.data_stream import pad_dataset_to_batch_size
 from bergson.utils.math import weighted_causal_lm_ce
 from bergson.validate import mean_query_loss, per_doc_query_losses
 

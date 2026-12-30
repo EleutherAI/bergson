@@ -56,19 +56,24 @@ from .config import MagicConfig
 
 if TYPE_CHECKING:
     from ..gnh_unroll.config import GnhUnrollConfig
-from .data_stream import (
+from ..training.data_stream import (
     DataStream,
     Padding,
     mask_padded_rows,
     pad_dataset_to_batch_size,
 )
-from .fsdp import full_state_dict
-from .grad_accum import accumulate_grads
+from ..training.fsdp import full_state_dict
+from ..training.grad_accum import accumulate_grads
+from ..training.trainer import (
+    BackwardState,
+    TrainerState,
+    prepare_trainer,
+    write_lr_history,
+)
 from .score_plot import (
     plot_score_trajectory,
     score_rows_by_step,
 )
-from .trainer import BackwardState, TrainerState, prepare_trainer, write_lr_history
 
 
 def compute_query_gradients(
