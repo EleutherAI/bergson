@@ -18,7 +18,7 @@ import torch
 import torch.nn as nn
 from torch import Tensor
 
-from bergson.batched_experts import (
+from bergson.moe.batched_experts import (
     EXPERT_SUMS_ATTR,
     ExpertLayer,
     ExpertSums,

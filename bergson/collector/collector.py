@@ -26,7 +26,6 @@ from torch.utils.hooks import RemovableHandle
 from tqdm.auto import tqdm
 from transformers import PreTrainedModel
 
-from bergson.batched_experts import EXPERT_SUMS_ATTR, ExpertLayer
 from bergson.collector.hadamard import hadamard_project
 from bergson.collector.projection_matrix import random_matrix
 from bergson.config import AttentionConfig, HessianConfig, IndexConfig
@@ -40,6 +39,7 @@ from bergson.gradients import (
 )
 from bergson.hessians.preconditioner import FactoredPreconditioner
 from bergson.moe import expert_layers, is_routed
+from bergson.moe.batched_experts import EXPERT_SUMS_ATTR, ExpertLayer
 from bergson.spans import position_spans, routed_span_gather, span_gather
 from bergson.utils.logger import get_logger
 from bergson.utils.peft import set_peft_enabled

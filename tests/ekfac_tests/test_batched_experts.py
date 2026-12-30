@@ -12,8 +12,8 @@ import torch.distributed as dist
 import torch.multiprocessing as mp
 import torch.nn as nn
 
-import bergson.batched_experts as batched_experts
 import bergson.hessians.expert_sums as expert_sums
+import bergson.moe.batched_experts as batched_experts
 from bergson.collector.collector import HookCollectorBase
 from bergson.gradients import GradientProcessor
 from bergson.hessians.eigenvectors import LambdaCollector

@@ -11,14 +11,14 @@ import torch
 import torch.distributed as dist
 from torch import Tensor
 
-from bergson.batched_experts import (
+from bergson.hessians.sharded_computation import gather_batch_shapes
+from bergson.moe import NUM_EXAMPLES_ATTR
+from bergson.moe.batched_experts import (
     EXPERT_SUMS_ATTR,
     MAX_ELEMENTS,
     ExpertLayer,
     group_by_size,
 )
-from bergson.hessians.sharded_computation import gather_batch_shapes
-from bergson.moe import NUM_EXAMPLES_ATTR
 
 if TYPE_CHECKING:
     from bergson.hessians.eigenvectors import LambdaCollector
@@ -106,7 +106,7 @@ class RoutedCounts:
 
 class ExpertSums(ABC, Generic[C]):
     """Takes the rows of one MoE layer's experts from
-    :func:`bergson.batched_experts.run_experts`."""
+    :func:`bergson.moe.batched_experts.run_experts`."""
 
     def __init__(self, layer: ExpertLayer, collector: C):
         self.layer = layer
