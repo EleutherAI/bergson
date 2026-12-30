@@ -1,0 +1,44 @@
+# Per-token training gradient EK-FAC with the EK-FAC factors fit on the base model (gpt2, before fine-tuning)
+# rather than on the fine-tuned model. The query gradients (../ekfac.yaml's, before preconditioning) and the training
+# gradients are the fine-tuned model's, as in ekfac_gradient_tokens.yaml; only the Hessian changes.
+# Row t of a chunk is the per-token gradient at position t (token_influence: gradient), which carries position t's
+# effect on the loss of every later token.
+# Run with `bergson examples/gpt2_wikitext_leaderboard/tokens/ekfac_base_model_gradient_tokens.yaml`
+
+run_path: runs/compare_wikitext/tokens/ekfac_base_model_gradient_tokens
+steps:
+  - hessian:
+      index_cfg: &index
+        run_path: runs/compare_wikitext/tokens/ekfac_base_model_gradient_tokens/hessian
+        model: gpt2
+        overwrite: false
+        token_batch_size: 1024
+        max_batch_size: 64
+        filter_modules: "lm_head"
+        distributed:
+          nproc_per_node: 4
+          nnode: 1
+        data:
+          dataset: EleutherAI/bergson-wikitext-512-chunks
+          split: "train"
+          chunk_length: 0
+      hessian_cfg:
+        method: kfac
+        ev_correction: true
+  - score:
+      index_cfg:
+        <<: *index
+        run_path: runs/compare_wikitext/tokens/ekfac_base_model_gradient_tokens/scores
+        model: runs/compare_wikitext/interval/exported/checkpoint-72
+        attribute_tokens: true
+      score_cfg:
+        query_path: runs/compare_wikitext/ekfac/query
+        token_influence: gradient
+        batch_size: 1024
+        query_batch_size: 64
+      preprocess_cfg:
+        unit_normalize: false
+        hessian_path: runs/compare_wikitext/tokens/ekfac_base_model_gradient_tokens/hessian
+        ev_correction: true
+        inversion_cfg:
+          damping_factor: 0.1
