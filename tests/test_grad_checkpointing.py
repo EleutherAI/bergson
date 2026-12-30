@@ -26,29 +26,33 @@ BATCHES = [[0, 1], [2]]
 FILTER = "*.conv1d,*_latent_proj"
 
 
+def nemotron_h_config() -> NemotronHConfig:
+    return NemotronHConfig(
+        vocab_size=64,
+        hidden_size=32,
+        layers_block_type=["mamba", "moe", "attention"],
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        head_dim=8,
+        intermediate_size=16,
+        n_routed_experts=4,
+        num_experts_per_tok=2,
+        moe_intermediate_size=16,
+        moe_shared_expert_intermediate_size=16,
+        moe_latent_size=8,
+        ssm_state_size=8,
+        mamba_num_heads=8,
+        mamba_head_dim=8,
+        n_groups=1,
+        use_mamba_kernels=False,
+    )
+
+
 def network(family: str) -> PreTrainedModel:
     model: Any
     if family == "nemotron_h":
         torch.manual_seed(0)
-        config = NemotronHConfig(
-            vocab_size=64,
-            hidden_size=32,
-            layers_block_type=["mamba", "moe", "attention"],
-            num_attention_heads=4,
-            num_key_value_heads=2,
-            head_dim=8,
-            intermediate_size=16,
-            n_routed_experts=4,
-            num_experts_per_tok=2,
-            moe_intermediate_size=16,
-            moe_shared_expert_intermediate_size=16,
-            moe_latent_size=8,
-            ssm_state_size=8,
-            mamba_num_heads=8,
-            mamba_head_dim=8,
-            n_groups=1,
-            use_mamba_kernels=False,
-        )
+        config = nemotron_h_config()
         model = AutoModelForCausalLM.from_config(config).eval()
         expand_moe(model, "model.layers.1.mixer.experts")
     else:

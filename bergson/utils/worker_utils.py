@@ -7,6 +7,7 @@ from typing import Mapping
 import numpy as np
 import pandas as pd
 import torch
+import torch.distributed as dist
 from datasets import Dataset
 from peft import (
     PeftConfig,
@@ -17,6 +18,7 @@ from peft import (
 )
 from peft.mapping import PEFT_TYPE_TO_CONFIG_MAPPING
 from torch.distributed.fsdp import fully_shard
+from torch.distributed.tensor import init_device_mesh
 from transformers import (
     AutoConfig,
     AutoModelForCausalLM,
@@ -40,7 +42,7 @@ from bergson.data import (
 from bergson.format import apply_format
 from bergson.gradients import GradientProcessor, Normalizer
 from bergson.moe import expand_moe
-from bergson.training.shard_load import lora_init
+from bergson.training.shard_load import ShardReader, lora_init, materialize_buffers
 from bergson.utils import assert_type, get_layer_list, weighted_causal_lm_ce
 from bergson.utils.utils import get_device, simple_parse_kwargs_string
 
@@ -168,10 +170,12 @@ def setup_model_and_peft(
     device_map_auto: bool = False,
     apply_fsdp: bool = True,
     meta_init: bool = False,
+    load_slices: bool = True,
     **model_kwargs,
 ) -> tuple[PreTrainedModel | PeftModel, set | None]:
     """Handle model loading, quantization, FSDP, and PEFT detection"""
     apply_force_math_sdp(cfg)
+    original_model_kwargs = dict(model_kwargs)
 
     local_rank = cfg.distributed.local_rank
 
@@ -229,12 +233,38 @@ def setup_model_and_peft(
 
     model_kwargs.update(simple_parse_kwargs_string(cfg.model_kwargs))
 
+    # Under FSDP each rank can read just its slice of a safetensors checkpoint
+    reader = None
+    if (
+        cfg.fsdp
+        and apply_fsdp
+        and load_slices
+        and not meta_init
+        and dist.is_initialized()
+        and dtype != "auto"
+        and quantization_config is None
+        and pretrained_peft_config is None
+        and cfg.revision is None
+    ):
+        try:
+            reader = ShardReader(
+                base_model_path,
+                dist.get_world_size(),
+                dist.get_rank(),
+                getattr(cfg, "seed", 0),
+            )
+        except FileNotFoundError:
+            pass
+    meta_init = meta_init or reader is not None
+
     if meta_init:
         config = AutoConfig.from_pretrained(
             base_model_path, revision=cfg.revision, **model_kwargs
         )
         with torch.device("meta"):
             model = AutoModelForCausalLM.from_config(config, dtype=dtype)
+        if reader is not None:
+            reader.map_names(model)
     else:
         if quantization_config is None and stores_mxfp4_weights(
             base_model_path, revision=cfg.revision, **model_kwargs
@@ -301,9 +331,32 @@ def setup_model_and_peft(
 
     # Apply FSDP if needed
     if cfg.fsdp and apply_fsdp:
+        # On the device the model runs on, which need not be the accelerator
+        # torch would pick
+        device = torch.device(get_device(local_rank))
+        if reader is not None and not reader.covers(model):
+            # Some parameter is stored under another name, so load it whole
+            reader.close()
+            return setup_model_and_peft(
+                cfg,
+                device_map_auto,
+                apply_fsdp,
+                load_slices=False,
+                **original_model_kwargs,
+            )
+        if reader is not None:
+            materialize_buffers(model, model.config, device)
+
+        mesh = None
+        if dist.is_initialized():
+            mesh = init_device_mesh(device.type, (dist.get_world_size(),))
         for layer in get_layer_list(model):  # type: ignore
-            fully_shard(layer)
-        fully_shard(model)
+            fully_shard(layer, mesh=mesh)
+        fully_shard(model, mesh=mesh)
+
+        if reader is not None:
+            reader.fill(model, device)
+            reader.close()
 
     return model, target_modules  # type: ignore
 

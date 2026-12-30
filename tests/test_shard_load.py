@@ -1,7 +1,18 @@
-import torch
-from safetensors.torch import save_file
-from transformers import GPTNeoXConfig, GPTNeoXForCausalLM
+import socket
 
+import torch
+import torch.distributed as dist
+import torch.multiprocessing as mp
+from safetensors.torch import save_file
+from transformers import (
+    AutoConfig,
+    AutoModelForCausalLM,
+    GPTNeoXConfig,
+    GPTNeoXForCausalLM,
+)
+
+import bergson.utils.worker_utils as worker_utils
+from bergson.config import IndexConfig
 from bergson.training.shard_load import (
     ShardReader,
     chunk_bounds,
@@ -88,3 +99,92 @@ def test_new_adapter_starts_from_lora_init(tmp_path):
         assert torch.equal(param.cpu(), expected), path
     other = adapter(seed=4)
     assert any(not torch.equal(weights[n], other[n]) for n in weights)
+
+
+def test_reader_follows_the_names_transformers_stores(tmp_path):
+    """Nemotron-H's checkpoint renames its parameters and holds one tensor per
+    expert; Mixtral's also joins two of them, which no slice can be read from."""
+    from tests.test_grad_checkpointing import nemotron_h_config
+    from tests.test_moe import build_model
+
+    torch.manual_seed(0)
+    AutoModelForCausalLM.from_config(nemotron_h_config()).save_pretrained(
+        tmp_path / "nemotron_h"
+    )
+    build_model("mixtral").save_pretrained(tmp_path / "mixtral")
+
+    def meta_model(name):
+        with torch.device("meta"):
+            return AutoModelForCausalLM.from_config(
+                AutoConfig.from_pretrained(tmp_path / name)
+            )
+
+    truth = AutoModelForCausalLM.from_pretrained(tmp_path / "nemotron_h").state_dict()
+    model = meta_model("nemotron_h")
+    world = 3
+    readers = [ShardReader(tmp_path / "nemotron_h", world, r) for r in range(world)]
+    for reader in readers:
+        reader.map_names(model)
+        assert reader.covers(model)
+    for path, param in model.named_parameters():
+        pieces = [reader.local(path, param) for reader in readers]
+        assert torch.equal(torch.cat(pieces), truth[path]), path
+
+    reader = ShardReader(tmp_path / "mixtral", 1, 0)
+    reader.map_names(meta_model("mixtral"))
+    assert not reader.covers(meta_model("mixtral"))
+
+
+IDS = torch.tensor([[3, 9, 27, 17, 51, 26, 14, 42], [1, 2, 3, 4, 5, 6, 7, 8]])
+
+
+def _logits(model_path: str, fsdp: bool) -> torch.Tensor:
+    cfg = IndexConfig(
+        run_path="unused",
+        model=model_path,
+        precision="fp32",
+        fsdp=fsdp,
+        moe_experts="model.layers.1.mixer.experts",
+    )
+    model, _ = worker_utils.setup_model_and_peft(cfg)
+    with torch.no_grad():
+        return model(IDS.to(model.device)).logits.cpu()
+
+
+def _load_on_rank(rank: int, world_size: int, port: int, model_path: str, out: str):
+    dist.init_process_group(
+        "gloo",
+        init_method=f"tcp://127.0.0.1:{port}",
+        rank=rank,
+        world_size=world_size,
+    )
+
+    def whole_load(*args, **kwargs):
+        raise AssertionError("a rank loaded the whole checkpoint")
+
+    worker_utils.AutoModelForCausalLM.from_pretrained = whole_load
+    torch.save(_logits(model_path, fsdp=True), f"{out}.{rank}")
+    dist.destroy_process_group()
+
+
+def test_fsdp_ranks_load_only_their_slices(tmp_path, monkeypatch):
+    """Under FSDP no rank loads the whole checkpoint, and the model computes
+    what a model loaded whole in one process does."""
+    from tests.test_grad_checkpointing import nemotron_h_config
+
+    # Gloo can't gather CUDA tensors
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "")
+    torch.manual_seed(0)
+    model_path = str(tmp_path / "model")
+    AutoModelForCausalLM.from_config(nemotron_h_config()).save_pretrained(model_path)
+
+    world_size = 2
+    with socket.socket() as s:
+        s.bind(("", 0))
+        port = s.getsockname()[1]
+    out = str(tmp_path / "logits")
+    mp.spawn(_load_on_rank, args=(world_size, port, model_path, out), nprocs=world_size)
+
+    expected = _logits(model_path, fsdp=False)
+    for rank in range(world_size):
+        torch.testing.assert_close(torch.load(f"{out}.{rank}"), expected)
