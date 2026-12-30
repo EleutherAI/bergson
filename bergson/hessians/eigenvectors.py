@@ -388,13 +388,14 @@ class LambdaCollector(HookCollectorBase):
         if self.owners is not None:
             restore_sums("eigenvalue_corrections", saved, self.eigenvalue_corrections)
             return
-        # A single process creates each module's correction, on the CPU, the
-        # first time its hooks run.
+        # A single process keeps the corrections of the modules in ``local`` on
+        # the device and creates the others, on the CPU, the first time their
+        # hooks run.
         if not saved.keys() <= self.target_info.keys():
             raise ValueError("Saved eigenvalue_corrections modules do not match")
-        self.eigenvalue_corrections = {
-            name: tensor.to("cpu", self.dtype) for name, tensor in saved.items()
-        }
+        for name, tensor in saved.items():
+            device = self.device if name in self.local else "cpu"
+            self.eigenvalue_corrections[name] = tensor.to(device, self.dtype)
 
     def process_batch(self, indices: list[int], **kwargs) -> None:
         """No per-batch processing needed for lambda collection."""
