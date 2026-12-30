@@ -163,7 +163,8 @@ def _cpu_ddp_worker(
         scores = _run_magic(
             model, dataset, ckpt_dir=ckpt_dir, batch_size=batch_size, lr=lr
         )
-        result_dict[rank] = scores
+        # As an array: a tensor sent through a manager hangs on macOS.
+        result_dict[rank] = scores.numpy()
     finally:
         if dist.is_initialized():
             dist.destroy_process_group()
@@ -218,7 +219,7 @@ def test_ddp_matches_single_process_multistep():
             join=True,
         )
 
-    actual = result_dict[0]
+    actual = torch.from_numpy(result_dict[0])
 
     torch.testing.assert_close(
         actual,

@@ -223,17 +223,27 @@ def setup_model_and_peft(
         with torch.device("meta"):
             model = AutoModelForCausalLM.from_config(config, dtype=dtype)
     else:
+        # A None quantization_config replaces the one a quantized checkpoint
+        # such as gpt-oss carries, and its quantized weights then load as
+        # random values.
+        if quantization_config is not None:
+            model_kwargs["quantization_config"] = quantization_config
         # Hub kernels, which recent transformers enables whenever `kernels` is
         # installed, have no double backward, so MAGIC and Hessian-vector
         # products would silently drop e.g. GPT-2's GELU curvature.
         model = AutoModelForCausalLM.from_pretrained(
             base_model_path,
             device_map=device_map,
-            quantization_config=quantization_config,
             dtype=dtype,
             revision=cfg.revision,
             **{"use_kernels": False, **model_kwargs},
         )
+        # transformers dequantizes such a checkpoint to bf16 whatever dtype
+        # is requested, and a layer can't mix the two.
+        if model.dtype != torch.bfloat16:
+            for param in model.parameters():
+                if param.dtype == torch.bfloat16:
+                    param.data = param.data.to(model.dtype)
     apply_logit_scale(model, getattr(cfg, "logit_scale", 1.0))
     loss_reduction = getattr(cfg, "loss_reduction", "mean")
     model.loss_function = partial(weighted_causal_lm_ce, reduction=loss_reduction)
