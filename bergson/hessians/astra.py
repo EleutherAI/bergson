@@ -5,6 +5,7 @@ SGD preconditioned by that same inverse."""
 import json
 import math
 import warnings
+from collections.abc import Iterable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
@@ -410,9 +411,11 @@ class Astra:
                     "objective": track_objectives[-1],
                     "x": {n: x[n].detach().to("cpu", copy=True) for n in self.names},
                 }
-            for n in self.names:
-                residual = hx.pop(n) + self.damping[n] * x[n] - q[n].to(self.device)
-                direction = self._precondition_module(n, residual)
+            residuals = (
+                hx.pop(n) + self.damping[n] * x[n] - q[n].to(self.device)
+                for n in self.names
+            )
+            for n, direction in zip(self.names, self._preconditioned(residuals)):
                 velocity = buf[n].to(self.device).mul_(self.cfg.momentum)
                 velocity.add_(direction.to(self.device))
                 x[n].sub_(velocity, alpha=lr)
@@ -506,22 +509,32 @@ class Astra:
         hv = self.hvp(v, indices)
         return {n: hv[n] + self.damping[n] * v[n] for n in self.names}
 
-    def _precondition_module(self, name: str, r: Tensor) -> Tensor:
-        """``r`` with module ``name``'s factored inverse applied. Among ranks
-        that refine every query together, the rank holding the module's factors
-        applies them and broadcasts the result to the other ranks."""
+    def _preconditioned(self, residuals: Iterable[Tensor]) -> Iterator[Tensor]:
+        """Each module's residual with its factored inverse applied, in the order
+        of ``self.names``, from ``residuals`` in that order. Ranks that refine
+        every query together precondition the modules whose factors they hold,
+        every rank at the same time, then each module's rank broadcasts its
+        result to the other ranks."""
         if not getattr(self, "shared", False):
-            return self.preconditioner.apply({name: r[None]})[name][0]
-        if self.owner[name] == dist.get_rank():
-            out = self.preconditioner.apply({name: r[None]})[name][0]
-            out = out.to(self.device, r.dtype)
-        else:
-            out = torch.empty(r.shape, dtype=r.dtype, device=self.device)
-        dist.broadcast(out, src=self.owner[name])
-        return out
-
-    def _precondition(self, r: dict[str, Tensor]) -> dict[str, Tensor]:
-        return {n: self._precondition_module(n, r[n]) for n in self.names}
+            for n, r in zip(self.names, residuals):
+                yield self.preconditioner.apply({n: r[None]})[n][0]
+            return
+        rank = dist.get_rank()
+        own: dict[str, Tensor] = {}
+        like: dict[str, tuple[torch.Size, torch.dtype]] = {}
+        for n, r in zip(self.names, residuals):
+            like[n] = (r.shape, r.dtype)
+            if self.owner[n] == rank:
+                out = self.preconditioner.apply({n: r[None]})[n][0]
+                own[n] = out.to(self.store_device, r.dtype)
+        for n in self.names:
+            shape, dtype = like[n]
+            if n in own:
+                out = own.pop(n).to(self.device)
+            else:
+                out = torch.empty(shape, dtype=dtype, device=self.device)
+            dist.broadcast(out, src=self.owner[n])
+            yield out
 
     def _dot(self, u: dict[str, Tensor], v: dict[str, Tensor]) -> float:
         return sum((u[n].double() @ v[n].double()).item() for n in self.names)
@@ -557,10 +570,10 @@ class Astra:
             r, p = {}, {}
             rz = 0.0
             for n in self.names:
-                r_n = q[n] - ax.pop(n).to(store_device)
-                z_n = self._precondition_module(n, r_n)
-                rz += (r_n.to(z_n.device, torch.float64) @ z_n.double()).item()
-                r[n] = r_n
+                r[n] = q[n] - ax.pop(n).to(store_device)
+            z = self._preconditioned(r[n] for n in self.names)
+            for n, z_n in zip(self.names, z):
+                rz += (r[n].to(z_n.device, torch.float64) @ z_n.double()).item()
                 p[n] = z_n.to(device, copy=True)
             start, objectives = 0, []
         for step in range(start, self.cfg.num_steps):
@@ -573,13 +586,13 @@ class Astra:
                 self.logger.warning(f"query {row} step {step}: curvature {pap:.3g}")
                 break
             alpha = rz / pap
+            for n in self.names:
+                x[n].add_(p[n].to(store_device), alpha=alpha)
+                r[n].sub_(ap.pop(n).to(store_device), alpha=alpha)
             z = {}
             rz_new = 0.0
-            for n in self.names:
-                ap_n = ap.pop(n)
-                x[n].add_(p[n].to(store_device), alpha=alpha)
-                r[n].sub_(ap_n.to(store_device), alpha=alpha)
-                z_n = self._precondition_module(n, r[n])
+            preconditioned = self._preconditioned(r[n] for n in self.names)
+            for n, z_n in zip(self.names, preconditioned):
                 rz_new += (r[n].to(z_n.device, torch.float64) @ z_n.double()).item()
                 z[n] = z_n.to(store_device)
             rz, rz_old = rz_new, rz
