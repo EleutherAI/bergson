@@ -191,9 +191,10 @@ def test_fsdp_ranks_load_only_their_slices(tmp_path, monkeypatch):
         torch.testing.assert_close(torch.load(f"{out}.{rank}"), expected)
 
 
-def test_fsdp_builds_the_checkpoints_own_model_code(tmp_path, monkeypatch):
-    """With ``trust_remote_code`` the slices are read into the model class the
-    checkpoint ships, not the one transformers has for its model type."""
+def test_fsdp_builds_the_model_from_pretrained_would(tmp_path, monkeypatch):
+    """The slices are read into a model in evaluation mode and, with
+    ``trust_remote_code``, of the class the checkpoint ships rather than the one
+    transformers has for its model type."""
     monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "")
     config = LlamaConfig(
         vocab_size=64,
@@ -223,3 +224,4 @@ def test_fsdp_builds_the_checkpoints_own_model_code(tmp_path, monkeypatch):
     finally:
         dist.destroy_process_group()
     assert "OwnLlama" in type(model).__name__
+    assert not any(module.training for module in model.modules())
