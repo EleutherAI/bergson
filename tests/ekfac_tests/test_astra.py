@@ -363,8 +363,8 @@ def test_astra_sharing_documents_matches_unshared(solve, solver, sharing):
 @pytest.mark.parametrize("solver", ["sgd", "cg"])
 @pytest.mark.parametrize("sharing", [None, "share_documents"])
 def test_astra_device_map_auto_matches_one_gpu(solve, solver, sharing):
-    """A model spread over its process's share of the GPUs, in one process or in
-    two that share the documents, reaches the solutions of one GPU per process."""
+    """With ``device_map_auto``, one process over all four GPUs or two processes
+    over two GPUs each reach the solutions of one GPU per process."""
     refine, init = solve
     one_gpu = refine(solver, sharing, False)
     spread = refine(solver, sharing, False, device_map_auto=True)
