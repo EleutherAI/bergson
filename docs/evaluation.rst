@@ -84,6 +84,16 @@ data:
 To evaluate using an existing bank of retrained models, set ``subsets: bank``
 and ``paths: [runs/bank]`` in the LDS method config.
 
+To build a bank of retrained models in ``runs/bank`` without precomputed scores:
+
+.. code-block:: bash
+
+   bergson validate runs/bank --model EleutherAI/pythia-14m \
+       --method lds --fraction 0.05 --count 100 --save_models true
+
+When attribution scores aren't passed in with ``--scores``, ``validation.csv``
+has no ``score_sum`` column and ``summary.csv`` isn't written.
+
 Weight steps
 ~~~~~~~~~~~~
 
