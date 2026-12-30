@@ -9,6 +9,7 @@ from transformers import (
     AutoModelForCausalLM,
     GPTNeoXConfig,
     GPTNeoXForCausalLM,
+    LlamaConfig,
 )
 
 import bergson.utils.worker_utils as worker_utils
@@ -188,3 +189,37 @@ def test_fsdp_ranks_load_only_their_slices(tmp_path, monkeypatch):
     expected = _logits(model_path, fsdp=False)
     for rank in range(world_size):
         torch.testing.assert_close(torch.load(f"{out}.{rank}"), expected)
+
+
+def test_fsdp_builds_the_checkpoints_own_model_code(tmp_path, monkeypatch):
+    """With ``trust_remote_code`` the slices are read into the model class the
+    checkpoint ships, not the one transformers has for its model type."""
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "")
+    config = LlamaConfig(
+        vocab_size=64,
+        hidden_size=16,
+        intermediate_size=32,
+        num_hidden_layers=2,
+        num_attention_heads=2,
+    )
+    config.update({"auto_map": {"AutoModelForCausalLM": "modeling_own.OwnLlama"}})
+    AutoModelForCausalLM.from_config(config).save_pretrained(tmp_path / "model")
+    (tmp_path / "model" / "modeling_own.py").write_text(
+        "from transformers import LlamaForCausalLM\n\n\n"
+        "class OwnLlama(LlamaForCausalLM):\n    pass\n"
+    )
+    cfg = IndexConfig(
+        run_path="unused",
+        model=str(tmp_path / "model"),
+        model_kwargs="trust_remote_code=True",
+        precision="fp32",
+        fsdp=True,
+    )
+    dist.init_process_group(
+        "gloo", init_method=f"file://{tmp_path / 'store'}", rank=0, world_size=1
+    )
+    try:
+        model, _ = worker_utils.setup_model_and_peft(cfg)
+    finally:
+        dist.destroy_process_group()
+    assert "OwnLlama" in type(model).__name__

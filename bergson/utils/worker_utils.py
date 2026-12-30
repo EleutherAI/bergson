@@ -262,7 +262,11 @@ def setup_model_and_peft(
             base_model_path, revision=cfg.revision, **model_kwargs
         )
         with torch.device("meta"):
-            model = AutoModelForCausalLM.from_config(config, dtype=dtype)
+            model = AutoModelForCausalLM.from_config(
+                config,
+                dtype=dtype,
+                trust_remote_code=model_kwargs.get("trust_remote_code"),
+            )
         if reader is not None:
             reader.map_names(model)
     else:
