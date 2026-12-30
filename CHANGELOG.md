@@ -1,6 +1,43 @@
 # CHANGELOG
 
 
+## v2.16.0 (2026-12-30)
+
+### Bug Fixes
+
+- Start a new LoRA adapter from the same weights with and without FSDP
+  ([#658](https://github.com/EleutherAI/bergson/pull/658),
+  [`1cb2337`](https://github.com/EleutherAI/bergson/commit/1cb2337315dd5c8be0162ba78dec2ac24b7d713d))
+
+### Features
+
+- Optional gradient checkpointing in Hessian fits and gradient collection
+  ([#656](https://github.com/EleutherAI/bergson/pull/656),
+  [`5b479f9`](https://github.com/EleutherAI/bergson/commit/5b479f9c5a8323201e19f1f2a3df692e069273dc))
+
+### Performance Improvements
+
+- Compute the loss only at labeled positions, in chunks
+  ([#655](https://github.com/EleutherAI/bergson/pull/655),
+  [`cd1441e`](https://github.com/EleutherAI/bergson/commit/cd1441ed3af12bc5fc45097371c492bc44a84e87))
+
+- Stop the backward pass at the first module a collector gathers
+  ([#662](https://github.com/EleutherAI/bergson/pull/662),
+  [`7e462e1`](https://github.com/EleutherAI/bergson/commit/7e462e1c1c3861327eead61b3ca4c6b11b87b4ac))
+
+### Refactoring
+
+- Build the unrolled Gauss-Newton worker from the shared run steps
+  ([#661](https://github.com/EleutherAI/bergson/pull/661),
+  [`5592ef9`](https://github.com/EleutherAI/bergson/commit/5592ef9a9d5b14ca24766d62b87963ccf41ab343))
+
+### Testing
+
+- Load tiny test models from copies under EleutherAI
+  ([#659](https://github.com/EleutherAI/bergson/pull/659),
+  [`d41d3fd`](https://github.com/EleutherAI/bergson/commit/d41d3fd7842c55a098d9a6475dbdbeb969718a67))
+
+
 ## v2.15.0 (2026-12-30)
 
 ### Bug Fixes
