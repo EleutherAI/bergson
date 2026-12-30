@@ -210,3 +210,64 @@ class DataStream:
     def __reversed__(self):
         for i in reversed(range(len(self))):
             yield self[i]
+
+
+def attach_doc_ids_if_missing(dataset: Dataset) -> Dataset:
+    """Ensure the dataset has a ``doc_ids`` column.
+
+    ``doc_ids`` is a per-row list of length ``max_seq_len`` giving the
+    document id of every token position in that row. Chunked/packed
+    datasets already have it (multiple docs may share a chunk). For
+    one-doc-per-row datasets the column is synthesized as
+    ``[row_index] * max_seq_len`` so the two cases look identical to
+    downstream code (DataStream indexing, per-doc aggregation via
+    ``scatter_add(doc_ids, scores)``).
+
+    No-op if ``doc_ids`` is already present.
+    """
+    if "doc_ids" in dataset.column_names:
+        return dataset
+    if "length" in dataset.column_names:
+        seq_len = max(dataset["length"])
+    else:
+        seq_len = max(len(row) for row in dataset["input_ids"])
+    return dataset.map(
+        lambda _, idx: {"doc_ids": [idx] * seq_len},
+        with_indices=True,
+        desc="Attaching doc_ids",
+    )
+
+
+def attach_example_ids(dataset: Dataset) -> Dataset:
+    """Number the rows so per-token weights and scores keep one row per
+    example across the shuffled epochs. No-op if ``example_ids`` is present."""
+    if "example_ids" in dataset.column_names:
+        return dataset
+    return dataset.add_column("example_ids", list(range(len(dataset))))
+
+
+def shuffled_epochs(
+    dataset: Dataset, seed: int, num_epochs: int, epoch_doc_offset: int = 0
+) -> Dataset:
+    """Concatenate `num_epochs` independently shuffled copies of `dataset`.
+
+    Each epoch is seeded off `seed`, so the full sequence is reproducible:
+    MAGIC's backward pass replays these exact steps. A nonzero
+    `epoch_doc_offset` adds `epoch * epoch_doc_offset` to epoch `epoch`'s
+    doc_ids, so each epoch's pass over a document gets its own weight.
+    """
+    assert num_epochs >= 1, f"num_epochs must be >= 1, got {num_epochs}"
+    epochs = []
+    for epoch in range(num_epochs):
+        shuffled = dataset.shuffle(seed=seed + epoch)
+        if epoch_doc_offset and epoch:
+            shuffled = shuffled.map(
+                lambda batch, offset: {
+                    "doc_ids": [[d + offset for d in row] for row in batch["doc_ids"]]
+                },
+                batched=True,
+                fn_kwargs={"offset": epoch * epoch_doc_offset},
+                desc=f"Numbering epoch {epoch} doc_ids",
+            )
+        epochs.append(shuffled)
+    return concatenate_datasets(epochs)

@@ -21,13 +21,14 @@ from torchopt.pytree import tree_iter
 from bergson.config.config import QuerySetConfig
 from bergson.distributed import grad_tree
 from bergson.magic import BackwardState, DataStream, Trainer
-from bergson.magic.cli import compute_per_query_magic_scores, compute_query_gradients
+from bergson.magic.cli import compute_per_query_magic_scores
 from bergson.magic.config import MagicConfig
 from bergson.training.data_stream import (
     Padding,
     mask_padded_rows,
     pad_dataset_to_batch_size,
 )
+from bergson.training.query import compute_query_gradients
 from bergson.utils.math import weighted_causal_lm_ce
 from bergson.validate import mean_query_loss, per_doc_query_losses
 

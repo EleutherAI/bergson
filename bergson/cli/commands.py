@@ -44,8 +44,9 @@ from ..process_grads import mix_autocorrelation_matrices
 from ..query.query_index import query
 from ..recall.recall import run_recall
 from ..score.score import score_dataset
+from ..training.run import run_training
 from ..utils.worker_utils import validate_run_path
-from ..validate import evaluate_retrained
+from ..validate import evaluate_retrained, run_validation
 
 register_decoding_fn(cast(type, str | list[str]), lambda v: v)
 
@@ -398,7 +399,7 @@ class Train(TrainingConfig):
 
     def execute(self):
         """Train the model."""
-        run_magic(self)
+        run_training(self)
 
 
 @dataclass
@@ -433,9 +434,6 @@ class Validate(ValidationConfig):
         if isinstance(self.method, LDSConfig) and self.method.subsets == "bank":
             evaluate_retrained(self, self.method.paths, score_path=self.scores)
         else:
-            run_magic(
-                self,
-                score_path=self.scores,
-                validate=True,
-                baseline_model=self.baseline_model,
+            run_validation(
+                self, score_path=self.scores, baseline_model=self.baseline_model
             )
