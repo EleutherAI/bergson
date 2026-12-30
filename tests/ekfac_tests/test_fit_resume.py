@@ -136,7 +136,15 @@ def _count_batches(monkeypatch) -> list[int]:
     return counts
 
 
-def _fit_ekfac(model, run_path, seed=0, docs=DOCS, batches=None, hessian_dtype="fp32"):
+def _fit_ekfac(
+    model,
+    run_path,
+    seed=0,
+    docs=DOCS,
+    batches=None,
+    hessian_dtype="fp32",
+    local_factor_memory=0.0,
+):
     ds = Dataset.from_dict({"input_ids": docs, "length": [len(d) for d in docs]})
     index_cfg = IndexConfig(run_path=str(run_path), include_bias=False)
     index_cfg.partial_run_path.mkdir(parents=True, exist_ok=True)
@@ -156,6 +164,7 @@ def _fit_ekfac(model, run_path, seed=0, docs=DOCS, batches=None, hessian_dtype="
             ev_correction=True,
             checkpoint_interval=1,
             hessian_dtype=hessian_dtype,
+            local_factor_memory=local_factor_memory,
         ),
         target_modules=target_modules,
         attention_cfgs={},
@@ -194,12 +203,15 @@ def test_resume_after_a_phase_with_other_settings_is_an_error(
         _fit_ekfac(model, tmp_path, hessian_dtype="fp64")
 
 
+# With a GPU, 0.2 keeps every correction of this model on the device.
+@pytest.mark.parametrize("local_factor_memory", [0.0, 0.2])
 @pytest.mark.parametrize("phase", ["covariance", "eigendecomposition", "ev_correction"])
 def test_fit_resumed_in_each_phase_matches_uninterrupted(
-    tmp_path, model, monkeypatch, phase
+    tmp_path, model, monkeypatch, phase, local_factor_memory
 ):
     model = model.to(get_device(0))
-    full = _fit_ekfac(model, tmp_path / "full")
+    fit = {"local_factor_memory": local_factor_memory}
+    full = _fit_ekfac(model, tmp_path / "full", **fit)
 
     with monkeypatch.context() as m:
         if phase == "covariance":
@@ -209,10 +221,10 @@ def test_fit_resumed_in_each_phase_matches_uninterrupted(
         else:
             _crash_after(m, 2, num_passes=1)
         with pytest.raises(RuntimeError, match="interrupted"):
-            _fit_ekfac(model, tmp_path / "resumed")
+            _fit_ekfac(model, tmp_path / "resumed", **fit)
     with monkeypatch.context() as m:
         counts = _count_batches(m)
-        resumed = _fit_ekfac(model, tmp_path / "resumed", seed=1)
+        resumed = _fit_ekfac(model, tmp_path / "resumed", seed=1, **fit)
     # Only the batches after the last save are run again: two of the four in
     # the interrupted pass, none in a pass that finished.
     assert (

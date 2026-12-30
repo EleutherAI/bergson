@@ -37,6 +37,7 @@ from bergson.hessians.eigenvectors import (
 from bergson.hessians.foof import FoofCollector
 from bergson.hessians.kfac import CovarianceCollector
 from bergson.hessians.shampoo import ShampooCollector
+from bergson.hessians.sharded_computation import BackgroundSaves
 from bergson.hessians.tkfac import TraceCovarianceCollector
 from bergson.utils.utils import (
     convert_precision_to_torch,
@@ -345,6 +346,10 @@ def fit_factored_hessians(
         "path": path,
     }
 
+    # The shards are written while the fit goes on
+    saves = BackgroundSaves()
+    kwargs["saves"] = saves
+
     # A resumed fit only reruns the phases its marker does not record.
     settings = None
     if hessian_cfg.checkpoint_interval > 0:
@@ -364,7 +369,7 @@ def fit_factored_hessians(
         if isinstance(collector, CovarianceCollector):
             num_positions = collector.num_positions
         _release_device_memory()
-        _save_phase(path, "covariance", num_positions, settings, device)
+        _save_phase(path, "covariance", num_positions, settings, device, saves)
 
     dist.barrier() if dist.is_initialized() else None
 
@@ -372,6 +377,7 @@ def fit_factored_hessians(
     world_size = dist.get_world_size() if dist.is_initialized() else 1
 
     if not do_eigendecomposition:
+        saves.wait()
         return
 
     total_processed = torch.load(
@@ -392,6 +398,7 @@ def fit_factored_hessians(
                 os.path.join(path, "eigen_activation_sharded"),
                 collector.dtype,
                 num_positions=num_positions,
+                saves=saves,
             )
             eigenvectors_g, eigenvalues_g = eigendecompose_owned(
                 collector.S_cov_dict,
@@ -401,6 +408,7 @@ def fit_factored_hessians(
                 os.path.join(path, "eigen_gradient_sharded"),
                 collector.dtype,
                 num_positions=num_positions,
+                saves=saves,
             )
             eigenvectors = (eigenvectors_a, eigenvectors_g)
         else:
@@ -426,8 +434,9 @@ def fit_factored_hessians(
             world_size=world_size,
             num_documents=len(data),
             num_positions=num_positions,
+            saves=saves,
         )
-        _save_phase(path, "eigendecomposition", num_positions, settings, device)
+        _save_phase(path, "eigendecomposition", num_positions, settings, device, saves)
 
     if hessian_cfg.ev_correction and finished < 3:
         # Without eigenvectors in memory, the collector reads them from `path`.
@@ -438,7 +447,8 @@ def fit_factored_hessians(
             eigenvectors=eigenvectors,
         )
         _release_device_memory()
-        _save_phase(path, "ev_correction", num_positions, settings, device)
+        _save_phase(path, "ev_correction", num_positions, settings, device, saves)
+    saves.wait()
 
 
 FIT_PHASES = ("covariance", "eigendecomposition", "ev_correction")
@@ -450,12 +460,15 @@ def _save_phase(
     num_positions: dict[str, int] | None,
     settings: dict | None,
     device: torch.device,
+    saves: BackgroundSaves,
 ):
     """Record that the fit under ``path`` finished ``phase``, with the counts
     the later phases divide by and each rank's RNG state, so a resume can start
     after it. ``settings`` is None when the fit is not checkpointed."""
     if settings is None:
         return
+    # A resume reads the phase's files, so they are whole before it is recorded.
+    saves.wait()
     rank = dist.get_rank() if dist.is_initialized() else 0
     # Named by phase so it always matches the marker, even if a crash comes
     # between writing the two.
@@ -525,12 +538,14 @@ def collect_hessians(
     path: str | None = None,
     num_documents: int = 1,
     eigenvectors: tuple[dict[str, Tensor], dict[str, Tensor]] | None = None,
+    saves: BackgroundSaves | None = None,
 ) -> HookCollectorBase:
     """
     Compute Hessian approximations using the hooks specified in the collector.
     If ev_correction is True, uses LambdaCollector to compute eigenvalue corrections.
     ``path`` overrides where the collector writes. ``eigenvectors`` are passed to
-    the LambdaCollector. Returns the finished collector.
+    the LambdaCollector. The K-FAC collectors save their shards on ``saves``'
+    thread when given. Returns the finished collector.
     """
 
     hessian_dtype = convert_precision_to_torch(hessian_cfg.hessian_dtype)
@@ -544,16 +559,26 @@ def collect_hessians(
         "processor": GradientProcessor(include_bias=index_cfg.include_bias),
         "dtype": hessian_dtype,
     }
+    local_bytes = 0.0
+    if torch.cuda.is_available():
+        total = torch.cuda.get_device_properties(torch.cuda.current_device())
+        local_bytes = hessian_cfg.local_factor_memory * total.total_memory
     desc = f"Approximating Hessians with {hessian_cfg.method}"
     if ev_correction:
         collector = LambdaCollector(
             **collector_args,
+            local_bytes=local_bytes,
             eigen_path=eigen_path,
             output_subdir=output_subdir,
             num_documents=num_documents,
             eigenvectors=eigenvectors,
+            saves=saves,
         )
         desc += " (eigenvalue correction)"
+    elif hessian_cfg.method == "kfac":
+        collector = CovarianceCollector(
+            **collector_args, local_bytes=local_bytes, saves=saves
+        )
     else:
         collector = HESSIAN_APPROXIMATIONS[hessian_cfg.method](**collector_args)
 
