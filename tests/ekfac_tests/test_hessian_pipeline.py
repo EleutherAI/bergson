@@ -6,6 +6,7 @@ import torch
 
 from bergson.config import (
     DataConfig,
+    DistributedConfig,
     HessianConfig,
     HessianPipelineConfig,
     IndexConfig,
@@ -46,6 +47,7 @@ def test_hessian_pipeline_resume_reruns_interrupted_steps(tmp_path):
                 token_batch_size=512,
                 precision="fp32",
                 filter_modules="embed_out",
+                distributed=DistributedConfig(nproc_per_node=1),
             ),
             HessianConfig(method="kfac", ev_correction=True, use_dataset_labels=True),
             ScoreConfig(batch_size=64),
@@ -93,6 +95,7 @@ def test_hessian_pipeline_reruns_over_finished_outputs(tmp_path):
                 token_batch_size=512,
                 precision="fp32",
                 filter_modules="embed_out",
+                distributed=DistributedConfig(nproc_per_node=1),
                 overwrite=True,
             ),
             HessianConfig(method="kfac", ev_correction=True, use_dataset_labels=True),

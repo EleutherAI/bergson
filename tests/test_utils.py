@@ -5,11 +5,6 @@ from torch import nn
 from bergson.utils.utils import get_gradient_dtype
 
 
-def test_get_gradient_dtype_single_dtype():
-    model = nn.Linear(4, 4, dtype=torch.bfloat16)
-    assert get_gradient_dtype(model) is torch.bfloat16
-
-
 @pytest.mark.parametrize(
     ("dtypes", "expected"),
     [
