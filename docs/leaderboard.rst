@@ -147,6 +147,8 @@ Per-token attribution scores, which attribute each training token's loss term, e
      - 0.677 [0.650, 0.704]
    * - EKFAC (training gradient)
      - 0.669 [0.643, 0.695]
+   * - EKFAC (training gradient, base model factors)
+     - 0.545 [0.516, 0.574]
    * - TrackStar (no optimizer correction, projection 64)
      - 0.492 [0.467, 0.517]
    * - Gradient cosine similarity
@@ -164,7 +166,7 @@ Per-token attribution scores, which attribute each training token's loss term, e
    * - Qwen3-Embedding-8B semantic search
      - 0.008 [0.006, 0.010]
 
-The training gradient rows score each position by its training gradient (``token_influence: gradient``) rather than by the loss on the next token. Their per-token scores sum to the EKFAC and gradient dot product document scores, so their LDS is those rows'.
+The training gradient rows score each position by its training gradient (``token_influence: gradient``) rather than by the loss on the next token. The per-token scores of the EKFAC (training gradient) and gradient dot product (training gradient) rows sum to the EKFAC and gradient dot product document scores, so their LDS is those rows'. The base model factors row fits the EKFAC factors on GPT-2 before fine-tuning and scores the fine-tuned model's query and training gradients with them; its LDS is 0.337 [0.306, 0.364].
 
 Configs and per-query statistics are in `examples/gpt2_wikitext_leaderboard/tokens <https://github.com/EleutherAI/bergson/tree/main/examples/gpt2_wikitext_leaderboard/tokens>`_.
 
