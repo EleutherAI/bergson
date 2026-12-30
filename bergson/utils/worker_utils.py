@@ -352,6 +352,7 @@ def setup_model_and_peft(
             )
         if reader is not None:
             materialize_buffers(model, model.config, device)
+            reader.load_buffers(model)
 
         mesh = None
         if dist.is_initialized():

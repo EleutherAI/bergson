@@ -1200,6 +1200,7 @@ def prepare_trainer(cfg: TrainingConfig, rank: int, schedule: Callable):
             cfg.model, dist.get_world_size(), dist.get_rank(), cfg.seed
         )
         try:
+            reader.load_buffers(model)
             with mesh:
                 model = simple_fsdp(model, reader, get_device(rank))
         finally:

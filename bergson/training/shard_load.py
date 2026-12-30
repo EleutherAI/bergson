@@ -147,6 +147,16 @@ class ShardReader:
             for path, param in model.named_parameters():
                 param.to_local().copy_(self.local(path, param))  # type: ignore[attr-defined]
 
+    def load_buffers(self, model: torch.nn.Module) -> None:
+        """Copy the buffers stored in the checkpoint, such as the correction bias
+        of an expert router, which every rank holds whole."""
+        with torch.no_grad():
+            for path, buffer in model.named_buffers():
+                key = checkpoint_key(path)
+                key = self.sources.get(key, [key])[0]
+                if key in self.weight_map:
+                    buffer.copy_(self._tensor(key))
+
     def local(self, path: str, param: torch.Tensor) -> torch.Tensor:
         """This rank's dim-0 slice of ``path``, on ``param``'s dtype."""
         lo, hi = chunk_bounds(param.shape[0], self.world, self.rank)
@@ -162,7 +172,8 @@ class ShardReader:
         key = self.sources.get(key, [key])[0]
         filename = self.weight_map.get(key)
         if filename is None:
-            # Adapter weights are not in the checkpoint
+            if ".lora_" not in path:
+                raise KeyError(f"{key} is not in the checkpoint {self.root}")
             full = lora_init(path, param.shape, param.dtype, self.seed)
             return full[lo:hi].clone()
 
@@ -174,7 +185,8 @@ class ShardReader:
 
 
 def materialize_buffers(model, config, device) -> None:
-    """Rebuild the buffers (e.g. rotary tables) of a model built on meta."""
+    """Rebuild the buffers (e.g. rotary tables) of a model built on meta, as they
+    are before ``ShardReader.load_buffers`` copies the stored ones."""
     for module in model.modules():
         meta_names = [
             name
