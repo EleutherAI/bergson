@@ -7,6 +7,7 @@ import torch
 import torch.nn.functional as F
 from datasets import Dataset
 from peft import LoraConfig, get_peft_model
+from torch.func import jvp
 from transformers import AutoModelForCausalLM, GPTNeoXConfig, GPTNeoXForCausalLM
 from transformers.modeling_utils import ALL_ATTENTION_FUNCTIONS
 
@@ -15,6 +16,10 @@ from bergson.config import IndexConfig, PreprocessConfig, ScoreConfig
 from bergson.gradients import LayerAdapter
 from bergson.score.input_influence import (
     ATTENTION,
+    Layer,
+    _causal,
+    _later_changes,
+    _LogCumSumExp,
     input_token_influence,
     zeroing_changes,
 )
@@ -504,3 +509,69 @@ def test_input_influence_half_precision_cuda(dtype, mode):
     assert torch.isfinite(scores).all() and torch.isfinite(losses).all()
     corr = torch.corrcoef(torch.stack([scores.flatten(), expected.flatten()]))[0, 1]
     assert corr > 0.99
+
+
+@pytest.mark.parametrize("gap", [20.0, 200.0])
+def test_input_window_handles_attention_sinks(gap):
+    """When a window holds almost all of a later position's attention, as when
+    zeroing a token every later position attends to, the single precision
+    estimate and its derivative match the change in attention output computed
+    in fp64. With a gap of 200, the rest of the attention is too small for
+    single precision."""
+    rng = torch.Generator().manual_seed(0)
+    T, D = 6, 4
+    q = torch.randn(1, T, D, generator=rng, dtype=torch.float64)
+    k = torch.randn(1, T, D, generator=rng, dtype=torch.float64)
+    v = torch.randn(1, T, D, generator=rng, dtype=torch.float64)
+    g = torch.randn(1, T, D, generator=rng, dtype=torch.float64)
+    dq = torch.randn(1, T, D, generator=rng, dtype=torch.float64)
+    # Every query gives the first token's key a logit about `gap` above the rest.
+    q[..., 0], k[..., 0] = 10.0, 0.0
+    k[:, 0, 0] = gap / 10
+    first = torch.tensor([0, 1])
+    positions = first[:, None] + torch.arange(2)
+    new_k = k[:, positions].transpose(0, 1).clone()
+    new_v = v[:, positions].transpose(0, 1) + 0.1
+    new_k[0, :, 0, 0] = 0.0
+
+    def expected(q):
+        def attention_dot(keys, values):
+            logits = _causal(q @ keys.transpose(-1, -2))
+            return (g * (logits.softmax(-1) @ values)).sum(-1)
+
+        changes = []
+        for n in range(len(first)):
+            keys, values = k.clone(), v.clone()
+            keys[:, positions[n]], values[:, positions[n]] = new_k[n], new_v[n]
+            change = attention_dot(keys, values) - attention_dot(k, v)
+            changes.append(change[:, positions[n, -1] + 1 :].sum())
+        return torch.stack(changes)
+
+    def estimate(dtype):
+        def changes(q):
+            layer = Layer(k.to(dtype), v.to(dtype), q=q, grad_o=g.to(dtype))
+            new_kv = [(new_k.to(dtype), new_v.to(dtype))]
+            valid = torch.ones_like(positions, dtype=torch.bool)
+            return _later_changes([layer], new_kv, first, positions, valid)
+
+        return jvp(changes, (q.to(dtype),), (dq.to(dtype),))
+
+    eps = 1e-6
+    slope = (expected(q + eps * dq) - expected(q - eps * dq)) / (2 * eps)
+    for dtype, rtol in [(torch.float64, 1e-7), (torch.float32, 1e-4)]:
+        changes, rates = estimate(dtype)
+        np.testing.assert_allclose(changes, expected(q), rtol=rtol, atol=1e-6)
+        np.testing.assert_allclose(rates, slope, rtol=rtol, atol=1e-5)
+
+
+def test_log_cumulative_sum_rates_with_large_logits():
+    """The forward-mode rule stays accurate in single precision when the
+    entries are as large as Pythia's attention logits, about 1e5."""
+    rng = torch.Generator().manual_seed(0)
+    x = (1e5 + 5 * torch.randn(3, 32, generator=rng)).double()
+    dx = torch.randn(3, 32, generator=rng).double()
+    weights = torch.ones(32, 32, dtype=torch.bool).tril()
+    p = (x[:, None, :] - x.amax(-1)[:, None, None]).exp() * weights
+    expected = (p * dx[:, None, :]).sum(-1) / p.sum(-1)
+    _, rates = jvp(_LogCumSumExp.apply, (x.float(),), (dx.float(),))
+    np.testing.assert_allclose(rates, expected, rtol=1e-4, atol=1e-4)

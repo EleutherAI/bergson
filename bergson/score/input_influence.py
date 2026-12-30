@@ -43,11 +43,9 @@ class Layer:
     v: Tensor
     q: Tensor | None = None
     """Pre-scaled queries, kept only for a window."""
-    o: Tensor | None = None
-    lse: Tensor | None = None
-    """Each query's log-normalizer."""
     grad_o: Tensor | None = None
-    """The gradient of the document's loss with respect to ``o``."""
+    """The gradient of the document's loss with respect to the attention
+    output."""
 
 
 @dataclass
@@ -161,12 +159,12 @@ def zeroing_attention(
         groups = query.shape[1] // key.shape[1]
         k = key.repeat_interleave(groups, 1)
         v = value.repeat_interleave(groups, 1)
-        o, lse = _CausalAttention.apply(q, k, v)
+        o, _ = _CausalAttention.apply(q, k, v)
         if state.grad_probe is not None:
             return (o + state.grad_probe).transpose(1, 2), None
         layer = Layer(key[0], value[0])
         if state.estimate_later:
-            layer.q, layer.o, layer.lse = q[0], o[0], lse[0]
+            layer.q = q[0]
         state.layers.append(layer)
         return o.transpose(1, 2), None
 
@@ -282,10 +280,10 @@ def _record_gradients(
             out = out[0] if isinstance(out, tuple) else out
             return (out * grad_h).sum()
 
-        assert layer.o is not None
+        assert layer.q is not None
         try:
             grad_h, grad_o = grad(block_loss, argnums=(0, 1))(
-                args[0], torch.zeros_like(layer.o)[None]
+                args[0], torch.zeros_like(layer.q)[None]
             )
         finally:
             state.grad_probe = None
@@ -297,7 +295,54 @@ def _per_head(x: Tensor, y: Tensor) -> Tensor:
     """Dot products of query heads ``x`` ``[H, T, D]`` with their key-value
     heads' window entries ``y`` ``[n, KV, m, D]``, ``[n, H, T, m]``."""
     x = x.unflatten(0, (y.shape[1], -1))
-    return _wide(torch.einsum("kgsd,nkjd->nkgsj", x, y).flatten(1, 2))
+    return torch.einsum("kgsd,nkjd->nkgsj", x, y).flatten(1, 2)
+
+
+class _LogCumSumExp(torch.autograd.Function):
+    """``logcumsumexp`` over the last dimension. PyTorch's forward-mode rule
+    scales every entry by the dimension's largest, so the derivative of a sum
+    far below a later entry rounds to zero."""
+
+    @staticmethod
+    def forward(x):
+        return x.logcumsumexp(-1)
+
+    @staticmethod
+    def setup_context(ctx, inputs, output):
+        ctx.save_for_forward(inputs[0])
+
+    @staticmethod
+    def jvp(ctx, *tangents):
+        (dx,) = tangents
+        (x,) = ctx.saved_tensors
+        # Shifted so that logits around 1e5 don't round the sums.
+        top = x.amax(-1, keepdim=True)
+        x = x - torch.where(top.isfinite(), top, 0)
+        out = x.logcumsumexp(-1)
+
+        # The derivative is the tangents' average weighted by exp(x) so far,
+        # summed in logarithms one sign at a time. An empty sum's is zero.
+        def part(t: Tensor) -> Tensor:
+            return ((x + t.log()).logcumsumexp(-1) - out).exp()
+
+        rate = part(dx.clamp(min=0)) - part(-dx.clamp(max=0))
+        return torch.where(out == float("-inf"), 0, rate)
+
+
+def _log_outside(x: Tensor, first: Tensor, end: Tensor) -> tuple[Tensor, Tensor]:
+    """Logarithms of the sums of ``exp(x)``, ``x`` ``[H, T, T]``, over its last
+    dimension before each row's position ``first`` and from its ``end`` on,
+    each ``[n, H, T]``.
+
+    The positions before and after are summed separately rather than
+    subtracted from the total, which cancels when the positions between hold
+    almost all of it. Summing logarithms keeps sums that are tiny next to the
+    positions between from rounding to zero.
+    """
+    none = x.new_full((*x.shape[:-1], 1), float("-inf"))
+    before = torch.cat([none, _LogCumSumExp.apply(x)], dim=-1)
+    after = torch.cat([_LogCumSumExp.apply(x.flip(-1)).flip(-1), none], dim=-1)
+    return before[..., first].movedim(-1, 0), after[..., end].movedim(-1, 0)
 
 
 def _later_changes(
@@ -310,35 +355,51 @@ def _later_changes(
     """Each row's change in the loss from the positions after its window,
     ``[n]``, linear in each layer's change of attention output.
 
-    A later position ``s``'s attention output changes because the window's
-    keys and values do. With ``p_j`` and ``r_j`` its attention probabilities
-    for window position ``j``'s old and new keys, and ``a`` and ``b`` the
-    gradient's dot products with the old and new values, minus its dot
-    product with the old output, the change's dot product with the gradient
-    is ``sum_j (r_j b_j - p_j a_j) / (1 + sum_j (r_j - p_j))``.
+    A later position's attention output, dotted with the gradient, is the
+    sum of the gradient's dot products with the values weighted by attention,
+    over the total attention. Only the window's terms change, so the old and
+    new outputs share the sums over the rest of the document.
     """
     T = layers[0].k.shape[1]
+    end = (first + positions.shape[1]).clamp(max=T)
     later = torch.arange(T, device=first.device) > positions[:, -1:]
     # [n, 1, T, m]: a window position j that a later position s sees.
     pairs = (later[:, :, None] & valid[:, None, :])[:, None]
     total = first.new_zeros(len(first), dtype=torch.float32)
     for layer, (k, v) in zip(layers, new_kv):
-        assert layer.q is not None and layer.lse is not None
-        assert layer.o is not None and layer.grad_o is not None
-        q, g = layer.q, layer.grad_o
-        g_dot_o = _wide((g * layer.o).sum(-1)[None, :, :, None])
-        lse = layer.lse[None, :, :, None]
+        assert layer.q is not None and layer.grad_o is not None
+        q, g = _wide(layer.q), _wide(layer.grad_o)
+        groups = q.shape[0] // layer.k.shape[0]
+        all_k = _wide(layer.k).repeat_interleave(groups, 0)
+        all_v = _wide(layer.v).repeat_interleave(groups, 0)
+        logits = _causal(q @ all_k.transpose(-1, -2))
+        g_dot_v = g @ all_v.transpose(-1, -2)
+        # The dot products' weighted sums go in logarithms one sign at a time.
+        weighted = logits + g_dot_v.abs().log()
+        weights = _log_outside(logits, first, end)
+        positive = _log_outside(
+            torch.where(g_dot_v > 0, weighted, float("-inf")), first, end
+        )
+        negative = _log_outside(
+            torch.where(g_dot_v < 0, weighted, float("-inf")), first, end
+        )
 
-        def probabilities(keys: Tensor) -> Tensor:
-            logits = _per_head(q, keys) - lse
-            return logits.masked_fill(~pairs, float("-inf")).exp()
+        def output_dot(keys: Tensor, values: Tensor) -> Tensor:
+            window = _per_head(q, _wide(keys)).masked_fill(~pairs, float("-inf"))
+            top = torch.stack([*weights, window.amax(-1)]).amax(0)
+
+            def total(parts: tuple[Tensor, Tensor]) -> Tensor:
+                return (parts[0] - top).exp() + (parts[1] - top).exp()
+
+            p = (window - top[..., None]).exp()
+            dot = total(positive) - total(negative)
+            dot = dot + (p * _per_head(g, _wide(values))).sum(-1)
+            return dot / (total(weights) + p.sum(-1))
 
         old_k = layer.k[:, positions].transpose(0, 1)
         old_v = layer.v[:, positions].transpose(0, 1)
-        p, r = probabilities(old_k), probabilities(k)
-        a = _per_head(g, old_v) - g_dot_o
-        b = _per_head(g, v) - g_dot_o
-        change = (r * b - p * a).sum(-1) / (1 + (r - p).sum(-1))
+        change = output_dot(k, v) - output_dot(old_k, old_v)
+        change = torch.where(later[:, None], change, 0)
         total = total + change.sum(dim=(1, 2))
     return total
 
