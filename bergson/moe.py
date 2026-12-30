@@ -59,7 +59,10 @@ class ExpertLinear(nn.Module):
         return None if bias is None else bias[self.expert_idx]
 
     def forward(self, x: Tensor) -> Tensor:
-        out = x @ self.weight if self.transposed else x @ self.weight.mT
+        # transformers dequantizes gpt-oss's expert weights to bf16 whatever
+        # dtype the rest of the model is loaded in.
+        weight = self.weight if self.transposed else self.weight.mT
+        out = (x.to(weight.dtype) @ weight).to(x.dtype)
         bias = self.bias
         return out if bias is None else out + bias
 

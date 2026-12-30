@@ -235,12 +235,6 @@ def setup_model_and_peft(
             revision=cfg.revision,
             **{"use_kernels": False, **model_kwargs},
         )
-        # transformers dequantizes a quantized checkpoint such as gpt-oss to
-        # bf16 whatever dtype is requested.
-        if model.dtype != torch.bfloat16:
-            for param in model.parameters():
-                if param.dtype == torch.bfloat16:
-                    param.data = param.data.to(model.dtype)
     apply_logit_scale(model, getattr(cfg, "logit_scale", 1.0))
     loss_reduction = getattr(cfg, "loss_reduction", "mean")
     model.loss_function = partial(weighted_causal_lm_ce, reduction=loss_reduction)
