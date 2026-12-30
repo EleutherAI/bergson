@@ -4,8 +4,7 @@ The scores can come from any attribution method (MAGIC, EK-FAC, TrackStar,
 SOURCE, ...): each leave-k-out subset is retrained (``validate_scores``) or
 read from a pre-saved model bank (``evaluate_retrained``), and the query
 loss increase is correlated against the summed attribution scores of the
-left-out documents. An unscored retrain bank can also be built without scores
-(``scores=None``) for later reuse by LDS or filtering.
+left-out documents.
 """
 
 import csv
@@ -1187,8 +1186,8 @@ def run_validation(
     """Validate the scores at ``score_path`` by retraining on ``run_cfg``.
 
     The full-data model is trained here unless ``baseline_model`` gives one.
-    Without a ``score_path`` the retrains are run and saved as an unscored
-    LDS retrain bank.
+    Without ``score_path`` the subsets are retrained but evaluation metrics
+    are not computed.
     """
     if not isinstance(run_cfg, ValidationConfig):
         raise TypeError("validation requires a ValidationConfig")

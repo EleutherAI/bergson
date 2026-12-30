@@ -435,9 +435,8 @@ class Validate(ValidationConfig):
             and not self.exclude_zero_scores
         )
         assert self.scores or can_build_without_scores, (
-            "Path to attribution scores must be provided, unless building an LDS "
-            "retrain bank (method: lds, subsets: retrain) with "
-            "exclude_zero_scores: false."
+            "Path to attribution scores must be provided unless method is lds with "
+            "subsets: retrain and exclude_zero_scores: false."
         )
 
         if isinstance(self.method, LDSConfig) and self.method.subsets == "bank":
