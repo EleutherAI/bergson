@@ -1,6 +1,20 @@
 # CHANGELOG
 
 
+## v2.13.0 (2026-12-30)
+
+### Features
+
+- Support span attribution for MoE experts ([#645](https://github.com/EleutherAI/bergson/pull/645),
+  [`e01985d`](https://github.com/EleutherAI/bergson/commit/e01985d3d7d560ed380647da3903b62094efc166))
+
+### Performance Improvements
+
+- Remove blocking gathers from Kronecker factored Hessian fits
+  ([#593](https://github.com/EleutherAI/bergson/pull/593),
+  [`ab8cab3`](https://github.com/EleutherAI/bergson/commit/ab8cab3222717053b8ef60795cb502680c5bc22c))
+
+
 ## v2.12.1 (2026-12-30)
 
 ### Bug Fixes
