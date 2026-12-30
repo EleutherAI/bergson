@@ -27,6 +27,9 @@ class FoofCollector(CovarianceCollector):
             )
             dist.all_reduce(totals, op=dist.ReduceOp.SUM)
             counts = dict(zip(counts, totals.tolist()))
+        # A module that took an earlier module's input is counted at teardown.
+        for name, earlier in self.aliases.items():
+            counts[name] = counts[earlier]
 
         for name, cov in self.S_cov_dict.items():
             cov.zero_().diagonal().fill_(counts[name])
