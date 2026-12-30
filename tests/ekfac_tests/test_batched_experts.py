@@ -158,6 +158,18 @@ def test_batched_experts_match_hooks(tmp_path: Path, monkeypatch, family: str):
     assert_same_fits(hooks, small)
 
 
+def test_long_documents_match_hooks(tmp_path: Path, monkeypatch):
+    """Documents with more tokens at an expert than its projections are wide have
+    their gradients rotated instead of their rows."""
+    x = torch.randint(0, 64, (2, 90), generator=torch.Generator().manual_seed(0))
+    mask = torch.arange(90) < torch.tensor([[89], [20]])
+    module = "tests.ekfac_tests.test_batched_experts.token_batches"
+    monkeypatch.setattr(module, lambda rank: [(x, mask)] if rank == 0 else [])
+    fit(0, 1, 0, str(tmp_path / "hooks"), "list", batched=False)
+    fit(0, 1, 0, str(tmp_path / "batched"), "list")
+    assert_same_fits(tmp_path / "hooks", tmp_path / "batched")
+
+
 # Every module's rows sent to its owner, some modules kept on every rank, and all
 @pytest.mark.parametrize("local_bytes", [0, 40_000, float("inf")])
 @pytest.mark.parametrize("family", ["gpt_oss", "list"])
