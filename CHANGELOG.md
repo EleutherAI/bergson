@@ -1,6 +1,15 @@
 # CHANGELOG
 
 
+## v2.14.0 (2026-12-30)
+
+### Features
+
+- Allow retrain bank to be built without precomputed scores (#446)
+  ([#553](https://github.com/EleutherAI/bergson/pull/553),
+  [`4fe4c08`](https://github.com/EleutherAI/bergson/commit/4fe4c087a6a0c3520fb7d69eb8bd40b134cb2627))
+
+
 ## v2.13.3 (2026-12-30)
 
 ### Bug Fixes
