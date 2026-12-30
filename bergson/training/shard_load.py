@@ -9,6 +9,14 @@ from pathlib import Path
 
 import torch
 from safetensors import safe_open
+from transformers.conversion_mapping import get_model_conversion_mapping
+from transformers.core_model_loading import (
+    MergeModulelist,
+    WeightConverter,
+    WeightRenaming,
+    dot_natural_key,
+    rename_source_key,
+)
 
 INDEX_NAME = "model.safetensors.index.json"
 
@@ -75,6 +83,35 @@ class ShardReader:
                     for key in handle.keys():
                         self.weight_map[key] = f.name
         self._open: dict[str, object] = {}
+        # Parameters transformers builds from checkpoint tensors of other names
+        self.sources: dict[str, list[str]] = {}
+        self.stacked: set[str] = set()
+        self.unreadable: set[str] = set()
+
+    def map_names(self, model: torch.nn.Module) -> None:
+        """Find the checkpoint tensors of each parameter of ``model`` that
+        transformers stores under another name: renamed, or one tensor per
+        expert that it stacks into a single parameter."""
+        transforms = get_model_conversion_mapping(model)  # type: ignore[arg-type]
+        renamings = [t for t in transforms if isinstance(t, WeightRenaming)]
+        converters = [t for t in transforms if isinstance(t, WeightConverter)]
+        names = model.state_dict()
+        prefix = getattr(model, "base_model_prefix", None)
+
+        for key in sorted(self.weight_map, key=dot_natural_key):
+            name, pattern = rename_source_key(key, renamings, converters, prefix, names)
+            if name == key:
+                continue
+            self.sources.setdefault(name, []).append(key)
+            if pattern is None:
+                continue
+            (converter,) = [c for c in converters if pattern in c.source_patterns]
+            operations = converter.operations
+            if len(operations) == 1 and isinstance(operations[0], MergeModulelist):
+                if operations[0].dim == 0:
+                    self.stacked.add(name)
+                    continue
+            self.unreadable.add(name)
 
     def _handle(self, filename: str):
         if filename not in self._open:
@@ -88,11 +125,41 @@ class ShardReader:
             handle.__exit__(None, None, None)  # type: ignore[attr-defined]
         self._open.clear()
 
+    def covers(self, model: torch.nn.Module) -> bool:
+        """Whether every parameter of ``model`` can be read from the checkpoint
+        a slice at a time, or is a new adapter's."""
+        params = dict(model.named_parameters())
+        keys = [checkpoint_key(path) for path in params]
+        return (
+            not self.unreadable.intersection(keys)
+            and all(param.ndim > 0 for param in params.values())
+            and all(
+                key in self.weight_map or key in self.sources or ".lora_" in key
+                for key in keys
+            )
+        )
+
+    def fill(self, model: torch.nn.Module, device: torch.device | str) -> None:
+        """Move a model built on meta and sharded by ``fully_shard`` to ``device``
+        and give each parameter this rank's slice of the checkpoint."""
+        model._apply(lambda t: torch.empty_like(t, device=device) if t.is_meta else t)
+        with torch.no_grad():
+            for path, param in model.named_parameters():
+                param.to_local().copy_(self.local(path, param))  # type: ignore[attr-defined]
+
     def local(self, path: str, param: torch.Tensor) -> torch.Tensor:
         """This rank's dim-0 slice of ``path``, on ``param``'s dtype."""
         lo, hi = chunk_bounds(param.shape[0], self.world, self.rank)
         key = checkpoint_key(path)
 
+        if key in self.stacked:
+            # One tensor per index of dim 0
+            parts = [self._tensor(source) for source in self.sources[key][lo:hi]]
+            if not parts:
+                return torch.empty(0, *param.shape[1:], dtype=param.dtype)
+            return torch.stack(parts).to(param.dtype)
+
+        key = self.sources.get(key, [key])[0]
         filename = self.weight_map.get(key)
         if filename is None:
             # Adapter weights are not in the checkpoint
@@ -101,6 +168,9 @@ class ShardReader:
 
         sliced = self._handle(filename).get_slice(key)[lo:hi]  # type: ignore[attr-defined]
         return sliced.to(param.dtype).contiguous()
+
+    def _tensor(self, key: str) -> torch.Tensor:
+        return self._handle(self.weight_map[key]).get_tensor(key)  # type: ignore[attr-defined]
 
 
 def materialize_buffers(model, config, device) -> None:
