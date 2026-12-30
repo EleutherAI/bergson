@@ -55,7 +55,6 @@ def network(family: str) -> PreTrainedModel:
         model = build_model(family)
         expand_moe(model, PATTERN)
     model.requires_grad_(False)
-    model.get_input_embeddings().requires_grad_(True)
     return model.double().to(get_device(0))
 
 

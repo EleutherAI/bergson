@@ -296,9 +296,8 @@ def setup_model_and_peft(
         )
         target_modules = extract_peft_target_modules(model)  # type: ignore
 
-    # Configure gradients
+    # Collectors start the backward pass at the first module they collect
     model.requires_grad_(False)
-    model.get_input_embeddings().requires_grad_(True)  # type: ignore
 
     # Apply FSDP if needed
     if cfg.fsdp and apply_fsdp:
