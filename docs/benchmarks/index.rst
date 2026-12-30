@@ -6,28 +6,28 @@ This section provides indicative performance numbers for the Bergson benchmark s
 CLI Benchmark
 ~~~~~~~~~~~~~
 
-.. image:: cli_benchmark_NVIDIA_GH200_120GB.png
+.. image:: https://huggingface.co/datasets/EleutherAI/bergson-docs/resolve/main/benchmarks/cli_benchmark_NVIDIA_GH200_120GB.png
    :alt: CLI Benchmark
    :align: center
 
 Programmatic Benchmark
 ~~~~~~~~~~~~~~~~~~~~~~
 
-.. image:: programmatic_benchmark_1x_NVIDIA_GH200_120GB.png
+.. image:: https://huggingface.co/datasets/EleutherAI/bergson-docs/resolve/main/benchmarks/programmatic_benchmark_1x_NVIDIA_GH200_120GB.png
    :alt: Programmatic Benchmark
    :align: center
 
 Projection Comparison
 ~~~~~~~~~~~~~~~~~~~~~
 
-.. image:: projection_comparison_4x_NVIDIA_GH200_120GB.png
+.. image:: https://huggingface.co/datasets/EleutherAI/bergson-docs/resolve/main/benchmarks/projection_comparison_4x_NVIDIA_GH200_120GB.png
    :alt: Projection Comparison
    :align: center
 
 Factor Computation Overhead
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
-.. image:: factor_benchmark_10k.png
+.. image:: https://huggingface.co/datasets/EleutherAI/bergson-docs/resolve/main/benchmarks/factor_benchmark_10k.png
    :alt: Factor Computation Overhead
    :align: center
 
