@@ -290,22 +290,55 @@ class Astra:
                 for n in self.names
             }
 
+    def _objective(
+        self, x: dict[str, Tensor], q: dict[str, Tensor], hx: dict[str, Tensor]
+    ) -> tuple[float, float]:
+        """Return ``(objective, scale_free_objective)`` given ``hx = H_B x``."""
+        curv = sum((x[n] @ (hx[n] + self.damping[n] * x[n])).item() for n in self.names)
+        qx = sum((x[n] @ q[n].to(x[n].device)).item() for n in self.names)
+        scale_free = -(qx * qx) / (2 * curv) if curv > 0 else float("nan")
+        return curv / 2 - qx, scale_free
+
+    def _sample_indices(
+        self, gen: torch.Generator, pool: list[int] | None
+    ) -> list[int]:
+        if pool is not None:
+            idx = torch.randperm(len(pool), generator=gen)[
+                : self.cfg.batch_size
+            ].tolist()
+            return [pool[i] for i in idx]
+        return torch.randperm(self.num_docs, generator=gen)[
+            : self.cfg.batch_size
+        ].tolist()
+
     def refine(self, q: dict[str, Tensor], x: dict[str, Tensor], row: int):
-        """Minimize ``x^T (H + D) x / 2 - x^T q`` from ``x``. The SGD solver
-        returns the last iterate unless an earlier one had a lower objective."""
+        """Minimize ``x^T (H + D) x / 2 - x^T q`` from ``x``. With
+        ``keep_best=True``, the SGD solver returns the visited iterate with the
+        lowest objective (on the fixed validation batch if ``val_batch_size > 0``);
+        otherwise it returns the final iterate."""
         gen = torch.Generator().manual_seed(self.cfg.seed * 1_000_003 + row)
         if self.cfg.solver == "cg":
             indices = torch.randperm(self.num_docs, generator=gen)[
                 : self.cfg.batch_size
             ].tolist()
             return self._cg(q, x, row, indices)
+        val_indices: list[int] | None = None
+        train_pool: list[int] | None = None
+        if self.cfg.val_batch_size > 0:
+            val_gen = torch.Generator().manual_seed(self.cfg.seed * 1_000_003 + row + 1)
+            perm = torch.randperm(self.num_docs, generator=val_gen).tolist()
+            n_val = min(self.cfg.val_batch_size, self.num_docs)
+            val_indices = perm[:n_val]
+            if self.num_docs - n_val >= self.cfg.batch_size:
+                train_pool = perm[n_val:]
         q = {n: q[n].to(self.store_device) for n in self.names}
         buf = {n: torch.zeros_like(q[n]) for n in self.names}
-        lr, start, objectives = self.cfg.lr, 0, []
+        lr, start, objectives, val_objectives = self.cfg.lr, 0, [], []
         best: dict | None = None
         state = self._load_state(row)
         if state is not None:
             start, lr, objectives = state["step"], state["lr"], state["objectives"]
+            val_objectives = state.get("val_objectives", [])
             gen.set_state(state["generator"])
             x = {n: state["x"][n].to(x[n]) for n in self.names}
             buf = {n: state["momentum"][n].to(buf[n]) for n in self.names}
@@ -315,26 +348,32 @@ class Astra:
         for step in range(start, self.cfg.num_steps):
             if step > 0 and step % self.cfg.lr_decay_interval == 0:
                 lr *= self.cfg.lr_decay
-            indices = torch.randperm(self.num_docs, generator=gen)[
-                : self.cfg.batch_size
-            ].tolist()
+            indices = self._sample_indices(gen, train_pool)
             hx = self.hvp(x, indices)
-            curv = sum(
-                (x[n] @ (hx[n] + self.damping[n] * x[n])).item() for n in self.names
-            )
-            qx = sum((x[n] @ q[n].to(self.device)).item() for n in self.names)
-            objectives.append(curv / 2 - qx)
-            # the objective at the best rescaling of x, -(q.x)^2 / (2 x.(H+D)x):
-            # independent of the scale of x, which scoring also ignores
-            scale_free = -(qx * qx) / (2 * curv) if curv > 0 else float("nan")
-            self.logger.info(
-                f"query {row} step {step}: objective {objectives[-1]:.6g}, "
-                f"scale-free objective {scale_free:.6g}"
-            )
-            if best is None or objectives[-1] < best["objective"]:
+            obj, scale_free = self._objective(x, q, hx)
+            objectives.append(obj)
+            if val_indices is not None:
+                val_obj, val_sf = self._objective(x, q, self.hvp(x, val_indices))
+                val_objectives.append(val_obj)
+                self.logger.info(
+                    f"query {row} step {step}: objective {obj:.6g}, "
+                    f"scale-free objective {scale_free:.6g}, "
+                    f"val objective {val_obj:.6g}, "
+                    f"val scale-free objective {val_sf:.6g}"
+                )
+                track_objectives = val_objectives
+            else:
+                self.logger.info(
+                    f"query {row} step {step}: objective {obj:.6g}, "
+                    f"scale-free objective {scale_free:.6g}"
+                )
+                track_objectives = objectives
+            if self.cfg.keep_best and (
+                best is None or track_objectives[-1] < best["objective"]
+            ):
                 best = {
                     "step": step,
-                    "objective": objectives[-1],
+                    "objective": track_objectives[-1],
                     "x": {n: x[n].detach().to("cpu", copy=True) for n in self.names},
                 }
             for n in self.names:
@@ -344,7 +383,7 @@ class Astra:
                 velocity.add_(direction)
                 x[n].sub_(velocity, alpha=lr)
                 buf[n] = velocity.to(self.store_device)
-            if self._stalled(objectives):
+            if self._stalled(track_objectives):
                 self.logger.info(
                     f"query {row}: objective stopped falling at step {step}"
                 )
@@ -359,14 +398,22 @@ class Astra:
                     momentum=buf,
                     lr=lr,
                     generator=gen.get_state(),
+                    **({"val_objectives": val_objectives} if val_indices else {}),
                     **({f"best_{k}": v for k, v in best.items()} if best else {}),
                 )
-        if best is not None and best["step"] < len(objectives) - 1:
-            self.logger.info(
-                f"query {row}: keeping the iterate of step {best['step']} "
-                f"(objective {best['objective']:.6g})"
+        if self.cfg.keep_best and best is not None:
+            final_indices = (
+                val_indices
+                if val_indices is not None
+                else self._sample_indices(gen, train_pool)
             )
-            x = {n: best["x"][n].to(x[n]) for n in self.names}
+            final_obj, _ = self._objective(x, q, self.hvp(x, final_indices))
+            if best["objective"] < final_obj:
+                self.logger.info(
+                    f"query {row}: keeping the iterate of step {best['step']} "
+                    f"(objective {best['objective']:.6g} vs final {final_obj:.6g})"
+                )
+                x = {n: best["x"][n].to(x[n]) for n in self.names}
         return x
 
     def _stalled(self, objectives: list[float]) -> bool:
@@ -383,6 +430,7 @@ class Astra:
         """Settings a saved state must share to be resumed."""
         keep = ("solver", "loss_reduction", "lr", "momentum", "batch_size")
         keep += ("lr_decay", "lr_decay_interval", "seed")
+        keep += ("keep_best", "val_batch_size")
         return {k: getattr(self.cfg, k) for k in keep} | {
             "query_path": str(self.paths.query_path),
             "init_path": str(self.paths.init_path),
@@ -424,9 +472,11 @@ class Astra:
         hv = self.hvp(v, indices)
         return {n: hv[n] + self.damping[n] * v[n] for n in self.names}
 
+    def _precondition_module(self, name: str, r: Tensor) -> Tensor:
+        return self.preconditioner.apply({name: r[None]})[name][0]
+
     def _precondition(self, r: dict[str, Tensor]) -> dict[str, Tensor]:
-        out = self.preconditioner.apply({n: r[n][None] for n in self.names})
-        return {n: out[n][0] for n in self.names}
+        return {n: self._precondition_module(n, r[n]) for n in self.names}
 
     def _dot(self, u: dict[str, Tensor], v: dict[str, Tensor]) -> float:
         return sum((u[n].double() @ v[n].double()).item() for n in self.names)
@@ -434,21 +484,40 @@ class Astra:
     def _cg(
         self, q: dict[str, Tensor], x: dict[str, Tensor], row: int, indices: list[int]
     ):
-        """Preconditioned conjugate gradients on the documents ``indices``."""
+        """Preconditioned conjugate gradients on the documents ``indices``.
+
+        Holds ``q``, ``x`` and ``r`` on ``store_device`` and preconditions one
+        module at a time so ``factors_on_cpu`` bounds GPU solver state to ``p``
+        and ``ap`` (matching SGD's two-vector footprint).
+        """
+        orig_device = next(iter(x.values())).device
+        device = getattr(self, "device", orig_device)
+        store_device = getattr(self, "store_device", orig_device)
+        q = {n: q[n].to(store_device) for n in self.names}
+
         state = self._load_state(row)
         if state is not None:
             start, objectives, rz = state["step"], state["objectives"], state["rz"]
-            x, r, p = (
-                {n: state[k][n].to(x[n]) for n in self.names}
-                for k in ("x", "residual", "direction")
-            )
+            x = {n: state["x"][n].to(store_device, x[n].dtype) for n in self.names}
+            r = {
+                n: state["residual"][n].to(store_device, x[n].dtype) for n in self.names
+            }
+            p = {n: state["direction"][n].to(device, x[n].dtype) for n in self.names}
             self.logger.info(f"query {row}: resuming from step {start}")
         else:
-            ax = self._damped_product(x, indices)
-            r = {n: q[n] - ax[n] for n in self.names}
-            z = self._precondition(r)
-            p = {n: z[n].clone() for n in self.names}
-            rz, start, objectives = self._dot(r, z), 0, []
+            x_dev = {n: x[n].to(device) for n in self.names}
+            ax = self._damped_product(x_dev, indices)
+            del x_dev
+            x = {n: x[n].to(store_device) for n in self.names}
+            r, p = {}, {}
+            rz = 0.0
+            for n in self.names:
+                r_n = q[n] - ax.pop(n).to(store_device)
+                z_n = self._precondition_module(n, r_n)
+                rz += (r_n.to(z_n.device, torch.float64) @ z_n.double()).item()
+                r[n] = r_n
+                p[n] = z_n.to(device, copy=True)
+            start, objectives = 0, []
         for step in range(start, self.cfg.num_steps):
             # With r = q - (H_B + D) x, the objective is -(q + r)^T x / 2.
             objectives.append(-(self._dot(q, x) + self._dot(r, x)) / 2)
@@ -459,16 +528,22 @@ class Astra:
                 self.logger.warning(f"query {row} step {step}: curvature {pap:.3g}")
                 break
             alpha = rz / pap
+            z = {}
+            rz_new = 0.0
             for n in self.names:
-                x[n].add_(p[n], alpha=alpha)
-                r[n].sub_(ap[n], alpha=alpha)
-            z = self._precondition(r)
-            rz, rz_old = self._dot(r, z), rz
+                ap_n = ap.pop(n)
+                x[n].add_(p[n].to(store_device), alpha=alpha)
+                r[n].sub_(ap_n.to(store_device), alpha=alpha)
+                z_n = self._precondition_module(n, r[n])
+                rz_new += (r[n].to(z_n.device, torch.float64) @ z_n.double()).item()
+                z[n] = z_n.to(store_device)
+            rz, rz_old = rz_new, rz
             if rz == 0:
                 self.logger.info(f"query {row}: residual reached 0 at step {step}")
                 break
+            beta = rz / rz_old
             for n in self.names:
-                p[n] = z[n] + (rz / rz_old) * p[n]
+                p[n].mul_(beta).add_(z.pop(n).to(device))
             if self._stalled(objectives):
                 self.logger.info(
                     f"query {row}: objective stopped falling at step {step}"
@@ -479,7 +554,7 @@ class Astra:
                 self._save_state(
                     row, step + 1, objectives, x=x, residual=r, direction=p, rz=rz
                 )
-        return x
+        return {n: x[n].to(orig_device) for n in self.names}
 
     def run(self, rows: range):
         query = load_gradients(self.paths.query_path)
@@ -495,10 +570,11 @@ class Astra:
             shape=init.shape,
         )
         for row in rows:
-            # SGD reads the query where it keeps it, so no copy stays on the GPU
-            q_device = self.store_device if self.cfg.solver == "sgd" else self.device
-            q = self._read_row(query, query_offsets, row, q_device)
-            x = self._read_row(init, offsets, row)
+            # Read query (and CG's iterate) onto store_device so factors_on_cpu
+            # keeps them off the GPU
+            q = self._read_row(query, query_offsets, row, self.store_device)
+            x_device = self.store_device if self.cfg.solver == "cg" else self.device
+            x = self._read_row(init, offsets, row, x_device)
             x = self.refine(q, x, row)
             # Under FSDP every rank refines every row to the same solution
             if self.hvp.rank == 0:
