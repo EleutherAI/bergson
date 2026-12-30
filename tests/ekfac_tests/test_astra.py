@@ -223,6 +223,25 @@ def test_solve_stops_once_the_objective_stalls(solver):
     assert num / den < 1e-3
 
 
+def test_cg_preconditions_one_module_at_a_time():
+    """CG preconditions one module at a time (matching SGD) so ``factors_on_cpu``
+    never materializes a full preconditioned vector on the GPU."""
+    call_sizes: list[int] = []
+
+    class _TrackingPreconditioner:
+        def apply(self, grads: dict[str, Tensor]) -> dict[str, Tensor]:
+            call_sizes.append(len(grads))
+            return grads
+
+    cfg = AstraConfig(num_steps=5, solver="cg", batch_size=6, factors_on_cpu=True)
+    astra, q = _tiny_astra(cfg, damping=1.0)
+    astra.preconditioner = _TrackingPreconditioner()
+    out = astra.refine(q, _zeros(q), 0)
+    assert call_sizes and all(sz == 1 for sz in call_sizes)
+    assert len(call_sizes) >= len(astra.names) * 2
+    assert all(torch.isfinite(v).all() for v in out.values())
+
+
 @pytest.fixture(scope="module")
 def kfac_run(tmp_path_factory):
     """Queries and their K-FAC solutions for Pythia-14m, fitted in this

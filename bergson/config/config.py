@@ -1046,7 +1046,8 @@ class AstraConfig(Serializable):
     factors_on_cpu: bool = False
     """Hold the Kronecker factors in CPU memory and move each module's to the GPU
     only to precondition it, lowering peak GPU memory for slower steps. ``sgd`` also
-    holds the query and momentum there."""
+    holds the query and momentum there; ``cg`` holds the query, iterate, and
+    residual there."""
 
     lr: float = 0.01
     """Step size. Too large a step diverges; tune it by the logged objective."""
@@ -1078,6 +1079,16 @@ class AstraConfig(Serializable):
     over the window before."""
 
     early_stop_tol: float = 0.01
+
+    keep_best: bool = False
+    """When true, return the SGD iterate with the lowest objective (evaluated on
+    a fixed validation batch when ``val_batch_size > 0``, or on each step's
+    batch otherwise). Disabled by default so stochastic mini-batch curvature
+    noise does not bias iterate selection."""
+
+    val_batch_size: int = 0
+    """Fixed validation batch size for SGD iterate selection (``keep_best``) and
+    early stopping. When 0, uses each step's training batch."""
 
 
 @dataclass
