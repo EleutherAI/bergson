@@ -1241,7 +1241,7 @@ class HessianPipelineConfig:
     ``projection_target: global``."""
 
     stats_sample_size: int | None = 100_000
-    """Fit the Hessian approximation on at most this many shuffled training 
+    """Fit the Hessian approximation on at most this many shuffled training
     documents. Set to None or 0 for the full dataset."""
 
     save_low_rank_queries: bool = False
