@@ -908,7 +908,7 @@ class ScoreConfig(Serializable):
     EKFAC, to truncate each module's preconditioned query gradient to
     the specified rank. This reduces the number of elements in each
     module's query from ``out * in`` to ``(out + in) * query_rank``.
-    Ignored with SOURCE and ASTRA."""
+    Ignored with ASTRA."""
 
     query_full_svd: bool = False
     """Truncate query gradients with a full SVD (``torch.linalg.svd``)
@@ -1128,6 +1128,13 @@ class ApproxUnrollingConfig(Serializable):
     query_batch_size: int | None = None
     """Batch size for per-segment query scoring (see
     ScoreConfig.query_batch_size)."""
+
+    query_rank: int | None = None
+    """Rank to truncate each segment's query gradients to for scoring (see
+    ScoreConfig.query_rank). Ignored with ASTRA-SOURCE."""
+
+    query_full_svd: bool = False
+    """Truncate with a full SVD (see ScoreConfig.query_full_svd)."""
 
     astra: AstraConfig = field(default_factory=AstraConfig)
     """ASTRA-SOURCE (Wang et al. 2025, App. C) when ``num_steps > 0``: each

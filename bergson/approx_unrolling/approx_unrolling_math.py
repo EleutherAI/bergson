@@ -414,6 +414,8 @@ def score_per_segment_and_aggregate(
     query_grad_segment_paths: list[Path],
     segment_checkpoints: list[list[str]],
     query_batch_size: int | None = None,
+    query_rank: int | None = None,
+    query_full_svd: bool = False,
 ) -> Path:
     """Phase 3: per-segment ``query_grad_segment_l . g_bar_l(z_m)`` scores, summed.
 
@@ -450,6 +452,8 @@ def score_per_segment_and_aggregate(
                 query_path=str(query_grad_segment_paths[l]),
                 higher_is_better=True,
                 query_batch_size=query_batch_size,
+                query_rank=query_rank,
+                query_full_svd=query_full_svd,
             )
             seg_preprocess_cfg = PreprocessConfig()
             save_run_config(

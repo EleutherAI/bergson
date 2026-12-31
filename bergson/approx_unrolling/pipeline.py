@@ -110,6 +110,14 @@ def approx_unrolling_pipeline(
     assert hessian_cfg.ev_correction, "Approximate unrolling pipeline currently only "
     "supports EV correction on."
 
+    if approx_unrolling_cfg.query_rank and (
+        index_cfg.attribute_tokens or index_cfg.data.span_column is not None
+    ):
+        raise ValueError(
+            "approx_unrolling_cfg.query_rank does not support attribute_tokens or "
+            "data.span_column."
+        )
+
     astra_cfg = approx_unrolling_cfg.astra
     if astra_cfg.num_steps > 0:
         if astra_cfg.adam_optimizer_state:
@@ -310,5 +318,7 @@ def approx_unrolling_pipeline(
         query_grad_segment_paths=query_grad_segment_paths,
         segment_checkpoints=segment_checkpoints,
         query_batch_size=approx_unrolling_cfg.query_batch_size,
+        query_rank=approx_unrolling_cfg.query_rank,
+        query_full_svd=approx_unrolling_cfg.query_full_svd,
     )
     logger.info(f"[approximate unrolling pipeline] DONE. Final scores at {out_path}")
