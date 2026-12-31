@@ -16,6 +16,7 @@ from bergson.hessians.eigenvectors import (
     LambdaCollector,
     compute_eigendecomposition,
     eigendecompose_owned,
+    save_eigenvectors,
 )
 from bergson.hessians.kfac import CovarianceCollector
 from tests.ekfac_tests.test_utils import rank_batches, run_batches, small_network
@@ -48,11 +49,14 @@ def fit(rank: int, world_size: int, port: int, root: str):
         ("activation_sharded", covariances.A_cov_dict, covariances.A_shapes),
         ("gradient_sharded", covariances.S_cov_dict, covariances.S_shapes),
     ):
-        eigenvectors[sub], eigenvalues[sub] = eigendecompose_owned(
-            owned,
+        eigenvectors[sub], owned_values = eigendecompose_owned(
+            owned, TOTAL_PROCESSED, torch.float64
+        )
+        eigenvalues[sub] = save_eigenvectors(
+            eigenvectors[sub],
+            owned_values,
             shapes,
             covariances.owners,
-            TOTAL_PROCESSED,
             str(root_path / "owned" / f"eigen_{sub}"),
             torch.float64,
         )
