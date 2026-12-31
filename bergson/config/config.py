@@ -1245,7 +1245,7 @@ class HessianPipelineConfig:
     documents. Set to None or 0 for the full dataset."""
 
     save_low_rank_queries: bool = False
-    """Save only preconditioned and truncated query factors of rank 
+    """Save only preconditioned and truncated query factors of rank
     `score_cfg.query_rank`. Requires unprojected queries."""
 
 
