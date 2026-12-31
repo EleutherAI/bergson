@@ -1,0 +1,27 @@
+# EK-FAC factors fit on the base model (gpt2, before fine-tuning) rather than on
+# the fine-tuned model, over the same training chunks as ekfac.yaml.
+
+# Run with `bergson examples/gpt2_wikitext_leaderboard/ekfac_base_model.yaml`
+
+run_path: runs/compare_wikitext/ekfac_base_model
+steps:
+  - hessian:
+      index_cfg:
+        run_path: runs/compare_wikitext/ekfac_base_model/hessian
+        model: gpt2
+        overwrite: false
+        # GPT-2's max context length is 1024.
+        token_batch_size: 1024
+        max_batch_size: 64
+        # GPT-2 uses an nn.Linear for its LM head.
+        filter_modules: "lm_head"
+        distributed:
+          nproc_per_node: 4
+          nnode: 1
+        data:
+          dataset: EleutherAI/bergson-wikitext-512-chunks
+          split: "train"
+          chunk_length: 0
+      hessian_cfg:
+        method: kfac
+        ev_correction: true
