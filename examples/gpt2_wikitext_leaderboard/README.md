@@ -27,18 +27,20 @@ Every method scores the same 50 test chunks (`test[0:50]`). We report the QLD an
 | [Gemma Scope 2](https://huggingface.co/google/gemma-scope-2-27b-pt) SAE feature similarity | 0.053 | [0.040, 0.067] | 0.165 | [0.129, 0.200] | 0.162 | -0.101 | 0.427 | 22/50 |
 | [Qwen3-Embedding-8B](https://huggingface.co/spaces/mteb/leaderboard) semantic search | 0.049 | [0.038, 0.061] | 0.132 | [0.093, 0.169] | 0.132 | -0.119 | 0.483 | 17/50 |
 | Jina v5 semantic search | 0.046 | [0.035, 0.059] | 0.124 | [0.087, 0.160] | 0.115 | -0.108 | 0.483 | 11/50 |
-| TrackStar (no optimizer correction, projection 64) | 0.045 | [0.036, 0.055] | 0.276 | [0.252, 0.299] | 0.280 | -0.017 | 0.487 | 42/50 |
-| TrackStar (Adam, projection 64) | 0.043 | [0.034, 0.052] | 0.242 | [0.216, 0.267] | 0.249 | -0.072 | 0.392 | 36/50 |
+| TrackStar (no optimizer correction, projection 196608) | 0.045 | [0.036, 0.055] | 0.276 | [0.252, 0.299] | 0.280 | -0.017 | 0.487 | 42/50 |
+| TrackStar (Adam, projection 196608) | 0.043 | [0.034, 0.052] | 0.242 | [0.216, 0.267] | 0.249 | -0.072 | 0.392 | 36/50 |
 | [Qwen3-8B](https://huggingface.co/Qwen/Qwen3-8B) LLM judge | 0.042 | [0.031, 0.054] | 0.109 | [0.073, 0.143] | 0.082 | -0.100 | 0.470 | 11/50 |
+| KFAC (P-SIFT, SRHT projection 1048576) | Not measured | — | 0.362 | [0.333, 0.389] | — | — | — | 49/50 |
+| EKFAC (P-SIFT, SRHT projection 1048576) | Not measured | — | 0.353 | [0.323, 0.379] | — | — | — | 43/50 |
 | KFAC (P-SIFT, SRHT projection 131072) | 0.041 | [0.031, 0.052] | 0.195 | [0.167, 0.221] | 0.198 | -0.110 | 0.464 | 26/50 |
 | EKFAC (P-SIFT, SRHT projection 131072) | 0.041 | [0.031, 0.052] | 0.189 | [0.160, 0.216] | 0.200 | -0.106 | 0.444 | 25/50 |
-| TrackStar (no optimizer correction, projection 32) | 0.035 | [0.027, 0.044] | 0.194 | [0.171, 0.216] | 0.195 | -0.098 | 0.455 | 25/50 |
-| TrackStar (Adam, projection 32) | 0.032 | [0.025, 0.041] | 0.182 | [0.156, 0.209] | 0.191 | -0.074 | 0.458 | 24/50 |
+| TrackStar (no optimizer correction, projection 49152) | 0.035 | [0.027, 0.044] | 0.194 | [0.171, 0.216] | 0.195 | -0.098 | 0.455 | 25/50 |
+| TrackStar (Adam, projection 49152) | 0.032 | [0.025, 0.041] | 0.182 | [0.156, 0.209] | 0.191 | -0.074 | 0.458 | 24/50 |
 | TRAK (8-model ensemble) | 0.032 | [0.024, 0.040] | 0.138 | [0.111, 0.165] | 0.141 | -0.131 | 0.430 | 13/50 |
 | SOURCE | 0.022 | [0.017, 0.027] | 0.165 | [0.138, 0.191] | 0.171 | -0.120 | 0.419 | 16/50 |
-| TrackStar (no optimizer correction, projection 16) | 0.022 | [0.016, 0.028] | 0.120 | [0.090, 0.149] | 0.116 | -0.091 | 0.314 | 12/50 |
+| TrackStar (no optimizer correction, projection 12288) | 0.022 | [0.016, 0.028] | 0.120 | [0.090, 0.149] | 0.116 | -0.091 | 0.314 | 12/50 |
 | Gradient cosine similarity | 0.021 | [0.016, 0.027] | 0.156 | [0.131, 0.181] | 0.154 | -0.142 | 0.396 | 15/50 |
-| TrackStar (Adam, projection 16) | 0.020 | [0.014, 0.026] | 0.114 | [0.084, 0.143] | 0.087 | -0.104 | 0.330 | 13/50 |
+| TrackStar (Adam, projection 12288) | 0.020 | [0.014, 0.026] | 0.114 | [0.084, 0.143] | 0.087 | -0.104 | 0.330 | 13/50 |
 | Gradient dot product | 0.019 | [0.015, 0.024] | 0.156 | [0.130, 0.180] | 0.151 | -0.138 | 0.390 | 16/50 |
 | Projected gradient cosine similarity | 0.016 | [0.012, 0.020] | 0.132 | [0.103, 0.159] | 0.133 | -0.214 | 0.360 | 13/50 |
 | Activation similarity (activation covariance preconditioner) | 0.055 | [0.043, 0.069] | 0.157 | [0.120, 0.192] | 0.152 | -0.110 | 0.476 | 19/50 |
@@ -74,9 +76,9 @@ The sketch adds noise of standard deviation `sqrt(E(z,z) E(q,q) / k)` to each in
 | 262144 | 0.176 [0.130, 0.225] | 0.244 [0.211, 0.273] | 0.170 [0.124, 0.219] | 0.237 [0.206, 0.266] |
 | 1048576 | 0.633 [0.550, 0.714] | 0.362 [0.333, 0.389] | 0.578 [0.496, 0.660] | 0.353 [0.323, 0.379] |
 
-Unprojected KFAC and EKFAC have LDS 0.420 [0.391, 0.446] and 0.454 [0.426, 0.479]. The index stores one 131072-entry float32 vector per chunk (2.4 GB). Applying `H^-1` to the query only and storing the raw training gradients makes the noise scale with `||g_z|| ||H^-1 g_q||` instead: at k = 1048576 that detects 0.084 [0.058, 0.112] of the top 1% and reaches LDS 0.195 [0.168, 0.221].
+Unprojected KFAC and EKFAC have LDS 0.420 [0.391, 0.446] and 0.454 [0.426, 0.479]. The index stores one float32 vector per chunk: 2.4 GB at k = 131072 and 19 GB at k = 1048576. For the 1048576 rows, set `projection_dim: 1048576` in `kfac_psift.yaml` and `ekfac_psift.yaml`. Applying `H^-1` to the query only and storing the raw training gradients makes the noise scale with `||g_z|| ||H^-1 g_q||` instead: at k = 1048576 that detects 0.084 [0.058, 0.112] of the top 1% and reaches LDS 0.195 [0.168, 0.221].
 
-TrackStar is swept over projection dims 16/32/64 (per-module random projection of the gradients), plain and Adam-normalized.
+TrackStar randomly projects each of the 48 modules' gradients to p x p and is swept over `projection_dim` p = 16, 32 and 64, plain and Adam-normalized. The projection sizes in the table are the total entries per chunk, 48 p^2: 12288, 49152 and 196608.
 
 TRAK follows Park et al. (2023): eight GPT-2 models trained on independent random 50% subsets of the training set (`trak_ensemble/train_s*.yaml`, seeds 101-104), scored by `trak.yaml` with one global random projection (dim 4096, a different seed per member) of the negative log-odds gradients whitened by the undamped Gram over the training set, each member's scores scale-normalized by the mean absolute entry of its inverse Gram, averaged, and weighted by the members' mean 1 - p.
 
@@ -105,8 +107,8 @@ bergson examples/gpt2_wikitext_leaderboard/kfac.yaml
 bergson examples/gpt2_wikitext_leaderboard/kfac_psift.yaml
 bergson examples/gpt2_wikitext_leaderboard/ekfac_psift.yaml
 bergson examples/gpt2_wikitext_leaderboard/shampoo.yaml
-bergson examples/gpt2_wikitext_leaderboard/trackstar.yaml       # projection 16/32/64
-bergson examples/gpt2_wikitext_leaderboard/trackstar_adam.yaml  # projection 16/32/64
+bergson examples/gpt2_wikitext_leaderboard/trackstar.yaml       # projection_dim 16/32/64
+bergson examples/gpt2_wikitext_leaderboard/trackstar_adam.yaml  # projection_dim 16/32/64
 bergson examples/gpt2_wikitext_leaderboard/source.yaml          # plain and Adam-preconditioned
 bergson examples/gpt2_wikitext_leaderboard/astra_source.yaml    # Adam-preconditioned SOURCE refined by ASTRA
 for i in 0 1 2 3; do bergson examples/gpt2_wikitext_leaderboard/trak_ensemble/train_s$i.yaml; done           # eight 50%-subset models
