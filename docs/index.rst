@@ -5,7 +5,7 @@ Bergson is a library for gradient-based data attribution of transformers. Data a
 
 * For a model debugging loop over a pretraining dataset, we may want to perform many efficient serial attributions. We can achieve this using a reusable compressed gradient index (see P-SIFT, TrackStar), optionally followed by a step that re-ranks top-scoring documents using a less efficient and more powerful method (see EKFAC-ASTRA-SOURCE and friends).
 * To investigate properties of generalization in tiny models like GPT-2, we may want a highly accurate attribution. We can achieve this using a near-optimal and more computationally expensive method like MAGIC.
-* For medium scale experiments, such as when debugging LLM post-training pipelines, a medium efficiency, medium accuracy method like EKFAC may be appropriate. 
+* For medium scale experiments, such as when debugging LLM post-training pipelines, a medium efficiency, medium accuracy method like EKFAC may be appropriate.
 * For analyses covering multiple training stages, MAGIC and SOURCE are principled options.
 
 We provide options for analyzing models and datasets at all these scales and levels of granularity:
