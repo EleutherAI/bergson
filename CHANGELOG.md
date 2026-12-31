@@ -1,6 +1,15 @@
 # CHANGELOG
 
 
+## v2.20.0 (2026-12-31)
+
+### Features
+
+- SVD queries and new token modes for SOURCE
+  ([#684](https://github.com/EleutherAI/bergson/pull/684),
+  [`a06ebed`](https://github.com/EleutherAI/bergson/commit/a06ebed8141bb30b54bd2e461632275a7b3d495e))
+
+
 ## v2.19.2 (2026-12-31)
 
 ### Performance Improvements

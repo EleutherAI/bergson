@@ -37,7 +37,7 @@ dependencies = [
     "bitsandbytes",
     "huggingface-hub>=1.13.0",
 ]
-version = "2.19.2"
+version = "2.20.0"
 [project.optional-dependencies]
 dev = [
     "pre-commit",
