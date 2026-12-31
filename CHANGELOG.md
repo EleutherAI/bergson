@@ -1,6 +1,21 @@
 # CHANGELOG
 
 
+## v2.21.0 (2026-12-31)
+
+### Features
+
+- Save low-rank influence queries during backward and limit fit documents
+  ([#687](https://github.com/EleutherAI/bergson/pull/687),
+  [`82674f7`](https://github.com/EleutherAI/bergson/commit/82674f78181fb905f9e793084c869fdc7fb41550))
+
+### Performance Improvements
+
+- Keep MoE experts in the checkpoint's dtype in FSDP Hessian fits
+  ([#677](https://github.com/EleutherAI/bergson/pull/677),
+  [`879afa0`](https://github.com/EleutherAI/bergson/commit/879afa0faa44b8aa1325427b880f1d4587503884))
+
+
 ## v2.20.0 (2026-12-31)
 
 ### Features
