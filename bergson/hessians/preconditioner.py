@@ -30,7 +30,11 @@ from safetensors.torch import load_file
 from torch import Tensor
 
 from bergson.config import InversionConfig
-from bergson.gradients import GradientProcessor
+from bergson.gradients import (
+    GradientProcessor,
+    OuterProductGradients,
+    rotate_documents,
+)
 from bergson.hessians.inversion import eigenvalue_multiplier, invert_psd_matrix
 from bergson.hessians.sharded_computation import ShardedMul
 from bergson.utils.logger import get_logger
@@ -443,6 +447,29 @@ class FactoredPreconditioner:
 
             out[name] = g.reshape(flat.shape[0], -1).to(flat.dtype)
         return out
+
+    def apply_rows(self, name: str, grads: OuterProductGradients) -> Tensor:
+        """Return module ``name``'s preconditioned gradients [N, O, I], left in the
+        eigenbasis as by ``apply(rotate_back=False)``, from the vectors they are
+        formed from. Needs the full factors."""
+        assert not self.shard_computer.dist
+        q_g, q_a = self.eigen_g[name], self.eigen_a[name]
+        rotated = grads.to(q_a.device, torch.float32).rotate(q_g, q_a)
+        self._scale(name, rotated)
+        return rotated.to(grads.g.dtype)
+
+    def finish_rotation(
+        self, name: str, grads: Tensor, g_rotated: bool, a_rotated: bool
+    ) -> Tensor:
+        """Rotate the sides of module ``name``'s gradients [N, O, I] that aren't in
+        the eigenbasis yet, and scale them."""
+        rotated = rotate_documents(
+            grads,
+            None if g_rotated else self.eigen_g[name],
+            None if a_rotated else self.eigen_a[name],
+        )
+        self._scale(name, rotated)
+        return rotated
 
 
 class DiagonalFactoredPreconditioner:

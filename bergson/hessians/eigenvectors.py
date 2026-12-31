@@ -12,6 +12,7 @@ from torch import Tensor
 from tqdm import tqdm
 
 from bergson.collector.collector import HookCollectorBase
+from bergson.gradients import OuterProductGradients, rotate_documents
 from bergson.hessians.expert_sums import ExpertCorrections, attach_expert_sums
 from bergson.hessians.sharded_computation import (
     BackgroundSaves,
@@ -80,21 +81,6 @@ def fair_distribute_by_cost(
         result[rank].append(key)
 
     return result
-
-
-def rotate_documents(
-    grads: Tensor, eigen_g: Tensor | None, eigen_a: Tensor | None
-) -> Tensor:
-    """``eigen_g^T @ G @ eigen_a`` for each document's gradient ``G`` in
-    ``grads`` [N, O, I], as matrix products that each read their eigenvectors
-    once for all the documents. A side given as None is left as it is."""
-    n, o, i = grads.shape
-    if eigen_g is not None:
-        left = eigen_g.mT @ grads.transpose(0, 1).reshape(o, n * i)  # [O, N I]
-        grads = left.view(o, n, i).transpose(0, 1)
-    if eigen_a is not None:
-        grads = (grads.reshape(n * o, i) @ eigen_a).view(n, o, i)
-    return grads
 
 
 @dataclass(kw_only=True)
@@ -346,24 +332,9 @@ class LambdaCollector(HookCollectorBase):
 
     def _correction(self, name: str, a: Tensor, g: Tensor) -> Tensor:
         """Every document's rotated gradient, squared and summed [O, I], from its
-        activations ``a`` [N, S, I] and gradients ``g`` [N, S, O].
-
-        Rotating a side's S rows before they are multiplied together costs S D^2,
-        and rotating that side of the [O, I] product instead O I D, so the
-        activations are rotated first when S < O, and the gradients when S < I."""
-        eigen_a, eigen_g = self.eigen_a[name], self.eigen_g[name]
-        rows, out_dim, in_dim = a.shape[1], g.shape[2], a.shape[2]
-        a, g = a.to(self.dtype), g.to(self.dtype)
-        a_first, g_first = rows <= out_dim, rows <= in_dim
-        if a_first:
-            a = a @ eigen_a
-        if g_first:
-            g = g @ eigen_g
-        rotated = rotate_documents(
-            torch.bmm(g.mT, a),
-            None if g_first else eigen_g,
-            None if a_first else eigen_a,
-        )
+        activations ``a`` [N, S, I] and gradients ``g`` [N, S, O]."""
+        grads = OuterProductGradients(g.to(self.dtype), a.to(self.dtype))
+        rotated = grads.rotate(self.eigen_g[name], self.eigen_a[name])
         return rotated.square_().sum(0)
 
     def backward_hook(self, module: nn.Module, g: Tensor) -> None:

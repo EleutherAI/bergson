@@ -536,6 +536,21 @@ class AdamNormalizer(Normalizer):
         )
 
 
+def rotate_documents(
+    grads: Tensor, eigen_g: Tensor | None, eigen_a: Tensor | None
+) -> Tensor:
+    """``eigen_g^T @ G @ eigen_a`` for each document's gradient ``G`` in
+    ``grads`` [N, O, I], as matrix products that each read their eigenvectors
+    once for all the documents. A side given as None is left as it is."""
+    n, o, i = grads.shape
+    if eigen_g is not None:
+        left = eigen_g.mT @ grads.transpose(0, 1).reshape(o, n * i)  # [O, N I]
+        grads = left.view(o, n, i).transpose(0, 1)
+    if eigen_a is not None:
+        grads = (grads.reshape(n * o, i) @ eigen_a).view(n, o, i)
+    return grads
+
+
 @dataclass
 class OuterProductGradients:
     """A module's gradients ``(g ⊗ a) ⊘ divisor + bias ⊗ bias_col``, kept as the
@@ -666,3 +681,27 @@ class OuterProductGradients:
             assert self.bias_col is not None
             P.addcmul_(self.bias.unsqueeze(-1), self.bias_col)
         return P
+
+    def rotate(self, eigen_g: Tensor, eigen_a: Tensor) -> Tensor:
+        """Form the gradients in an eigenbasis, ``eigen_g^T @ G @ eigen_a``.
+
+        Rotating a side's S rows before they are multiplied together costs S D^2,
+        and rotating that side of the [O, W] product instead O W D, so the inputs
+        are rotated first when S <= O, and the output gradients when S <= W."""
+        if self.divisor is not None:
+            return rotate_documents(self.materialize(), eigen_g, eigen_a)
+
+        rows = self.g.shape[1] if self.per_example else 1
+        a_first, g_first = rows <= self.g.shape[-1], rows <= self.a.shape[-1]
+        grads = self
+        if a_first:
+            bias_col = self.bias_col @ eigen_a if self.bias_col is not None else None
+            grads = replace(grads, a=self.a @ eigen_a, bias_col=bias_col)
+        if g_first:
+            bias = self.bias @ eigen_g if self.bias is not None else None
+            grads = replace(grads, g=self.g @ eigen_g, bias=bias)
+        return rotate_documents(
+            grads.materialize(),
+            None if g_first else eigen_g,
+            None if a_first else eigen_a,
+        )

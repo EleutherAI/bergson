@@ -415,12 +415,21 @@ class HookCollectorBase(ContextDecorator, ABC):
         if self.processor.projection_target != "global":
             return False
 
+        preconditioner = self.projection_preconditioner
+        if preconditioner is not None and name in preconditioner.eigen_a:
+            if isinstance(P, OuterProductGradients):
+                P = preconditioner.apply_rows(name, P)
+            else:
+                P = preconditioner.apply({name: P.flatten(1)}, rotate_back=False)[name]
+        self.add_global_projection(name, P)
+        return True
+
+    def add_global_projection(
+        self, name: str, P: Tensor | OuterProductGradients
+    ) -> None:
+        """Project module ``name``'s gradients, preconditioned if they need to be, and
+        add them to the ``"gradients"`` key of ``self.mod_grads``."""
         assert self.processor.projection_dim is not None
-        if self.projection_preconditioner is not None:
-            G = P.materialize() if isinstance(P, OuterProductGradients) else P
-            P = self.projection_preconditioner.apply(
-                {name: G.flatten(1)}, rotate_back=False
-            )[name]
         projected = project_global(
             self.projection_identifier(name, "single", self.processor.projection_seed),
             P,
@@ -432,7 +441,6 @@ class HookCollectorBase(ContextDecorator, ABC):
             self.mod_grads["gradients"].add_(projected)
         else:
             self.mod_grads["gradients"] = projected
-        return True
 
     def finalize_global_projection(self) -> None:
         """Move the accumulated global gradient to CPU / the save dtype.
