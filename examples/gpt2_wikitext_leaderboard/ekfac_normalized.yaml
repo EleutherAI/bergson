@@ -33,7 +33,7 @@ steps:
 
       score_cfg:
         batch_size: 1024
-        query_batch_size: 64
+        query_batch_size: 10
 
       preprocess_cfg:
         unit_normalize: true

@@ -20,6 +20,7 @@ Every method scores the same 50 test chunks (`test[0:50]`). We report the QLD an
 | EKFAC + ASTRA (exact replication) | 0.071 | [0.060, 0.084] | 0.629 | [0.607, 0.647] | 0.646 | 0.435 | 0.786 | 50/50 |
 | Eigenvalue-corrected Shampoo | 0.071 | [0.060, 0.082] | 0.517 | [0.491, 0.539] | 0.532 | 0.294 | 0.703 | 50/50 |
 | SOURCE (Adam) | 0.071 | [0.060, 0.084] | 0.473 | [0.446, 0.498] | 0.466 | 0.120 | 0.676 | 49/50 |
+| EKFAC (normalized) | Not measured | — | 0.456 | [0.428, 0.481] | 0.457 | 0.082 | 0.674 | 49/50 |
 | EKFAC | 0.070 | [0.058, 0.082] | 0.454 | [0.426, 0.479] | 0.453 | 0.095 | 0.664 | 49/50 |
 | KFAC | 0.067 | [0.056, 0.080] | 0.420 | [0.391, 0.446] | 0.412 | 0.041 | 0.646 | 48/50 |
 | LiSSA (Gauss-Newton Hessian) | 0.065 | [0.054, 0.076] | 0.572 | [0.549, 0.592] | 0.572 | 0.391 | 0.783 | 50/50 |
@@ -54,6 +55,8 @@ Unrolled Gauss-Newton is `unrolled_gauss_newton.yaml`, which runs `bergson gnh-u
 MAGIC (cross-seed) applies the seed-42 MAGIC scores to retrains with seed 43 (different data order and dropout): its LDS uses the same 100 subsets retrained at seed 43 and its QLD retrains the proponent filters at seed 43.
 
 KFAC is `kfac.yaml`: the Kronecker factors and damping of `ekfac.yaml` without the eigenvalue correction (`ev_correction: false`), so the two rows isolate what the correction adds.
+
+EKFAC (normalized) is `ekfac_normalized.yaml`: each influence `E(z,q) = g_z^T H^-1 g_q` of `ekfac.yaml` divided by `sqrt(E(z,z) E(q,q))`. It changes little here because every training chunk has 512 tokens: for 98% of them `sqrt(E(z,z))` is within 0.85 to 1.19 of the median. The LDS difference from EKFAC is 0.002 [-0.000, 0.004], a 95% CI from a paired bootstrap over subsets.
 
 EKFAC + ASTRA takes queries 15 and 44 from the lr 1e-6 step of `ekfac_astra.yaml` (`ekfac_astra_scores.yaml`).
 
@@ -95,6 +98,7 @@ bergson examples/gpt2_wikitext_leaderboard/1_magic.yaml       # train, MAGIC sco
 bergson examples/gpt2_wikitext_leaderboard/2_interval.yaml    # evenly spaced checkpoints for SOURCE and the scored model
 python -c "from bergson.utils.trainer_export import export_checkpoints; export_checkpoints('runs/compare_wikitext/interval', steps=[72])"
 bergson examples/gpt2_wikitext_leaderboard/ekfac.yaml
+bergson examples/gpt2_wikitext_leaderboard/ekfac_normalized.yaml
 bergson examples/gpt2_wikitext_leaderboard/ekfac_astra_cg.yaml
 bergson examples/gpt2_wikitext_leaderboard/ekfac_astra_exact_replication.yaml
 mkdir -p runs/compare_wikitext/ekfac_astra_lr1e-6 && ln -s ../ekfac_astra/hessian runs/compare_wikitext/ekfac_astra_lr1e-6/hessian
@@ -129,7 +133,7 @@ for f in magic magic_seed43 unrolled_gauss_newton ekfac lissa ekfac_astra_cg ekf
 done
 python examples/gpt2_wikitext_leaderboard/lds_from_bank.py --validation runs/compare_wikitext/random/validation.csv --out runs/compare_wikitext/lds_magic.json
 python examples/gpt2_wikitext_leaderboard/lds_from_bank.py --validation runs/compare_wikitext/magic_seed43/validation.csv --out runs/compare_wikitext/lds_magic_seed43.json
-for m in ekfac lissa ekfac_astra_cg ekfac_astra_exact_replication ekfac_astra kfac kfac_psift ekfac_psift shampoo trackstar_p16 trackstar_p32 trackstar_p64 trackstar_adam_p16 trackstar_adam_p32 trackstar_adam_p64 gradient_cosine gradient_cosine_projected gradient_dot; do python examples/gpt2_wikitext_leaderboard/lds_from_bank.py --sign grad --scores runs/compare_wikitext/$m/scores --bank runs/compare_wikitext/random --out runs/compare_wikitext/lds_$m.json; done
+for m in ekfac ekfac_normalized lissa ekfac_astra_cg ekfac_astra_exact_replication ekfac_astra kfac kfac_psift ekfac_psift shampoo trackstar_p16 trackstar_p32 trackstar_p64 trackstar_adam_p16 trackstar_adam_p32 trackstar_adam_p64 gradient_cosine gradient_cosine_projected gradient_dot; do python examples/gpt2_wikitext_leaderboard/lds_from_bank.py --sign grad --scores runs/compare_wikitext/$m/scores --bank runs/compare_wikitext/random --out runs/compare_wikitext/lds_$m.json; done
 python examples/gpt2_wikitext_leaderboard/lds_from_bank.py --sign grad --scores runs/compare_wikitext/trak/scores --bank runs/compare_wikitext/random --out runs/compare_wikitext/lds_trak_ens.json
 for b in bm25 semantic qwen3 sae activation activation_ekfac activation_ekfac_p64 llm_judge; do python examples/gpt2_wikitext_leaderboard/lds_from_bank.py --sign loss --scores runs/compare_wikitext/baselines/${b}_scores/scores --bank runs/compare_wikitext/random --out runs/compare_wikitext/lds_$b.json; done
 for m in unrolled_gauss_newton source source_adam astra_source_adam; do python examples/gpt2_wikitext_leaderboard/lds_from_bank.py --sign loss --scores runs/compare_wikitext/$m/scores --bank runs/compare_wikitext/random --out runs/compare_wikitext/lds_$m.json; done

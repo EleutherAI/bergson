@@ -20,6 +20,7 @@ LABELS = {
     "ekfac": "EK-FAC",
     "kfac": "KFAC",
     "kfac_psift": "KFAC (P-SIFT, SRHT projection 131072)",
+    "ekfac_normalized": "EKFAC (normalized)",
     "ekfac_psift": "EKFAC (P-SIFT, SRHT projection 131072)",
     "gradient_dot": "Gradient dot product",
     "trak_ens": "TRAK (8-model ensemble)",
