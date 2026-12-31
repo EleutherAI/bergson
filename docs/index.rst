@@ -56,7 +56,7 @@ Load the gradients:
    :caption: Methods
 
    methods/influence-functions
-   methods/trackstar
+   methods/gradient-stores
    methods/trak
    methods/magic
    methods/approximate_unrolling
