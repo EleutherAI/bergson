@@ -1,6 +1,15 @@
 # CHANGELOG
 
 
+## v2.19.2 (2026-12-31)
+
+### Performance Improvements
+
+- Score very long rollouts directly against low-rank queries
+  ([#686](https://github.com/EleutherAI/bergson/pull/686),
+  [`b056624`](https://github.com/EleutherAI/bergson/commit/b0566247c2e3f4f199773fa3d2b9f93cb50d77e0))
+
+
 ## v2.19.1 (2026-12-31)
 
 ### Documentation
