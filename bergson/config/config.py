@@ -1245,8 +1245,8 @@ class HessianPipelineConfig:
     documents. Set to None or 0 for the full dataset."""
 
     save_low_rank_queries: bool = False
-    """Fit first and save only solved query factors at score_cfg.query_rank.
-    Requires individual, unprojected queries built from a dataset."""
+    """Save only preconditioned and truncated query factors of rank 
+    `score_cfg.query_rank`. Requires unprojected queries."""
 
 
 @dataclass
