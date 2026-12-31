@@ -147,7 +147,7 @@ To fit a large batch of unprojected queries into GPU memory when attributing usi
          hessian_cfg: {method: kfac, ev_correction: true}
          score_cfg: {query_rank: 32}
 
-This shrinks each module's query from ``out * in`` to ``(out + in) * query_rank`` entries on GPU. Rank 32 is usually enough (on SmolLM2-135M with 1,024 training sequences and 50 queries, rank-32 scores had a mean Spearman correlation of 0.954 with full scores). Set ``score_cfg.query_full_svd: true`` to use an exact SVD instead of the default randomized one.
+This shrinks each module's query from ``out * in`` to ``(out + in) * query_rank`` entries on GPU. Rank 32 is usually sufficient. Set ``score_cfg.query_full_svd: true`` to use an exact SVD instead of the default randomized one.
 
 ASTRA, SOURCE, and projected gradients keep full queries. With ``attribute_tokens`` or ``data.span_column``, ``query_rank`` requires ``score_cfg.token_influence: gradient``. Preconditioned queries are still written to disk and read into CPU memory at full size, and every GPU holds all of the queries it scores with.
 
