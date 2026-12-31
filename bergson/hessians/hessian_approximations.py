@@ -129,6 +129,7 @@ def approximate_hessians(
     hessian_cfg: HessianConfig,
     *,
     do_eigendecomposition: bool = True,
+    stats_sample_size: int | None = None,
 ) -> str:
     """
     Approximate Hessian matrices using KFAC or EKFAC.
@@ -149,6 +150,8 @@ def approximate_hessians(
     do_eigendecomposition : bool
         If True (default), compute the eigendecomposition of the covariance
         matrices. Not needed when doing approximate unrolling
+    stats_sample_size : int | None
+        If positive, limit both fit passes to the same shuffled subset.
 
     Returns
     -------
@@ -180,6 +183,11 @@ def approximate_hessians(
     index_cfg.partial_run_path.mkdir(parents=True, exist_ok=True)
 
     ds, _ = setup_data_pipeline(index_cfg)
+    if stats_sample_size is not None and 0 < stats_sample_size < len(ds):
+        # Sample before allocating batches, so the fit is independent of the
+        # world size, token budget and length sorting. Scoring uses the full ds.
+        print(f"Fitting on {stats_sample_size} of {len(ds)} documents (seed 0)")
+        ds = ds.shuffle(seed=0, keep_in_memory=True).select(range(stats_sample_size))
 
     launch_distributed_run(
         "hessian",
@@ -328,7 +336,7 @@ def fit_autocorrelation_hessian(
     )
 
     # The Gram is over the projected gradients, so it depends on the projection.
-    settings = _checkpoint_settings(index_cfg, hessian_cfg)
+    settings = _checkpoint_settings(index_cfg, hessian_cfg, len(data))
     for key in PROJECTION_SETTINGS:
         settings[key] = getattr(index_cfg, key)
 
@@ -386,7 +394,7 @@ def fit_factored_hessians(
     # A resumed fit only reruns the phases its marker does not record.
     settings = None
     if hessian_cfg.checkpoint_interval > 0:
-        settings = _checkpoint_settings(index_cfg, hessian_cfg)
+        settings = _checkpoint_settings(index_cfg, hessian_cfg, len(data))
     device = torch.device(model.device)  # type: ignore[attr-defined]
     done = _load_phase(path, settings, device) if settings else None
     finished = FIT_PHASES.index(done["phase"]) + 1 if done else 0
@@ -561,10 +569,13 @@ def _load_phase(path: str, settings: dict, device: torch.device) -> dict | None:
     return done
 
 
-def _checkpoint_settings(index_cfg: IndexConfig, hessian_cfg: HessianConfig) -> dict:
+def _checkpoint_settings(
+    index_cfg: IndexConfig, hessian_cfg: HessianConfig, num_documents: int
+) -> dict:
     """The settings a fit's saved sums depend on."""
     return {
         "model": index_cfg.model,
+        "num_documents": num_documents,
         "method": hessian_cfg.method,
         "hessian_dtype": hessian_cfg.hessian_dtype,
         "use_dataset_labels": hessian_cfg.use_dataset_labels,
@@ -650,7 +661,7 @@ def collect_hessians(
             "ev_correction" if ev_correction else "covariance",
         ),
         checkpoint_interval=hessian_cfg.checkpoint_interval,
-        checkpoint_settings=_checkpoint_settings(index_cfg, hessian_cfg),
+        checkpoint_settings=_checkpoint_settings(index_cfg, hessian_cfg, len(data)),
     )
 
     computer.forward_backward = fwd_bwd_hessian_factory(index_cfg, hessian_cfg)

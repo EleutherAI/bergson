@@ -1254,6 +1254,14 @@ class HessianPipelineConfig:
     projected, and score by their dot product (P-SIFT). Needs
     ``projection_target: global``."""
 
+    stats_sample_size: int | None = 100_000
+    """Fit the Hessian approximation on at most this many shuffled training
+    documents. Set to None or 0 for the full dataset."""
+
+    save_low_rank_queries: bool = False
+    """Save only preconditioned and truncated query factors of rank
+    `score_cfg.query_rank`. Requires unprojected queries."""
+
 
 @dataclass
 class MixConfig(Serializable):

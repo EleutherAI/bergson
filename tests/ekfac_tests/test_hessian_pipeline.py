@@ -3,7 +3,9 @@ import shutil
 
 import pytest
 import torch
+from datasets import Dataset
 
+import bergson.hessians.hessian_approximations as fit
 from bergson.config import (
     DataConfig,
     DistributedConfig,
@@ -14,6 +16,7 @@ from bergson.config import (
     QuerySetConfig,
     ScoreConfig,
 )
+from bergson.data import load_scores
 from bergson.hessians.pipeline import hessian_pipeline
 
 
@@ -160,3 +163,79 @@ def test_hessian_pipeline_passes_projection_config_to_apply(tmp_path, monkeypatc
     assert ekfac_cfg.projection_type == "normal"
     assert ekfac_cfg.projection_scale == "row_norm"
     assert ekfac_cfg.projection_seed == 3
+
+
+@pytest.mark.parametrize("limit", [None, 0, 2, 10])
+def test_fit_document_limit(tmp_path, monkeypatch, limit):
+    """Select before sharding and leave the scored rows in the original order."""
+    docs = Dataset.from_dict({"length": [3, 8, 4, 7, 6]})
+    monkeypatch.setattr(fit, "setup_data_pipeline", lambda cfg: (docs, len(docs)))
+    seen = []
+
+    def launch(name, worker, args, dist):
+        seen.append(args[2]["length"][:])
+
+    monkeypatch.setattr(fit, "launch_distributed_run", launch)
+    fit.approximate_hessians(
+        IndexConfig(run_path=str(tmp_path / "hessian")),
+        HessianConfig(method="kfac", ev_correction=True),
+        stats_sample_size=limit,
+    )
+    expected = docs.shuffle(seed=0)["length"][:2] if limit == 2 else docs["length"][:]
+    assert seen == [expected]
+    assert docs["length"][:] == [3, 8, 4, 7, 6]
+
+
+@pytest.mark.parametrize("attribute_tokens", [False, True])
+def test_low_rank_pipeline(tmp_path, monkeypatch, dataset, attribute_tokens):
+    """Compare saved factors with dense queries for document and output token scores."""
+    docs = dataset.add_column("length", [5, 5])
+    queries = docs.select([1, 0, 1])
+    for target, rows in [
+        ("bergson.hessians.hessian_approximations", docs),
+        ("bergson.build", queries),
+        ("bergson.score.score", docs),
+    ]:
+        monkeypatch.setattr(
+            f"{target}.setup_data_pipeline", lambda cfg, rows=rows: (rows, len(rows))
+        )
+
+    def run(name, compressed, tokens=False):
+        path = tmp_path / name
+        hessian_pipeline(
+            IndexConfig(
+                run_path=str(path),
+                model="EleutherAI/tiny-Phi3ForCausalLM-3",
+                filter_modules="lm_head",
+                attribute_tokens=tokens,
+                distributed=DistributedConfig(nproc_per_node=1),
+            ),
+            HessianConfig(method="kfac", ev_correction=True, use_dataset_labels=True),
+            ScoreConfig(query_rank=2, query_full_svd=True, query_batch_size=2),
+            PreprocessConfig(),
+            HessianPipelineConfig(
+                stats_sample_size=1, save_low_rank_queries=compressed
+            ),
+        )
+        scores = load_scores(path / "scores")
+        assert scores.is_written() and scores[:].shape == (8 if tokens else 2, 3)
+        assert (
+            torch.load(
+                path / "hessian" / "kfac" / "total_processed.pt",
+                map_location="cpu",
+                weights_only=True,
+            ).item()
+            == 4
+        )
+        return torch.tensor(scores[:])
+
+    dense = run("dense", False)
+    scores = run("compressed", True, tokens=attribute_tokens)
+    if attribute_tokens:
+        # Each five-token document has four next-token losses. Their output
+        # influence must sum to its score against each full query document.
+        scores = scores.reshape(2, 4, 3).sum(1)
+    assert not (tmp_path / "compressed" / "query").exists()
+    assert not list((tmp_path / "compressed").rglob("gradients.bin"))
+    assert (tmp_path / "compressed" / "kfac_query" / "query_factors.bin").exists()
+    torch.testing.assert_close(scores, dense, rtol=1e-4, atol=1e-3)
