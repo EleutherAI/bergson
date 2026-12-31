@@ -291,7 +291,8 @@ class GroupedExperts:
         """Each expert's rows of ``x`` times its "up" or "down" weights."""
         weights = self.layer.fused_weights(which)
         assert weights is not None
-        weights = weights[self.experts.start : self.experts.stop]
+        # Cast only this group, as ExpertLayer.weights does for padded experts.
+        weights = weights[self.experts.start : self.experts.stop].to(self.layer.dtype)
         if transpose:
             weights = weights.mT
         if not len(x):
