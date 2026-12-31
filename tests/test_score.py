@@ -1,6 +1,7 @@
 import json
 import math
 from pathlib import Path
+from unittest.mock import patch
 
 import numpy as np
 import pytest
@@ -36,6 +37,7 @@ from bergson.hessians.preconditioner import (
     load_preconditioner,
 )
 from bergson.hessians.sharded_computation import shard_bounds
+from bergson.score import scorer as scorer_module
 from bergson.score.score import (
     _make_split_hessian,
     create_scorer,
@@ -1007,6 +1009,24 @@ def test_single_document_low_rank_experts(shape, unit_normalize, monkeypatch):
     scorer.accumulate_modules(names, grads)
     scorer([0], {})
     torch.testing.assert_close(writer.scores, expected, rtol=1e-5, atol=1e-5)
+
+
+@pytest.mark.parametrize("shape", [(11, 7), (7, 11)])
+@pytest.mark.parametrize(
+    "limit, rows, rebuild", [(0, 1, True), (3, 2, False), (3, 3, False), (3, 4, True)]
+)
+def test_direct_low_rank_batch_limit(shape, limit, rows, rebuild, monkeypatch):
+    """Rebuild the query matrices only above the per-worker batch limit."""
+    monkeypatch.setattr(scorer_module, "MAX_DIRECT_LOW_RANK_BATCH_SIZE", limit)
+    size = math.prod(shape)
+    left, right = low_rank_query(torch.randn(5, size), shape, 3, full_svd=True)
+    grads = torch.randn(rows, size)
+    expected = grads @ (left @ right).flatten(1).T
+
+    with patch.object(torch, "bmm", wraps=torch.bmm) as bmm:
+        scores = scorer_module._low_rank_dot(grads, left, right)
+    assert any(call.args[0] is left for call in bmm.call_args_list) == rebuild
+    torch.testing.assert_close(scores, expected, rtol=1e-5, atol=1e-5)
 
 
 def test_ekfac_queries_are_cut_to_query_rank(tmp_path, dataset):
