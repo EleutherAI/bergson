@@ -8,6 +8,7 @@ import numpy as np
 import pandas as pd
 import torch
 import torch.distributed as dist
+import torch.nn as nn
 from datasets import Dataset
 from peft import (
     PeftConfig,
@@ -41,7 +42,8 @@ from bergson.data import (
 )
 from bergson.format import apply_format
 from bergson.gradients import GradientProcessor, Normalizer
-from bergson.moe import expand_moe
+from bergson.moe import expand_moe, expert_layers
+from bergson.moe.batched_experts import EXPERT_DTYPE_ATTR
 from bergson.training.shard_load import ShardReader, lora_init, materialize_buffers
 from bergson.utils import assert_type, get_layer_list, weighted_causal_lm_ce
 from bergson.utils.utils import get_device, simple_parse_kwargs_string
@@ -165,15 +167,37 @@ def stores_mxfp4_weights(model: str, **config_kwargs) -> bool:
     return quantization.get("quant_method") == "mxfp4"
 
 
+def store_experts_as_in_checkpoint(model: nn.Module, reader: ShardReader) -> None:
+    """Give the experts that run in batches the dtype the checkpoint stores them in
+    when it is narrower than ``model``'s, so FSDP keeps and sends fewer bytes.
+
+    They are converted back a group at a time to be multiplied, so the model
+    computes the same outputs."""
+    experts = set()
+    for layer in expert_layers(model):
+        setattr(layer.router, EXPERT_DTYPE_ATTR, layer.dtype)
+        experts.update(layer.parameters())
+    for path, param in model.named_parameters():
+        if param not in experts:
+            continue
+        stored = reader.stored_dtype(path)
+        if stored and torch.promote_types(stored, param.dtype) == param.dtype:
+            param.data = param.data.to(stored)
+
+
 def setup_model_and_peft(
     cfg: ModelConfig,
     device_map_auto: bool = False,
     apply_fsdp: bool = True,
     meta_init: bool = False,
     load_slices: bool = True,
+    batched_experts: bool = False,
     **model_kwargs,
 ) -> tuple[PreTrainedModel | PeftModel, set | None]:
-    """Handle model loading, quantization, FSDP, and PEFT detection"""
+    """Handle model loading, quantization, FSDP, and PEFT detection
+
+    ``batched_experts`` says the caller only runs the model with a collector that
+    runs MoE experts in batches, which lets FSDP hold them in their stored dtype."""
     apply_force_math_sdp(cfg)
     original_model_kwargs = dict(model_kwargs)
 
@@ -353,6 +377,8 @@ def setup_model_and_peft(
         if reader is not None:
             materialize_buffers(model, model.config, device)
             reader.load_buffers(model)
+            if batched_experts:
+                store_experts_as_in_checkpoint(model, reader)
 
         mesh = None
         if dist.is_initialized():

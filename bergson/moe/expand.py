@@ -19,6 +19,7 @@ import torch.nn as nn
 from torch import Tensor
 
 from bergson.moe.batched_experts import (
+    EXPERT_DTYPE_ATTR,
     EXPERT_SUMS_ATTR,
     ExpertLayer,
     ExpertSums,
@@ -419,6 +420,8 @@ def expert_layers(model: nn.Module) -> list[ExpertLayer]:
                 },
                 activation=activation,  # type: ignore[arg-type]
                 transposed=transposed,
+                dtype=getattr(module, EXPERT_DTYPE_ATTR, None)
+                or experts[0].get_submodule(ups).weight.dtype,  # type: ignore
             )
         )
     return layers

@@ -235,7 +235,9 @@ def hessian_worker(
     """
     init_dist(rank, local_rank, world_size)
 
-    model, peft_target_modules = setup_model_and_peft(index_cfg)
+    model, peft_target_modules = setup_model_and_peft(
+        index_cfg, batched_experts=hessian_cfg.method == "kfac"
+    )
     if target_modules is None:
         target_modules = peft_target_modules
 

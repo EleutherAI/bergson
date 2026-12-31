@@ -14,6 +14,7 @@ from transformers import (
 
 import bergson.utils.worker_utils as worker_utils
 from bergson.config import IndexConfig
+from bergson.hessians.kfac import CovarianceCollector
 from bergson.training.shard_load import (
     ShardReader,
     chunk_bounds,
@@ -139,7 +140,8 @@ def test_reader_follows_the_names_transformers_stores(tmp_path):
 IDS = torch.tensor([[3, 9, 27, 17, 51, 26, 14, 42], [1, 2, 3, 4, 5, 6, 7, 8]])
 
 
-def _logits(model_path: str, fsdp: bool) -> torch.Tensor:
+def _logits(model_path: str, fsdp: bool, out: str) -> torch.Tensor:
+    """The model's logits, saving its covariances under ``out``."""
     cfg = IndexConfig(
         run_path="unused",
         model=model_path,
@@ -147,9 +149,26 @@ def _logits(model_path: str, fsdp: bool) -> torch.Tensor:
         fsdp=fsdp,
         moe_experts="model.layers.1.mixer.experts",
     )
-    model, _ = worker_utils.setup_model_and_peft(cfg)
-    with torch.no_grad():
-        return model(IDS.to(model.device)).logits.cpu()
+    model, _ = worker_utils.setup_model_and_peft(cfg, batched_experts=True)
+    if fsdp:
+        dtypes = {n: p.dtype for n, p in model.named_parameters()}
+        experts = {n for n in dtypes if ".experts." in n}
+        assert experts
+        for name, dtype in dtypes.items():
+            assert dtype == (torch.bfloat16 if name in experts else torch.float32)
+
+    x = IDS.to(model.device)
+    collector = CovarianceCollector(
+        model=model.base_model,  # type: ignore
+        dtype=torch.float32,
+        path=out,
+        filter_modules="*latent_proj,*conv1d",
+    )
+    with collector.with_batch(torch.ones_like(x, dtype=torch.bool)):
+        logits = model(x).logits
+        (logits**2).sum().backward()
+    collector.teardown()
+    return logits.detach().cpu()
 
 
 def _load_on_rank(rank: int, world_size: int, port: int, model_path: str, out: str):
@@ -164,13 +183,15 @@ def _load_on_rank(rank: int, world_size: int, port: int, model_path: str, out: s
         raise AssertionError("a rank loaded the whole checkpoint")
 
     worker_utils.AutoModelForCausalLM.from_pretrained = whole_load
-    torch.save(_logits(model_path, fsdp=True), f"{out}.{rank}")
+    torch.save(_logits(model_path, fsdp=True, out=out), f"{out}.{rank}")
     dist.destroy_process_group()
 
 
 def test_fsdp_ranks_load_only_their_slices(tmp_path, monkeypatch):
-    """Under FSDP no rank loads the whole checkpoint, and the model computes
-    what a model loaded whole in one process does."""
+    """Under FSDP no rank loads the whole checkpoint and experts stay in the
+    checkpoint's bf16, but the fp32 logits and covariances are those of a model
+    loaded whole in one process."""
+    from tests.ekfac_tests.test_module_ownership import full_matrices
     from tests.test_grad_checkpointing import nemotron_h_config
 
     # Gloo can't gather CUDA tensors
@@ -184,18 +205,23 @@ def test_fsdp_ranks_load_only_their_slices(tmp_path, monkeypatch):
     with torch.no_grad():
         for tensor in [*moe.parameters(), *moe.buffers()]:
             tensor.normal_()
-    saved.save_pretrained(model_path)
+    saved.to(torch.bfloat16).save_pretrained(model_path)
 
     world_size = 2
     with socket.socket() as s:
         s.bind(("", 0))
         port = s.getsockname()[1]
-    out = str(tmp_path / "logits")
+    out = str(tmp_path / "ranks")
     mp.spawn(_load_on_rank, args=(world_size, port, model_path, out), nprocs=world_size)
 
-    expected = _logits(model_path, fsdp=False)
+    expected = _logits(model_path, fsdp=False, out=str(tmp_path / "whole"))
     for rank in range(world_size):
         torch.testing.assert_close(torch.load(f"{out}.{rank}"), expected)
+    for sub in ("activation_sharded", "gradient_sharded"):
+        whole = full_matrices(str(tmp_path / "whole" / sub), 1)
+        for name, matrix in full_matrices(f"{out}/{sub}", world_size).items():
+            # Every rank ran the same documents
+            torch.testing.assert_close(matrix, world_size * whole[name], msg=name)
 
 
 def test_fsdp_builds_the_model_from_pretrained_would(tmp_path, monkeypatch):
