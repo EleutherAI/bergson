@@ -40,5 +40,5 @@ def test_preconditioned_rows_match_formed_gradients(rows, adam):
     )
     formed = {"m": grads.materialize().flatten(1)}
     expected = preconditioner.apply(formed, rotate_back=False)["m"]
-    actual = preconditioner.apply_rows("m", grads).flatten(1)
+    actual = preconditioner.apply({"m": grads}, rotate_back=False)["m"]
     torch.testing.assert_close(actual, expected, rtol=1e-4, atol=1e-5)

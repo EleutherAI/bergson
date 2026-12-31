@@ -21,7 +21,14 @@ The eigenvalue math lives in :mod:`bergson.hessians.inversion`.
 import os
 from glob import glob
 from pathlib import Path
-from typing import Callable, Iterable, Literal, Protocol, runtime_checkable
+from typing import (
+    Callable,
+    Iterable,
+    Literal,
+    Mapping,
+    Protocol,
+    runtime_checkable,
+)
 
 import torch
 import torch.distributed as dist
@@ -403,7 +410,9 @@ class FactoredPreconditioner:
         self.shard_computer.scale_rows_in_place(g, inverse_eigvals)
 
     def apply(
-        self, grads: dict[str, Tensor], rotate_back: bool = True
+        self,
+        grads: Mapping[str, Tensor | OuterProductGradients],
+        rotate_back: bool = True,
     ) -> dict[str, Tensor]:
         """Return ``grads`` with the factored inverse Hessian applied per module.
 
@@ -411,11 +420,14 @@ class FactoredPreconditioner:
         ``[n, O, I]``, rotated into the eigenbasis (``Q_G^T G Q_A``), scaled, and
         rotated back unless ``rotate_back`` is False, which leaves inner products
         between results unchanged. Modules absent from the Hessian pass through
-        unchanged.
+        unchanged. With full factors, gradients can also be the vectors they are
+        formed from.
         """
         out: dict[str, Tensor] = {}
         for name, flat in grads.items():
             if name not in self.eigen_a:
+                if isinstance(flat, OuterProductGradients):
+                    flat = flat.materialize().flatten(1)
                 out[name] = flat
                 continue
 
@@ -423,19 +435,25 @@ class FactoredPreconditioner:
             q_a = self.eigen_a[name].to(device)
             q_g = self.eigen_g[name].to(device)
             o, i = q_g.shape[1], q_a.shape[1]
-            g = flat.to(device, torch.float32).view(-1, o, i)
 
             # Forward rotation: G' = Q_G^T @ G @ Q_A
-            g = self.shard_computer._matmul(vector_nsa=g, matrix_cb=q_a)
-            g = self.shard_computer._matmul(
-                vector_nsa=g.transpose(-2, -1), matrix_cb=q_g
-            ).transpose(-2, -1)
+            if isinstance(flat, Tensor):
+                rows, dtype = flat.shape[0], flat.dtype
+                g = flat.to(device, torch.float32).view(-1, o, i)
+                g = self.shard_computer._matmul(vector_nsa=g, matrix_cb=q_a)
+                g = self.shard_computer._matmul(
+                    vector_nsa=g.transpose(-2, -1), matrix_cb=q_g
+                ).transpose(-2, -1)
+            else:
+                assert not self.shard_computer.dist
+                rows, dtype = flat.g.shape[0], flat.g.dtype
+                g = flat.to(torch.device(device), torch.float32).rotate(q_g, q_a)
             self.logger.debug("%s: rotated into eigenbasis (Q_G^T G Q_A)", name)
 
             self._scale(name, g)
             self.logger.debug("%s: scaled by inverse eigenvalues", name)
             if not rotate_back:
-                out[name] = g.reshape(flat.shape[0], -1).to(flat.dtype)
+                out[name] = g.reshape(rows, -1).to(dtype)
                 continue
 
             # Rotate back: Q_G @ G' @ Q_A^T
@@ -445,18 +463,8 @@ class FactoredPreconditioner:
             g = self.shard_computer._transpose_matmul(vector_nsa=g, matrix_cb=q_a)
             self.logger.debug("%s: rotated back (H^-1 G)", name)
 
-            out[name] = g.reshape(flat.shape[0], -1).to(flat.dtype)
+            out[name] = g.reshape(rows, -1).to(dtype)
         return out
-
-    def apply_rows(self, name: str, grads: OuterProductGradients) -> Tensor:
-        """Return module ``name``'s preconditioned gradients [N, O, I], left in the
-        eigenbasis as by ``apply(rotate_back=False)``, from the vectors they are
-        formed from. Needs the full factors."""
-        assert not self.shard_computer.dist
-        q_g, q_a = self.eigen_g[name], self.eigen_a[name]
-        rotated = grads.to(q_a.device, torch.float32).rotate(q_g, q_a)
-        self._scale(name, rotated)
-        return rotated.to(grads.g.dtype)
 
     def finish_rotation(
         self, name: str, grads: Tensor, g_rotated: bool, a_rotated: bool

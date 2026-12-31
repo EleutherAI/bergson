@@ -417,10 +417,8 @@ class HookCollectorBase(ContextDecorator, ABC):
 
         preconditioner = self.projection_preconditioner
         if preconditioner is not None and name in preconditioner.eigen_a:
-            if isinstance(P, OuterProductGradients):
-                P = preconditioner.apply_rows(name, P)
-            else:
-                P = preconditioner.apply({name: P.flatten(1)}, rotate_back=False)[name]
+            grads = P.flatten(1) if isinstance(P, Tensor) else P
+            P = preconditioner.apply({name: grads}, rotate_back=False)[name]
         self.add_global_projection(name, P)
         return True
 
