@@ -9,8 +9,10 @@ from .config.config import PreprocessConfig
 from .data import (
     compute_num_token_grads,
     create_index,
+    create_sign_index,
     create_token_index,
     get_span_rows,
+    pack_signs,
 )
 from .hessians.preconditioner import Preconditioner, load_preconditioner
 from .process_grads import normalize_flat_grad
@@ -62,6 +64,9 @@ class Builder:
     path : Path | None
         When given, write to a memory-mapped file on disk.
         When ``None``, store in a plain numpy array.
+    store_signs : bool
+        Write each entry's sign and a scale per example, see
+        :func:`~bergson.data.pack_signs`.
     """
 
     grad_buffer: np.ndarray
@@ -76,6 +81,7 @@ class Builder:
         attribute_tokens: bool = False,
         span_column: str | None = None,
         path: Path | None = None,
+        store_signs: bool = False,
     ):
         self.grad_sizes = grad_sizes
         self.num_items = len(data)
@@ -107,7 +113,21 @@ class Builder:
             self.in_memory_grad_buffer = None
 
         # ── Gradient buffer (disk or memory, sequence, span or token) ────
-        if attribute_tokens or span_column is not None:
+        if store_signs:
+            if (
+                path is None
+                or attribute_tokens
+                or span_column is not None
+                or preprocess_cfg.aggregation != "none"
+            ):
+                raise ValueError(
+                    "store_signs needs an on-disk index with one row per example."
+                )
+            self.num_token_grads = None
+            self.offsets = None
+            self.grad_buffer = create_sign_index(path, num_grads, grad_sizes)
+            self._scatter_flat = self._scatter_signs
+        elif attribute_tokens or span_column is not None:
             spans = None
             if span_column is None:
                 self.num_token_grads = compute_num_token_grads(data)
@@ -186,6 +206,9 @@ class Builder:
         grads: torch.Tensor,
     ) -> None:
         self.grad_buffer[indices] = tensor_to_numpy(grads.cpu())
+
+    def _scatter_signs(self, indices: list[int], grads: torch.Tensor) -> None:
+        self.grad_buffer[indices] = pack_signs(grads)
 
     def _scatter_flat_tokens(
         self,

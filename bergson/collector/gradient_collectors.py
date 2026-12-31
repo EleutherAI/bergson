@@ -102,6 +102,9 @@ class GradientCollector(HookCollectorBase):
             )
             builder_cfg = replace(builder_cfg, hessian_path=None)
 
+        if self.cfg.store_signs and self.processor.projection_target != "global":
+            raise ValueError("store_signs needs projection_target='global'.")
+
         if self.save_index:
             grad_sizes = {name: math.prod(s) for name, s in self.shapes().items()}
             self.builder = Builder(
@@ -112,6 +115,7 @@ class GradientCollector(HookCollectorBase):
                 attribute_tokens=self.cfg.attribute_tokens,
                 span_column=self.span_column,
                 path=self.cfg.partial_run_path,
+                store_signs=self.cfg.store_signs,
             )
         else:
             self.builder = None

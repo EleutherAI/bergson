@@ -9,7 +9,7 @@ from torch import Tensor, nn
 
 from bergson.collector.gradient_collectors import TraceCollector
 from bergson.config import InversionConfig
-from bergson.data import column_offsets, load_gradients
+from bergson.data import SignGradients, column_offsets, load_gradients
 from bergson.gradients import GradientProcessor
 from bergson.hessians.preconditioner import (
     DensePreconditioner,
@@ -67,6 +67,7 @@ class Attributor:
         self.inversion_cfg = inversion_cfg or InversionConfig()
 
         self.faiss_index = None
+        self.sign_index = None
         index_path = Path(index_path)
 
         # Load the gradient processor
@@ -90,6 +91,18 @@ class Attributor:
                 ev_correction=ev_correction,
                 device=device,
             )
+
+        info = json.loads((index_path / "info.json").read_text())
+        if info.get("signs"):
+            if faiss_cfg or unit_norm:
+                raise NotImplementedError(
+                    "An index built with store_signs supports neither faiss nor "
+                    "unit_norm; normalize its gradients when building it."
+                )
+            self.sign_index = SignGradients(index_path, device)
+            self.N = len(self.sign_index)
+            self.ordered_modules = list(info["grad_sizes"])
+            return
 
         # Load the gradients into a FAISS index
         if faiss_cfg:
@@ -150,8 +163,7 @@ class Attributor:
             return
 
         mmap = load_gradients(index_path)
-        with (index_path / "info.json").open("r") as f:
-            grad_sizes = json.load(f)["grad_sizes"]
+        grad_sizes = info["grad_sizes"]
         # Copy gradients into device memory
         self.grads = {
             name: numpy_to_tensor(mmap[:, lo:hi]).to(device=device, dtype=dtype)
@@ -255,9 +267,12 @@ class Attributor:
 
         k = min(k or self.N, self.N)
 
-        scores = torch.stack(
-            [q[name] @ self.grads[name].mT for name in modules], dim=-1
-        ).sum(-1)
+        if self.sign_index is not None:
+            scores = self.sign_index.scores(q["gradients"])
+        else:
+            scores = torch.stack(
+                [q[name] @ self.grads[name].mT for name in modules], dim=-1
+            ).sum(-1)
 
         return torch.topk(scores, k, largest=not reverse)  # type: ignore
 

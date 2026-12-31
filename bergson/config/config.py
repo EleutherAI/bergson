@@ -651,6 +651,12 @@ class IndexConfig(AttributionConfig, Serializable):
     """Seed of the random projection. ``trak`` gives each ensemble member its own
     seed."""
 
+    store_signs: bool = False
+    """Store the sign of each projected entry, at one bit each, and one fp32 scale
+    per example. For the same index size this allows a ``projection_dim`` 32 times
+    larger than fp32 does. Needs ``projection_target: global``; search the index
+    with full-precision queries through ``Attributor``."""
+
     token_batch_size: int = 2048
     """Batch size in tokens: a batch's longest document times its number of
     documents."""

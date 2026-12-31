@@ -40,7 +40,7 @@ The projected scores are unbiased, with an error of about :math:`\sqrt{E(z,z) E(
 
 EKFAC (``ev_correction``) supports only ``precondition_index``.
 
-To build a reusable on-disk store instead of scoring on the fly, fit the factors with ``bergson hessian`` and pass ``--hessian_path`` (and ``--ev_correction`` for EKFAC) to ``bergson build`` with ``--projection_dim``, ``--projection_target global``, and ``--projection_type hadamard``. See ``examples/gpt2_wikitext_leaderboard/ekfac_psift.yaml`` and ``examples/gpt2_wikitext_leaderboard/kfac_psift.yaml``.
+To build a reusable on-disk store instead of scoring on the fly, fit the factors with ``bergson hessian`` and pass ``--hessian_path`` (and ``--ev_correction`` for EKFAC) to ``bergson build`` with ``--projection_dim``, ``--projection_target global``, and ``--projection_type hadamard``. Add ``--store_signs`` to store one bit per projected entry, which fits a 32 times larger ``--projection_dim`` in the same space; search that index with ``Attributor``, as in ``examples/gpt2_wikitext_leaderboard/ekfac_psift_signs.yaml``. See ``examples/gpt2_wikitext_leaderboard/ekfac_psift.yaml`` and ``examples/gpt2_wikitext_leaderboard/kfac_psift.yaml``.
 
 TrackStar
 ---------

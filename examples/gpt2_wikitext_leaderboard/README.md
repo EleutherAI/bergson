@@ -30,6 +30,7 @@ Every method scores the same 50 test chunks (`test[0:50]`). We report the QLD an
 | TrackStar (no optimizer correction, projection 196608) | 0.045 | [0.036, 0.055] | 0.276 | [0.252, 0.299] | 0.280 | -0.017 | 0.487 | 42/50 |
 | TrackStar (Adam, projection 196608) | 0.043 | [0.034, 0.052] | 0.242 | [0.216, 0.267] | 0.249 | -0.072 | 0.392 | 36/50 |
 | [Qwen3-8B](https://huggingface.co/Qwen/Qwen3-8B) LLM judge | 0.042 | [0.031, 0.054] | 0.109 | [0.073, 0.143] | 0.082 | -0.100 | 0.470 | 11/50 |
+| EKFAC (P-SIFT, SRHT projection 33554432, 1 bit) | Not measured | — | 0.449 | [0.421, 0.473] | 0.447 | 0.072 | 0.649 | 48/50 |
 | KFAC (P-SIFT, SRHT projection 1048576) | Not measured | — | 0.362 | [0.333, 0.389] | — | — | — | 49/50 |
 | EKFAC (P-SIFT, SRHT projection 1048576) | Not measured | — | 0.353 | [0.323, 0.379] | — | — | — | 43/50 |
 | KFAC (P-SIFT, SRHT projection 131072) | 0.041 | [0.031, 0.052] | 0.195 | [0.167, 0.221] | 0.198 | -0.110 | 0.464 | 26/50 |
@@ -76,7 +77,7 @@ The sketch adds noise of standard deviation `sqrt(E(z,z) E(q,q) / k)` to each in
 | 262144 | 0.176 [0.130, 0.225] | 0.244 [0.211, 0.273] | 0.170 [0.124, 0.219] | 0.237 [0.206, 0.266] |
 | 1048576 | 0.633 [0.550, 0.714] | 0.362 [0.333, 0.389] | 0.578 [0.496, 0.660] | 0.353 [0.323, 0.379] |
 
-Unprojected KFAC and EKFAC have LDS 0.420 [0.391, 0.446] and 0.454 [0.426, 0.479]. The index stores one float32 vector per chunk: 2.4 GB at k = 131072 and 19 GB at k = 1048576. For the 1048576 rows, set `projection_dim: 1048576` in `kfac_psift.yaml` and `ekfac_psift.yaml`. Applying `H^-1` to the query only and storing the raw training gradients makes the noise scale with `||g_z|| ||H^-1 g_q||` instead: at k = 1048576 that detects 0.084 [0.058, 0.112] of the top 1% and reaches LDS 0.195 [0.168, 0.221].
+Unprojected KFAC and EKFAC have LDS 0.420 [0.391, 0.446] and 0.454 [0.426, 0.479]. The index stores one float32 vector per chunk: 2.4 GB at k = 131072 and 19 GB at k = 1048576. For the 1048576 rows, set `projection_dim: 1048576` in `kfac_psift.yaml` and `ekfac_psift.yaml`. The 1-bit row is `ekfac_psift_signs.yaml`, which stores only the signs of a 33554432-entry projection of each chunk, also 19 GB, and full-precision queries. Applying `H^-1` to the query only and storing the raw training gradients makes the noise scale with `||g_z|| ||H^-1 g_q||` instead: at k = 1048576 that detects 0.084 [0.058, 0.112] of the top 1% and reaches LDS 0.195 [0.168, 0.221].
 
 TrackStar randomly projects each of the 48 modules' gradients to p x p and is swept over `projection_dim` p = 16, 32 and 64, plain and Adam-normalized. The projection sizes in the table are the total entries per chunk, 48 p^2: 12288, 49152 and 196608.
 
@@ -106,6 +107,7 @@ bergson examples/gpt2_wikitext_leaderboard/shampoo_astra.yaml
 bergson examples/gpt2_wikitext_leaderboard/kfac.yaml
 bergson examples/gpt2_wikitext_leaderboard/kfac_psift.yaml
 bergson examples/gpt2_wikitext_leaderboard/ekfac_psift.yaml
+bergson examples/gpt2_wikitext_leaderboard/ekfac_psift_signs.yaml  # needs ekfac.yaml
 bergson examples/gpt2_wikitext_leaderboard/shampoo.yaml
 bergson examples/gpt2_wikitext_leaderboard/trackstar.yaml       # projection_dim 16/32/64
 bergson examples/gpt2_wikitext_leaderboard/trackstar_adam.yaml  # projection_dim 16/32/64

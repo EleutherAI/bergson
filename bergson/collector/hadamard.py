@@ -60,6 +60,8 @@ def _sketch(
         )
         orderings = [rng.permutation(size) for _ in range(-(-m // size))]
         entries = np.concatenate(orderings)[:m]
+        if size <= 1 << 31:
+            entries = entries.astype(np.int32)
         _sketches[key] = (
             signs,
             torch.from_numpy(entries).to(device),

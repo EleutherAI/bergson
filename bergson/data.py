@@ -492,6 +492,61 @@ def create_index(
     )
 
 
+def pack_signs(grads: torch.Tensor) -> np.ndarray:
+    """Rows of ``grads`` as ``uint8``: each entry's sign at one bit, then the fp32
+    scale that makes the scaled signs' product with the row its squared norm."""
+    grads = grads.float()
+    scale = grads.square().sum(1) / grads.abs().sum(1).clamp_min(1e-30)
+    signs = np.packbits((grads > 0).cpu().numpy(), axis=1)
+    return np.hstack([signs, scale.cpu().numpy()[:, None].view(np.uint8)])
+
+
+def create_sign_index(
+    root: Path, num_grads: int, grad_sizes: dict[str, int]
+) -> np.memmap:
+    """Create a memory-mapped file for ``num_grads`` rows from :func:`pack_signs`."""
+    row_bytes = -(-sum(grad_sizes.values()) // 8) + 4
+    rows = create_index(root, num_grads, {"signs": row_bytes}, np.uint8)
+    if not dist.is_initialized() or dist.get_rank() == 0:
+        info = json.loads((root / "info.json").read_text())
+        info |= {"grad_sizes": grad_sizes, "signs": True}
+        (root / "info.json").write_text(json.dumps(info, indent=2))
+    return rows
+
+
+class SignGradients:
+    """An index of signs on ``device``, for products with full-precision queries."""
+
+    def __init__(self, root_dir: Path | str, device: str | torch.device):
+        info = json.loads((Path(root_dir) / "info.json").read_text())
+        self.dim = sum(info["grad_sizes"].values())
+        rows = np.memmap(
+            Path(root_dir) / "gradients.bin", dtype=np.uint8, mode="c"
+        ).reshape(info["num_grads"], -1)
+        self.bits = torch.from_numpy(rows[:, :-4]).to(device)
+        self.scale = torch.from_numpy(rows[:, -4:].copy().view(np.float32)).to(device)
+
+    def __len__(self) -> int:
+        return len(self.bits)
+
+    def scores(self, queries: torch.Tensor, chunk_numel: int = 1 << 28) -> torch.Tensor:
+        """The ``[queries, rows]`` products, over ``chunk_numel`` entries at once."""
+        # Each byte's eight signs
+        table = torch.from_numpy(
+            np.unpackbits(np.arange(256, dtype=np.uint8)[:, None], axis=1)
+        ).to(queries)
+        table = table * 2 - 1
+        out = queries.new_zeros(len(queries), len(self))
+        step = max(1, chunk_numel // (8 * len(self)))
+        # Splitting columns reads each query once, where splitting rows would read
+        # every query again for each chunk
+        for i in range(0, self.bits.shape[1], step):
+            q = queries[:, 8 * i : 8 * (i + step)]
+            signs = table[self.bits[:, i : i + step].int()].flatten(1)
+            out += q @ signs[:, : q.shape[1]].mT
+        return out * self.scale.to(out)[:, 0]
+
+
 def load_data_string(
     data_str: str,
     split: str = "train",
@@ -573,6 +628,11 @@ def load_gradients(root_dir: Path | str) -> np.memmap:
     with (root_dir / "info.json").open("r") as f:
         info = json.load(f)
 
+    if info.get("signs"):
+        raise ValueError(
+            f"{root_dir} was built with store_signs, so it holds no gradients; "
+            "search it with Attributor."
+        )
     if "base_dtype" in info:
         dtype = np.dtype(info["base_dtype"])
     else:
