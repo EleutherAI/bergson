@@ -1,6 +1,24 @@
 # CHANGELOG
 
 
+## v2.18.1 (2026-12-31)
+
+### Performance Improvements
+
+- Eigendecompose both sides' covariances before ranks exchange eigenvectors
+  ([#676](https://github.com/EleutherAI/bergson/pull/676),
+  [`26518d6`](https://github.com/EleutherAI/bergson/commit/26518d661024b8d71f80e32433207ef4bb28e2d2))
+
+- Precondition P-SIFT indexes up to 3x faster on MoE experts
+  ([#681](https://github.com/EleutherAI/bergson/pull/681),
+  [`18e7eca`](https://github.com/EleutherAI/bergson/commit/18e7eca90b50a2d57ff8706155b19dd0a0c8550e))
+
+### Testing
+
+- Make the suite faster on GPUs ([#675](https://github.com/EleutherAI/bergson/pull/675),
+  [`271c79b`](https://github.com/EleutherAI/bergson/commit/271c79b03243126e3f3141eb200f3b909e2f1943))
+
+
 ## v2.18.0 (2026-12-30)
 
 ### Features
