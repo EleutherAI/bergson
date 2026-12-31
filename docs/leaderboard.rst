@@ -42,6 +42,9 @@ Indicative performance of data attribution methods in the finetuning regime.
    * - SOURCE (Adam)
      - 0.473 [0.446, 0.498]
      - 0.071 [0.060, 0.084]
+   * - EKFAC (normalized)
+     - 0.456 [0.428, 0.481]
+     - Not measured
    * - EKFAC
      - 0.454 [0.426, 0.479]
      - 0.070 [0.058, 0.082]
@@ -201,7 +204,7 @@ MAGIC
    MAGIC backpropagates through the training process once per query - it doesn't support query batching. It works well in FP32 or TF32 but may significantly degrade when used to attribute BF16 training runs, or training runs with low batch sizes.
 
 EKFAC
-   A classic influence function in the form ``g_t H^{-1} g_q`` using the EKFAC Hessian approximation for H. The H can be swapped out for other matrices including KFAC, Shampoo, and MAC.
+   A classic influence function in the form ``g_t H^{-1} g_q`` using the EKFAC Hessian approximation for H. The H can be swapped out for other matrices including KFAC, Shampoo, and MAC. The normalized row divides each influence by the square root of the two examples' self-influences (``unit_normalize: true``), which stops training examples with large gradients from ranking highly for every query.
 
 Unrolled Gauss-Newton
    ``bergson gnh-unroll`` backpropagates through the AdamW training run on the weights of the linear layers, with each step's loss Hessian replaced by its Gauss-Newton matrix. Unlike MAGIC it supports query batching.

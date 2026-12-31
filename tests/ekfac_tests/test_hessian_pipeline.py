@@ -1,10 +1,12 @@
 import os
 import shutil
 
+import numpy as np
 import pytest
 import torch
 
 from bergson.config import (
+    AstraConfig,
     DataConfig,
     DistributedConfig,
     HessianConfig,
@@ -14,19 +16,54 @@ from bergson.config import (
     QuerySetConfig,
     ScoreConfig,
 )
+from bergson.data import load_scores
 from bergson.hessians.pipeline import hessian_pipeline
 
 
-def test_hessian_pipeline_rejects_unit_normalize(tmp_path):
-    """Cosine similarity (unit_normalize) is not supported with the
-    Kronecker-factored Hessians hessian_pipeline fits and applies."""
+def test_unit_normalize_divides_by_self_influences(tmp_path):
+    """With the training documents as the queries, the self-influences are the
+    diagonal of the unnormalized scores."""
+    data: dict = dict(dataset="NeelNanda/pile-10k", split="train[:6]", truncation=True)
+    scores = {}
+    for normalize in (False, True):
+        hessian_pipeline(
+            IndexConfig(
+                run_path=str(tmp_path / str(normalize)),
+                model="EleutherAI/tiny-GPTNeoXForCausalLM",
+                data=DataConfig(**data),
+                token_batch_size=512,
+                precision="fp32",
+                filter_modules="embed_out",
+                distributed=DistributedConfig(nproc_per_node=1),
+            ),
+            HessianConfig(method="kfac", ev_correction=True, use_dataset_labels=True),
+            ScoreConfig(batch_size=64),
+            PreprocessConfig(unit_normalize=normalize),
+            HessianPipelineConfig(query=QuerySetConfig(**data, aggregation="none")),
+        )
+        scores[normalize] = load_scores(tmp_path / str(normalize) / "scores")[:]
+
+    self_influence = np.diag(scores[False])
+    expected = scores[False] / np.sqrt(np.outer(self_influence, self_influence))
+    np.testing.assert_allclose(scores[True], expected, rtol=1e-3, atol=1e-4)
+
+
+@pytest.mark.parametrize(
+    "index, pipeline",
+    [
+        (dict(projection_dim=16), HessianPipelineConfig()),
+        (dict(), HessianPipelineConfig(astra=AstraConfig(num_steps=1))),
+    ],
+    ids=["projection", "astra"],
+)
+def test_unit_normalize_is_rejected(tmp_path, index, pipeline):
     with pytest.raises(ValueError, match="unit_normalize"):
         hessian_pipeline(
-            IndexConfig(run_path=str(tmp_path / "run")),
+            IndexConfig(run_path=str(tmp_path / "run"), **index),
             HessianConfig(method="kfac"),
             ScoreConfig(),
             PreprocessConfig(unit_normalize=True),
-            HessianPipelineConfig(),
+            pipeline,
         )
 
 

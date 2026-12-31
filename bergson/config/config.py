@@ -834,7 +834,9 @@ class PreprocessConfig(Serializable):
     """Config for gradient preprocessing, shared across build, reduce, and score."""
 
     unit_normalize: bool = False
-    """Whether to unit normalize the gradients."""
+    """Whether to unit normalize the gradients. With a Hessian, scores are
+    influences divided by ``sqrt(E(z, z) E(q, q))``, the self-influences of the
+    training example and the query."""
 
     hessian_path: str | None = None
     """Path to a precomputed gradient processor. Set to apply Hessian approx."""
