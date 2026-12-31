@@ -105,9 +105,9 @@ def hessian_pipeline(
     # ── Step 1: Build query gradient(s) ───────────────────────────────────
     query_set_cfg = hessian_pipeline_cfg.query
     aggregation = query_set_cfg.aggregation
-    limit = hessian_pipeline_cfg.max_fit_documents
-    if limit < 0:
-        raise ValueError("max_fit_documents must be nonnegative")
+    limit = hessian_pipeline_cfg.stats_sample_size
+    if limit is not None and limit < 0:
+        raise ValueError("stats_sample_size must be nonnegative")
     save_factors = hessian_pipeline_cfg.save_low_rank_queries
     print(f"Step 1/4: Preparing query gradient(s) (aggregation={aggregation})...")
     if save_factors:
@@ -175,7 +175,7 @@ def hessian_pipeline(
             _validate(hessian_index_cfg)
 
             approximate_hessians(
-                hessian_index_cfg, hessian_cfg, max_fit_documents=limit
+                hessian_index_cfg, hessian_cfg, stats_sample_size=limit
             )
 
     # ── Step 3: Apply inverse Hessian to query gradients ──────────

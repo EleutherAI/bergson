@@ -129,7 +129,7 @@ def approximate_hessians(
     hessian_cfg: HessianConfig,
     *,
     do_eigendecomposition: bool = True,
-    max_fit_documents: int = 0,
+    stats_sample_size: int | None = None,
 ) -> str:
     """
     Approximate Hessian matrices using KFAC or EKFAC.
@@ -150,7 +150,7 @@ def approximate_hessians(
     do_eigendecomposition : bool
         If True (default), compute the eigendecomposition of the covariance
         matrices. Not needed when doing approximate unrolling
-    max_fit_documents : int
+    stats_sample_size : int | None
         If positive, limit both fit passes to the same shuffled subset.
 
     Returns
@@ -183,11 +183,11 @@ def approximate_hessians(
     index_cfg.partial_run_path.mkdir(parents=True, exist_ok=True)
 
     ds, _ = setup_data_pipeline(index_cfg)
-    if 0 < max_fit_documents < len(ds):
+    if stats_sample_size is not None and 0 < stats_sample_size < len(ds):
         # Sample before allocating batches, so the fit is independent of the
         # world size, token budget and length sorting. Scoring uses the full ds.
-        print(f"Fitting on {max_fit_documents} of {len(ds)} documents (seed 0)")
-        ds = ds.shuffle(seed=0, keep_in_memory=True).select(range(max_fit_documents))
+        print(f"Fitting on {stats_sample_size} of {len(ds)} documents (seed 0)")
+        ds = ds.shuffle(seed=0, keep_in_memory=True).select(range(stats_sample_size))
 
     launch_distributed_run(
         "hessian",

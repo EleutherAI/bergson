@@ -165,7 +165,7 @@ def test_hessian_pipeline_passes_projection_config_to_apply(tmp_path, monkeypatc
     assert ekfac_cfg.projection_seed == 3
 
 
-@pytest.mark.parametrize("limit", [0, 2, 10])
+@pytest.mark.parametrize("limit", [None, 0, 2, 10])
 def test_fit_document_limit(tmp_path, monkeypatch, limit):
     """Select before sharding and leave the scored rows in the original order."""
     docs = Dataset.from_dict({"length": [3, 8, 4, 7, 6]})
@@ -179,7 +179,7 @@ def test_fit_document_limit(tmp_path, monkeypatch, limit):
     fit.approximate_hessians(
         IndexConfig(run_path=str(tmp_path / "hessian")),
         HessianConfig(method="kfac", ev_correction=True),
-        max_fit_documents=limit,
+        stats_sample_size=limit,
     )
     expected = docs.shuffle(seed=0)["length"][:2] if limit == 2 else docs["length"][:]
     assert seen == [expected]
@@ -212,7 +212,7 @@ def test_low_rank_pipeline(tmp_path, monkeypatch, dataset):
             ScoreConfig(query_rank=2, query_full_svd=True, query_batch_size=2),
             PreprocessConfig(),
             HessianPipelineConfig(
-                max_fit_documents=1, save_low_rank_queries=compressed
+                stats_sample_size=1, save_low_rank_queries=compressed
             ),
         )
         scores = load_scores(path / "scores")

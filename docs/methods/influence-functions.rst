@@ -169,12 +169,12 @@ This example fits EKFAC on 30,000 training documents and scores every training d
          hessian_cfg: {method: kfac, ev_correction: true, use_dataset_labels: true}
          hessian_pipeline_cfg:
            query: {dataset: queries, aggregation: none}
-           max_fit_documents: 30000
+           stats_sample_size: 30000
            save_low_rank_queries: true
          preprocess_cfg: {}
          score_cfg: {query_rank: 32, precision: bf16}
 
-For ``influence``, ``max_fit_documents`` defaults to 100,000. If the dataset exceeds the limit, both fit passes use the first N documents after the same seed-0 shuffle, before allocating batches to workers. Scoring preserves the full dataset and its order. Pass ``--max_fit_documents 0`` for an uncapped fit.
+For ``influence``, ``stats_sample_size`` defaults to 100,000. If the dataset exceeds the limit, both fit passes use the first N documents after the same seed-0 shuffle, before allocating batches to workers. Scoring preserves the full dataset and its order. Use ``stats_sample_size: null`` in YAML or ``--stats_sample_size 0`` on the command line for an uncapped fit.
 
 Use individual queries from a dataset with no projection, contrast, ASTRA or factored Tikhonov damping. The saved ``kfac_query`` directory can be reused as ``score_cfg.query_path`` without loading the Hessian or repeating the SVD. Rebuild the query factors when changing the fit, damping or rank. Use ``score_cfg.query_batch_size`` to limit how many queries each scoring pass loads onto each GPU.
 

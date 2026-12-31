@@ -1240,9 +1240,9 @@ class HessianPipelineConfig:
     projected, and score by their dot product (P-SIFT). Needs
     ``projection_target: global``."""
 
-    max_fit_documents: int = 100_000
+    stats_sample_size: int | None = 100_000
     """Fit on at most this many training documents after a seed-0 shuffle,
-    keeping all documents for scoring. Set to 0 to fit on the full dataset."""
+    keeping all documents for scoring. Set to None or 0 for the full dataset."""
 
     save_low_rank_queries: bool = False
     """Fit first and save only solved query factors at score_cfg.query_rank.
