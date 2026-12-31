@@ -5,6 +5,8 @@ import torch
 from datasets import Dataset
 from transformers import AutoConfig, AutoModelForCausalLM, TrainingArguments
 
+from .warm_workers import use_warm_workers
+
 
 def pytest_configure(config) -> None:
     """Spread pytest-xdist workers across GPUs.
@@ -17,6 +19,8 @@ def pytest_configure(config) -> None:
     per worker. This must happen before the worker initializes CUDA, which
     is why it lives in pytest_configure rather than a fixture.
     """
+    use_warm_workers()
+
     worker = os.environ.get("PYTEST_XDIST_WORKER", "")
     if not worker.startswith("gw"):
         # Torch's intra-op pool defaults to every core, and on a many-core
@@ -55,7 +59,7 @@ def pytest_configure(config) -> None:
 
 # Longest-running tests (and xdist groups), by measured duration. Under
 # pytest-xdist, tests are dispatched in collection order, so these must go
-# first: alphabetical order starts the ~3-minute distributed_magic group
+# first: alphabetical order starts the several-minute multi_gpu group
 # mid-run, turning it into an idle-worker tail that erases most of the
 # speedup from parallelism. No effect on a serial run beyond ordering.
 FRONT_LOADED = [

@@ -1,6 +1,5 @@
 import json
 import math
-import subprocess
 from pathlib import Path
 
 import numpy as np
@@ -53,7 +52,7 @@ from bergson.utils.utils import (
     tensor_to_numpy,
 )
 
-from .cli_command import bergson_cmd, bergson_env
+from .warm_workers import run_bergson
 
 
 def _h_inv(path, device, power):
@@ -65,14 +64,15 @@ def _h_inv(path, device, power):
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA not available")
 def test_large_gradients_query(tmp_path: Path, dataset):
-    if torch.cuda.get_device_properties(0).total_memory < 20 * 2**30:
-        pytest.skip("Unprojected pythia-1.4b gradients need about 17 GB of GPU memory")
+    if torch.cuda.get_device_properties(0).total_memory < 11 * 2**30:
+        pytest.skip("Unprojected pythia-1.4b gradients need about 9 GB of GPU memory")
 
     # Create index for uncompressed gradients from a large model.
     config = AutoConfig.from_pretrained(
         "EleutherAI/pythia-1.4b", trust_remote_code=True
     )
-    model = AutoModelForCausalLM.from_config(config, torch_dtype=torch.float32)
+    with torch.device("meta"):  # Only the gradient shapes are needed
+        model = AutoModelForCausalLM.from_config(config, torch_dtype=torch.float32)
 
     collector = GradientCollector(
         model.base_model, data=dataset, cfg=IndexConfig(run_path=str(tmp_path))
@@ -84,33 +84,33 @@ def test_large_gradients_query(tmp_path: Path, dataset):
         tmp_path / "query_ds",
         num_grads=len(dataset),
         grad_sizes=grad_sizes,
-        dtype=np.float32,
+        dtype=np.float16,
     )
 
-    result = subprocess.run(
-        bergson_cmd(
-            "score",
-            "test_score_e2e",
-            "--projection_dim",
-            "0",
-            "--query_path",
-            str(tmp_path / "query_ds"),
-            "--model",
-            "EleutherAI/pythia-1.4b",
-            "--dataset",
-            "NeelNanda/pile-10k",
-            "--split",
-            "train[:8]",
-            "--truncation",
-            "--token_batch_size",
-            "256",
-            "--nproc_per_node",
-            "1",
-        ),
+    result = run_bergson(
+        "score",
+        "test_score_e2e",
+        "--projection_dim",
+        "0",
+        "--query_path",
+        str(tmp_path / "query_ds"),
+        "--model",
+        "EleutherAI/pythia-1.4b",
+        "--dataset",
+        "NeelNanda/pile-10k",
+        "--split",
+        "train[:8]",
+        "--truncation",
+        "--token_batch_size",
+        "256",
+        "--nproc_per_node",
+        "1",
+        # Half precision halves the memory, not the number of gradient elements
+        "--index_cfg.precision",
+        "fp16",
+        "--score_cfg.precision",
+        "fp16",
         cwd=tmp_path,
-        env=bergson_env(),
-        capture_output=True,
-        text=True,
     )
 
     assert result.returncode == 0

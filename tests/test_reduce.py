@@ -1,4 +1,3 @@
-import subprocess
 from pathlib import Path
 
 import pytest
@@ -15,33 +14,30 @@ from bergson import (
 from bergson.data import load_gradient_dataset
 from bergson.hessians.autocorrelation import AutocorrelationCollector
 
-from .cli_command import bergson_cmd, bergson_env
+from .multi_gpu import requires_gpus
+from .warm_workers import run_bergson
 
 
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA not available")
+@requires_gpus(1)
 def test_reduce_cli(tmp_path: Path):
-    result = subprocess.run(
-        bergson_cmd(
-            "reduce",
-            "test_reduce_e2e",
-            "--model",
-            "EleutherAI/pythia-14m",
-            "--dataset",
-            "NeelNanda/pile-10k",
-            "--split",
-            "train[:100]",
-            "--truncation",
-            "--aggregation",
-            "mean",
-            "--unit_normalize",
-            "--token_batch_size",
-            "1024",
-        ),
+    result = run_bergson(
+        "reduce",
+        "test_reduce_e2e",
+        "--model",
+        "EleutherAI/pythia-14m",
+        "--dataset",
+        "NeelNanda/pile-10k",
+        "--split",
+        "train[:100]",
+        "--truncation",
+        "--aggregation",
+        "mean",
+        "--unit_normalize",
+        "--token_batch_size",
+        "1024",
+        "--nproc_per_node",
+        str(min(2, torch.cuda.device_count())),
         cwd=tmp_path,
-        env=bergson_env(),
-        capture_output=True,
-        # Get strings instead of bytes
-        text=True,
     )
 
     assert (
