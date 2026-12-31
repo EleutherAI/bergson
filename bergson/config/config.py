@@ -903,6 +903,17 @@ class ScoreConfig(Serializable):
     """Precision (dtype) to convert the query and index gradients to before
     computing the scores. If "auto", the model's gradient dtype is used."""
 
+    query_rank: int | None = None
+    """Set for an influence function using a factored Hessian such as
+    EKFAC, to truncate each module's preconditioned query gradient to
+    the specified rank. This reduces the number of elements in each
+    module's query from ``out * in`` to ``(out + in) * query_rank``.
+    Ignored with SOURCE and ASTRA."""
+
+    query_full_svd: bool = False
+    """Truncate query gradients with a full SVD (``torch.linalg.svd``)
+    instead of the randomized ``torch.svd_lowrank``."""
+
     modules: list[str] = field(default_factory=list)
     """Modules to use for the query. If empty, all modules will be used."""
 

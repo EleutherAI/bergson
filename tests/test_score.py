@@ -28,7 +28,8 @@ from bergson.data import (
     create_token_index,
     load_scores,
 )
-from bergson.gradients import GradientProcessor
+from bergson.gradients import GradientProcessor, OuterProductGradients
+from bergson.hessians.apply_hessian import EkfacApplicator, EkfacConfig
 from bergson.hessians.preconditioner import (
     DensePreconditioner,
     FactoredPreconditioner,
@@ -931,3 +932,74 @@ def test_in_memory_collector_streams_to_scorer(tmp_path: Path, model, dataset):
     assert set(streamed) == set(queries)
 
     torch.testing.assert_close(writer.scores, make_scorer(writer).score(gradients))
+
+
+@pytest.mark.parametrize("kind", ["dense", "example", "bias", "experts"])
+def test_low_rank_scores_match_full_queries(kind):
+    """Scoring with a query's factors equals scoring with their product."""
+    O, W = 6, 5
+    names = ["a", "b"]
+    factors = {m: (torch.randn(3, O, 2), torch.randn(3, 2, W)) for m in names}
+    full = {m: (left @ right).flatten(1) for m, (left, right) in factors.items()}
+
+    g, a = torch.randn(7, O), torch.randn(7, W)
+    if kind == "example":
+        g, a = torch.randn(7, 9, O), torch.randn(7, 9, W)
+    grads = OuterProductGradients(g=g, a=a)
+    if kind == "bias":
+        a[:, -1] = 0
+        grads.bias, grads.bias_col = torch.randn(7, O), torch.eye(W)[-1]
+
+    def score(**kwargs):
+        writer = InMemorySequenceScoreWriter(7, 3)
+        scorer = Scorer(
+            full,
+            names,
+            writer,
+            torch.device("cpu"),
+            torch.float32,
+            **kwargs,
+        )
+        dense = grads.materialize().flatten(1)
+        if kind == "experts":
+            scorer.accumulate_modules(names, torch.stack([dense, 2 * dense]))
+        else:
+            for name in names:
+                scorer.accumulate(name, dense if kind == "dense" else grads)
+        scorer(list(range(7)), {})
+        return writer.scores
+
+    torch.testing.assert_close(
+        score(query_low_rank=factors), score(), rtol=1e-4, atol=1e-4
+    )
+
+
+def test_ekfac_queries_are_cut_to_query_rank(tmp_path, dataset):
+    """Including queries that were preconditioned in an earlier step."""
+    modules = {"wide": (12, 10), "narrow": (3, 10)}
+    hessian = tmp_path / "hessian"
+    _write_factored_hessian(hessian, modules)
+    grads = {name: torch.randn(2, o * i) for name, (o, i) in modules.items()}
+    query = _write_query_index(tmp_path / "query", grads, PreprocessConfig(), 2)
+    applied = tmp_path / "applied"
+    cfg = EkfacConfig(str(hessian), str(query), str(applied), ev_correction=False)
+    EkfacApplicator(cfg, inversion_cfg=InversionConfig()).compute_ivhp_sharded()
+
+    def scorer(rank: int | None):
+        return create_scorer(
+            tmp_path / f"scores_{rank}",
+            dataset,
+            ScoreConfig(query_path=str(applied), query_rank=rank, query_full_svd=True),
+            PreprocessConfig(),
+            torch.device("cpu"),
+            torch.float32,
+        )
+
+    full, cut = scorer(None), scorer(4)
+    assert full.query_low_rank.keys() == set()
+    assert cut.query_low_rank.keys() == {"wide"}
+    assert cut.query_grads_t.keys() == {"narrow"}
+    left, right = cut.query_low_rank["wide"]
+    U, S, Vh = torch.linalg.svd(full.query_grads_t["wide"].T.view(2, 12, 10))
+    best = (U[..., :4] * S[:, None, :4]) @ Vh[:, :4]
+    torch.testing.assert_close(left @ right, best, rtol=1e-4, atol=1e-4)

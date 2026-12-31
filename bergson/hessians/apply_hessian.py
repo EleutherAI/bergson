@@ -299,6 +299,12 @@ class EkfacApplicator:
             # Record how the output was projected, so scoring can check it
             # matches the index.
             self._processor().save(Path(self.cfg.run_path))
+            if self.apply_fn is None and not self.global_projection and p == 0:
+                # Scoring cuts gradients of these shapes to a lower rank.
+                info_path = Path(self.cfg.run_path, "info.json")
+                info = json.loads(info_path.read_text())
+                info["module_shapes"] = {n: (o_dims[n], i_dims[n]) for n in names}
+                info_path.write_text(json.dumps(info, indent=2))
 
         self.logger.info(f"Saved IVHP gradients to {self.cfg.run_path}")
 
