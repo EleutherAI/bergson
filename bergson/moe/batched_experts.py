@@ -8,13 +8,15 @@ once instead.
 """
 
 from dataclasses import dataclass
-from typing import Any, Callable, Protocol
+from functools import cached_property
+from typing import Any, Callable, Iterator, Protocol
 
 import torch
 import torch.nn as nn
 from torch import Tensor
 from torch.autograd.function import once_differentiable
 from torch.func import functional_call
+from torch.torch_version import TorchVersion
 
 from bergson.utils.utils import start_gradient
 
@@ -48,6 +50,22 @@ def group_by_size(
                 continue
         groups.append(([i], size))
     return groups
+
+
+def can_group(weights: Tensor) -> bool:
+    """Whether ``torch._grouped_mm`` multiplies by ``weights``."""
+    if not hasattr(torch, "_grouped_mm") or weights.dtype not in (
+        torch.bfloat16,
+        torch.float16,
+        torch.float32,
+    ):
+        return False
+    # Before 2.9 it needs a newer GPU and has no CPU kernel
+    if torch.__version__ < TorchVersion("2.9"):
+        return False
+    return weights.is_cpu or (
+        weights.is_cuda and torch.cuda.get_device_capability(weights.device) >= (8, 0)
+    )
 
 
 @dataclass
@@ -90,13 +108,21 @@ class ExpertLayer:
         stacked = torch.stack([self.projections[which][e].weight for e in experts])
         return stacked if self.transposed else stacked.mT
 
-    def project(
-        self, which: str, experts: list[int], x: Tensor, weights: Tensor
-    ) -> Tensor:
-        """Each expert's projection of its rows of ``x`` [experts, width, in]."""
-        out = torch.bmm(x.to(weights.dtype), weights).to(x.dtype)
+    def fused_weights(self, which: str) -> Tensor | None:
+        """Every expert's weights [experts, in, out], if one parameter holds them
+        and ``torch._grouped_mm`` can multiply by it."""
+        projection = self.projections[which][0]
+        if not hasattr(projection, "fused_weight"):
+            return None
+        weights = projection.fused_weight
+        if not can_group(weights):
+            return None
+        return weights if self.transposed else weights.mT
+
+    def biases(self, which: str, experts: list[int]) -> Tensor | None:
+        """The projections' biases, [experts, out]."""
         biases = [self.projections[which][e].bias for e in experts]
-        return out if biases[0] is None else out + torch.stack(biases).unsqueeze(1)
+        return None if biases[0] is None else torch.stack(biases)
 
 
 def computes_down_activation_up(expert: nn.Module) -> bool:
@@ -183,8 +209,13 @@ class Routing:
     token: Tensor
     starts: Tensor
     """Each expert's first pair."""
-    sizes: list[int]
+    counts: Tensor
     """Each expert's number of pairs."""
+
+    @cached_property
+    def sizes(self) -> list[int]:
+        """``counts`` on the CPU, which waits for the GPU."""
+        return self.counts.tolist()
 
     def rows(self, experts: list[int]) -> tuple[Tensor, Tensor]:
         """Each expert's pairs, [experts, width] padded with zeros, and which
@@ -196,6 +227,96 @@ class Routing:
         real = column < sizes.unsqueeze(1)
         starts = self.starts[torch.tensor(experts, device=device)]
         return torch.where(real, starts.unsqueeze(1) + column, 0), real
+
+
+class PaddedExperts:
+    """Experts with similar numbers of rows, multiplied as [experts, width, D]
+    tensors padded with zeros."""
+
+    def __init__(self, layer: ExpertLayer, routing: Routing, experts: list[int]):
+        self.layer, self.experts = layer, experts
+        self.pair, real = routing.rows(experts)
+        self.padding = ~real.unsqueeze(-1)
+        self.weights: dict[str, Tensor] = {}
+
+    def zero_padding(self, x: Tensor) -> Tensor:
+        return x.masked_fill_(self.padding, 0)
+
+    def multiply(self, which: str, x: Tensor, transpose: bool = False) -> Tensor:
+        """Each expert's rows of ``x`` times its "up" or "down" weights."""
+        if which not in self.weights:
+            self.weights[which] = self.layer.weights(which, self.experts)
+        weights = self.weights[which]
+        out = torch.bmm(x.to(weights.dtype), weights.mT if transpose else weights)
+        return out.to(x.dtype)
+
+    def project(self, which: str, x: Tensor) -> Tensor:
+        out = self.multiply(which, x)
+        biases = self.layer.biases(which, self.experts)
+        return out if biases is None else out + biases.unsqueeze(1)
+
+
+class GroupedExperts:
+    """Consecutive experts whose weights are in one parameter, multiplied without
+    copying the weights or padding the rows, as [rows, D] tensors."""
+
+    def __init__(self, layer: ExpertLayer, routing: Routing, experts: range):
+        self.layer, self.routing, self.experts = layer, routing, experts
+        start, stop = 0, len(routing.token)
+        if len(experts) < len(routing.starts):
+            start = sum(routing.sizes[: experts.start])
+            stop = start + sum(routing.sizes[e] for e in experts)
+        self.pair = torch.arange(start, stop, device=routing.token.device)
+        ends = (routing.starts + routing.counts)[experts.start : experts.stop]
+        self.offsets = (ends - start).int()
+
+    def zero_padding(self, x: Tensor) -> Tensor:
+        return x
+
+    def multiply(self, which: str, x: Tensor, transpose: bool = False) -> Tensor:
+        """Each expert's rows of ``x`` times its "up" or "down" weights."""
+        weights = self.layer.fused_weights(which)
+        assert weights is not None
+        weights = weights[self.experts.start : self.experts.stop]
+        if transpose:
+            weights = weights.mT
+        if not len(x):
+            return x.new_zeros(0, weights.shape[2])
+        out = torch._grouped_mm(x.to(weights.dtype), weights, offs=self.offsets)
+        return out.to(x.dtype)
+
+    def project(self, which: str, x: Tensor) -> Tensor:
+        out = self.multiply(which, x)
+        biases = self.layer.biases(which, list(self.experts))
+        if biases is None:
+            return out
+        counts = self.routing.counts[self.experts.start : self.experts.stop]
+        return out + biases.repeat_interleave(counts, dim=0, output_size=len(out))
+
+
+def expert_batches(
+    layer: ExpertLayer, routing: Routing, sizes: list[int] | None = None
+) -> Iterator[PaddedExperts | GroupedExperts]:
+    """Split a layer's experts into batches of at most ``MAX_ELEMENTS`` elements per
+    tensor, or one expert. With ``sizes``, at least each expert's number of rows, they
+    are padded and grouped by those."""
+    fused = all(layer.fused_weights(which) is not None for which in ("up", "down"))
+    if sizes is not None or not fused:
+        for experts, _ in layer.group(sizes or routing.sizes):
+            yield PaddedExperts(layer, routing, experts)
+        return
+
+    num_experts, width = len(layer.projections["up"]), layer.largest_width()
+    if len(routing.token) * width <= MAX_ELEMENTS:
+        yield GroupedExperts(layer, routing, range(num_experts))
+        return
+    start, rows = 0, 0
+    for expert, size in enumerate(routing.sizes):
+        if rows and (rows + size) * width > MAX_ELEMENTS:
+            yield GroupedExperts(layer, routing, range(start, expert))
+            start, rows = expert, 0
+        rows += size
+    yield GroupedExperts(layer, routing, range(start, num_experts))
 
 
 class ExpertsFunction(torch.autograd.Function):
@@ -217,17 +338,14 @@ class ExpertsFunction(torch.autograd.Function):
         ctx.sums, ctx.routing, ctx.counts = sums, routing, counts
         layer = sums.layer
         out = hidden_states.new_zeros(hidden_states.shape[0], layer.features("down")[1])
-        for experts, _ in layer.group(routing.sizes):
-            pair, real = routing.rows(experts)
-            token = routing.token[pair]
-            h = layer.project(
-                "up", experts, hidden_states[token], layer.weights("up", experts)
+        for batch in expert_batches(layer, routing):
+            token = routing.token[batch.pair]
+            h = layer.activation(batch.project("up", hidden_states[token]))
+            h = batch.project("down", h)
+            h = batch.zero_padding(
+                (h * weights[batch.pair].unsqueeze(-1)).to(out.dtype)
             )
-            h = layer.activation(h)
-            h = layer.project("down", experts, h, layer.weights("down", experts))
-            h = (h * weights[pair].unsqueeze(-1)).to(out.dtype)
-            h.masked_fill_(~real.unsqueeze(-1), 0)
-            out.index_add_(0, token.flatten(), h.flatten(0, 1))
+            out.index_add_(0, token.flatten(), h.view(-1, h.shape[-1]))
         return out
 
     @staticmethod
@@ -239,23 +357,20 @@ class ExpertsFunction(torch.autograd.Function):
         grad_hidden = torch.zeros_like(hidden_states)
         grad_weights = torch.zeros_like(weights)
 
-        # Ranks that exchange rows take the same groups, even those they have no
-        # rows for.
-        for experts, _ in layer.group(ctx.counts.group_sizes()):
-            pair, real = routing.rows(experts)
-            token = routing.token[pair]
-            padding = ~real.unsqueeze(-1)
-            up, down = layer.weights("up", experts), layer.weights("down", experts)
-
-            x = hidden_states[token].masked_fill_(padding, 0)
-            h = layer.project("up", experts, x, up).requires_grad_()
+        # ``sums`` takes padded rows. Ranks that exchange rows take the same groups,
+        # even those they have no rows for.
+        sizes = ctx.counts.group_sizes() if sums.has_targets else None
+        for batch in expert_batches(layer, routing, sizes):
+            pair, token = batch.pair, routing.token[batch.pair]
+            x = batch.zero_padding(hidden_states[token])
+            h = batch.project("up", x).requires_grad_()
             with torch.enable_grad():
                 activated = layer.activation(h)
-            y = layer.project("down", experts, activated.detach(), down)
+            y = batch.project("down", activated.detach())
 
             # Gradient of (y * weight).to(grad.dtype)
             weight = weights[pair].unsqueeze(-1)
-            g = grad[token].masked_fill_(padding, 0)
+            g = batch.zero_padding(grad[token])
             g = g.to(torch.promote_types(y.dtype, weight.dtype))
             grad_weights.index_add_(
                 0, pair.flatten(), (g * y).sum(-1).flatten().to(weights.dtype)
@@ -263,14 +378,16 @@ class ExpertsFunction(torch.autograd.Function):
             g_down = (g * weight).to(y.dtype)
             del y, g
 
-            g_act = torch.bmm(g_down.to(down.dtype), down.mT).to(activated.dtype)
+            g_act = batch.multiply("down", g_down, transpose=True)
             (g_up,) = torch.autograd.grad(activated, h, g_act)
-            g_x = torch.bmm(g_up.to(up.dtype), up.mT).to(x.dtype)
-            grad_hidden.index_add_(0, token.flatten(), g_x.flatten(0, 1))
-            del up, down, g_act, g_x, h
+            g_x = batch.multiply("up", g_up, transpose=True)
+            grad_hidden.index_add_(0, token.flatten(), g_x.view(-1, g_x.shape[-1]))
+            del g_act, g_x, h
 
-            sums.add("up", experts, x, g_up, ctx.counts)
-            sums.add("down", experts, activated.detach(), g_down, ctx.counts)
+            if isinstance(batch, PaddedExperts) and sums.has_targets:
+                batch.weights.clear()
+                sums.add("up", batch.experts, x, g_up, ctx.counts)
+                sums.add("down", batch.experts, activated.detach(), g_down, ctx.counts)
         return grad_hidden, grad_weights, None, None, None
 
 
@@ -297,7 +414,7 @@ def run_experts(
         token, weights = token[order], weights[order]
     with torch.no_grad():
         sizes = torch.bincount(expert, minlength=len(sums.layer.projections["up"]))
-        routing = Routing(token, sizes.cumsum(0) - sizes, sizes.tolist())
+        routing = Routing(token, sizes.cumsum(0) - sizes, sizes)
     out = ExpertsFunction.apply(hidden_states, weights, sums, routing, counts)
     assert isinstance(out, Tensor)
     return out
