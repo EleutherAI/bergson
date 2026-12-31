@@ -81,6 +81,20 @@ def document_gradients(
         yield documents, torch.bmm(g_rows.mT, a[index])
 
 
+def rows_first(
+    counts: Tensor, out_dim: int, in_dim: int
+) -> tuple[list[bool], list[bool]]:
+    """Whether each name's activation rows, and its gradient rows, are cheaper to
+    rotate than the gradients formed from them. ``counts`` [names, documents].
+
+    Rotating R activation rows costs R I^2, and rotating D documents' [O, I]
+    gradients instead D O I^2. Likewise R O^2 or D I O^2 for the gradient rows."""
+    rows, num_nonzero = counts.sum(1).tolist(), counts.count_nonzero(1).tolist()
+    a_first = [r <= d * out_dim for r, d in zip(rows, num_nonzero)]
+    g_first = [r <= d * in_dim for r, d in zip(rows, num_nonzero)]
+    return a_first, g_first
+
+
 class RoutedCounts:
     """Every rank's number of rows to sum for each expert and document,
     [ranks, experts, documents]. Only this rank's if not ``gather``."""
@@ -349,11 +363,8 @@ class ExpertCorrections(CollectorExpertSums["LambdaCollector"]):
             return
         collector, device = self.collector, a.device
 
-        # Rotating R activation rows costs R I^2, and rotating D documents' [O, I]
-        # gradients instead D O I^2. Likewise R O^2 or D I O^2 for the gradient rows.
-        rows, num_nonzero = counts.sum(1).tolist(), counts.count_nonzero(1).tolist()
-        a_first = [r <= d * g.shape[2] for r, d in zip(rows, num_nonzero)]
-        g_first = [r <= d * a.shape[2] for r, d in zip(rows, num_nonzero)]
+        rows = counts.sum(1).tolist()
+        a_first, g_first = rows_first(counts, g.shape[2], a.shape[2])
 
         def rotate(
             x: Tensor, eigenvectors: dict[str, Tensor], first: list[bool]
@@ -429,6 +440,16 @@ class ExpertGradients(CollectorExpertSums["GradientCollector"]):
         if collector.per_module_projection_dim is not None:
             a, g = self.project(names, a, "right"), self.project(names, g, "left")
 
+        dtype, preconditioner = g.dtype, collector.projection_preconditioner
+        if preconditioner is not None and not preconditioner.eigen_a.keys() >= {*names}:
+            preconditioner = None  # Left to the collector
+        a_first, g_first = [], []
+        if preconditioner is not None:
+            a_first, g_first = rows_first(counts, g.shape[2], a.shape[2])
+            sizes = counts.sum(1).tolist()
+            a = self.rotate(names, a, sizes, preconditioner.eigen_a, a_first)
+            g = self.rotate(names, g, sizes, preconditioner.eigen_g, g_first)
+
         # Rows are ordered by document within each name.
         width, num_documents = a.shape[1], counts.shape[1]
         starts = counts.cumsum(1) - counts + torch.arange(len(names))[:, None] * width
@@ -442,7 +463,31 @@ class ExpertGradients(CollectorExpertSums["GradientCollector"]):
                 a, g, starts[part].flatten(), counts[part].flatten()
             ):
                 grads[torch.tensor(documents, device=grads.device)] = gradients
-            collector.collect_experts(names[part], grads.view(-1, *shape))
+            grads = grads.view(-1, *shape)
+            if preconditioner is None:
+                collector.collect_experts(names[part], grads)
+                continue
+            for j, grad in enumerate(grads, start=i):
+                grad = preconditioner.finish_rotation(
+                    names[j], grad, g_first[j], a_first[j]
+                )
+                collector.add_global_projection(names[j], grad.to(dtype))
+
+    def rotate(
+        self,
+        names: list[str],
+        x: Tensor,
+        sizes: list[int],
+        eigenvectors: dict[str, Tensor],
+        first: list[bool],
+    ) -> Tensor:
+        """The rows [names, width, D] in float32, times the eigenvectors of the names
+        marked in ``first``."""
+        x = x.to(torch.float32, copy=True)
+        for i, (name, size, rotated) in enumerate(zip(names, sizes, first)):
+            if rotated:
+                x[i, :size] = x[i, :size] @ eigenvectors[name]
+        return x
 
     def project(
         self, names: list[str], x: Tensor, role: Literal["left", "right"]
