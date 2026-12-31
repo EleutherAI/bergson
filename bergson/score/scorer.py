@@ -28,7 +28,10 @@ def low_rank_query(
     else:
         U, S, V = torch.svd_lowrank(mats, q=rank)
         Vh = V.mT
-    return (U * S.unsqueeze(-2)).contiguous(), Vh.contiguous()
+    # Keep each singular vector contiguous so scoring can flatten Q and rank
+    # together without copying the factors for every document.
+    left = (U.mT * S.unsqueeze(-1)).contiguous().mT
+    return left, Vh.contiguous()
 
 
 class Scorer:
@@ -249,8 +252,8 @@ def _low_rank_dot(
 
     Outer-product gradients ``g ⊗ a`` (without an Adam divisor) are contracted
     with the factors directly, ``sum_k (g . left_k)(right_k . a)`` per token,
-    which never forms an ``[out, in]`` matrix. Other gradients are dotted with
-    the rebuilt queries.
+    which never forms an ``[out, in]`` matrix. A single dense document gradient
+    can also be scored directly. Other gradients reuse the rebuilt queries.
     """
     if isinstance(g, OuterProductGradients) and g.divisor is None:
         # Contract a few rows at a time so the [rows, Q, r] products stay small.
@@ -268,6 +271,20 @@ def _low_rank_dot(
             col = torch.einsum("w,qrw->qr", g.bias_col.to(right.dtype), right)
             out = out + (torch.einsum("no,qor->nqr", g.bias, left) * col).sum(-1)
         return out
+    if isinstance(g, Tensor) and len(g) == 1:
+        # Expert gradients arrive as one dense matrix per document. Compute
+        # <G, LR> = <L.T @ G, R>, contracting the wider dimension first.
+        # The intermediate has Q * rank * min(out, in) entries.
+        grad = g.reshape(left.shape[1], right.shape[2])
+        if grad.shape[0] < grad.shape[1]:
+            grad, left, right = grad.T, right.mT, left.mT
+        vectors = left.mT.flatten(0, 1)
+        if grad.is_cuda and grad.dtype in (torch.float16, torch.bfloat16):
+            projected = torch.mm(vectors, grad, out_dtype=torch.float32)
+        else:
+            projected = vectors @ grad
+        return projected.view_as(right).mul_(right).sum((1, 2)).unsqueeze(0)
+
     full = torch.bmm(left, right).flatten(1)
     if isinstance(g, OuterProductGradients):
         return g.dot(full)

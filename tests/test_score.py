@@ -47,7 +47,7 @@ from bergson.score.score_writer import (
     MemmapSequenceScoreWriter,
     save_sequence_scores,
 )
-from bergson.score.scorer import Scorer
+from bergson.score.scorer import Scorer, low_rank_query
 from bergson.utils.utils import (
     get_gradient_dtype,
     tensor_to_numpy,
@@ -972,6 +972,41 @@ def test_low_rank_scores_match_full_queries(kind):
     torch.testing.assert_close(
         score(query_low_rank=factors), score(), rtol=1e-4, atol=1e-4
     )
+
+
+@pytest.mark.parametrize("shape", [(11, 7), (7, 11), (7, 7)])
+@pytest.mark.parametrize("unit_normalize", [True, False])
+def test_single_document_low_rank_experts(shape, unit_normalize, monkeypatch):
+    """Score both expert projections without reconstructing dense queries."""
+    o, i = shape
+    names = ["a", "b"]
+    grads = torch.randn(2, 1, o * i)
+    factors = {
+        m: low_rank_query(torch.randn(5, o * i), shape, 3, full_svd=True) for m in names
+    }
+    full = torch.stack([(l @ r).flatten(1) for l, r in factors.values()])
+    expected = (grads @ full.mT).sum(0)
+    if unit_normalize:
+        expected /= grads.norm()
+
+    writer = InMemorySequenceScoreWriter(1, 5)
+    scorer = Scorer(
+        {},
+        names,
+        writer,
+        torch.device("cpu"),
+        torch.float32,
+        query_low_rank=factors,
+        unit_normalize=unit_normalize,
+    )
+
+    def no_rebuild(*args, **kwargs):
+        pytest.fail("Rebuilt the dense query matrices")
+
+    monkeypatch.setattr(torch, "bmm", no_rebuild)
+    scorer.accumulate_modules(names, grads)
+    scorer([0], {})
+    torch.testing.assert_close(writer.scores, expected, rtol=1e-5, atol=1e-5)
 
 
 def test_ekfac_queries_are_cut_to_query_rank(tmp_path, dataset):
