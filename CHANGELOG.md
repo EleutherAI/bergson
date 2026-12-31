@@ -1,6 +1,23 @@
 # CHANGELOG
 
 
+## v2.19.1 (2026-12-31)
+
+### Documentation
+
+- Add gradient stores page ([#682](https://github.com/EleutherAI/bergson/pull/682),
+  [`c0e41c2`](https://github.com/EleutherAI/bergson/commit/c0e41c2c752fb71fcc5b63d263f0ed5c716fc1b3))
+
+- Document low-rank SVD query gradients ([#685](https://github.com/EleutherAI/bergson/pull/685),
+  [`e6c475a`](https://github.com/EleutherAI/bergson/commit/e6c475a14b6de8ab958ea5bb24748d57d2d5e9d6))
+
+### Performance Improvements
+
+- Multiply fused MoE experts with torch._grouped_mm
+  ([#671](https://github.com/EleutherAI/bergson/pull/671),
+  [`f982d4c`](https://github.com/EleutherAI/bergson/commit/f982d4c0244aa767f08850a8fe36583fd2141893))
+
+
 ## v2.19.0 (2026-12-31)
 
 ### Features
