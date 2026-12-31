@@ -216,7 +216,7 @@ SOURCE
    SOURCE uses a weighted combination of Hessian approximations fit on different segments of the training trajectory, so it may perform relatively better in longer or multi-phase training runs.
 
 ASTRA-SOURCE
-   ASTRA-SOURCE refines each segment's EKFAC solve in SOURCE with ASTRA. Its learning rate was chosen by a small grid search against the ASTRA objective on held-out queries.
+   ASTRA-SOURCE refines each segment's EKFAC solve in SOURCE with ASTRA. Its learning rate was chosen by a small grid search against the ASTRA objective on held-out queries, which was likely suboptimal compared to the logical strategy of optimizing the learning rate against the queries of interest.
 
 TrackStar
    TrackStar is a highly efficient method that can more readily scale to pretraining via a reusable compressed gradient store. Presumably it's designed to be used as the first stage of a data search pipeline that eventually uses a more powerful influence function to re-rank the top-k items.
