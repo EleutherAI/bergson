@@ -28,7 +28,7 @@ from transformers.modeling_utils import ALL_ATTENTION_FUNCTIONS
 from bergson.collector.collector import token_losses
 from bergson.config.config import IndexConfig
 from bergson.score.token_influence import (
-    QueryDirection,
+    Direction,
     count_queries,
     loss_weights,
     query_moves,
@@ -447,7 +447,7 @@ def input_token_influence(
     model: PreTrainedModel | PeftModel,
     x: Tensor,
     y: Tensor,
-    directions: list[QueryDirection],
+    directions: list[Direction],
     cfg: IndexConfig,
     advantage: list[float] | None = None,
     window: int | None = None,
