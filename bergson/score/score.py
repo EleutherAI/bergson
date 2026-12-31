@@ -516,7 +516,7 @@ def token_influence_worker(
     )
     directions = query_directions(
         model,
-        scorer.query_grads_t,
+        {**scorer.query_grads_t, **scorer.query_low_rank},
         GradientCollector.discover_targets(
             model.base_model,
             target_modules,
@@ -586,6 +586,31 @@ def token_influence_worker(
         data.save_to_disk(str(index_cfg.partial_run_path / "data.hf"))
 
 
+def uses_forward_mode(
+    index_cfg: IndexConfig, score_cfg: ScoreConfig, preprocess_cfg: PreprocessConfig
+) -> bool:
+    """Whether the rows are scored with forward-mode passes along the queries.
+    Raises if those don't support the run's settings."""
+    # Per-example scores are the same either way, and the gradient path is cheaper.
+    per_token = index_cfg.attribute_tokens or index_cfg.data.span_column is not None
+    forward_mode = score_cfg.token_influence != "gradient" and (
+        per_token or score_cfg.token_influence != "output"
+    )
+    if score_cfg.input_window is not None and (
+        score_cfg.token_influence != "input" or score_cfg.input_window < 1
+    ):
+        raise ValueError(
+            "input_window needs token_influence='input' and must be "
+            f"at least 1, but it is {score_cfg.input_window} with "
+            f"token_influence={score_cfg.token_influence!r}."
+        )
+    if forward_mode:
+        check_token_influence_supported(
+            index_cfg, preprocess_cfg, score_cfg.token_influence
+        )
+    return forward_mode
+
+
 def score_dataset(
     index_cfg: IndexConfig,
     score_cfg: ScoreConfig,
@@ -634,28 +659,7 @@ def score_dataset(
     if score_cfg.candidates.scores and index_cfg.attribute_tokens:
         raise ValueError("score_cfg.candidates does not support attribute_tokens.")
 
-    # Per-example scores are the same either way, and the gradient path is cheaper.
-    per_token = index_cfg.attribute_tokens or index_cfg.data.span_column is not None
-    forward_mode = score_cfg.token_influence != "gradient" and (
-        per_token or score_cfg.token_influence != "output"
-    )
-    if score_cfg.input_window is not None and (
-        score_cfg.token_influence != "input" or score_cfg.input_window < 1
-    ):
-        raise ValueError(
-            "score_cfg.input_window needs token_influence='input' and must be "
-            f"at least 1, but it is {score_cfg.input_window} with "
-            f"token_influence={score_cfg.token_influence!r}."
-        )
-    if forward_mode:
-        if (
-            score_cfg.query_rank
-            or (Path(score_cfg.query_path) / "query_factors.bin").is_file()
-        ):
-            raise ValueError("query_rank needs score_cfg.token_influence='gradient'.")
-        check_token_influence_supported(
-            index_cfg, preprocess_cfg, score_cfg.token_influence
-        )
+    forward_mode = uses_forward_mode(index_cfg, score_cfg, preprocess_cfg)
 
     processor = processor_for(index_cfg)
     processor.check_saved_projection(score_cfg.query_path, "The query")

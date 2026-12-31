@@ -186,8 +186,9 @@ def test_fit_document_limit(tmp_path, monkeypatch, limit):
     assert docs["length"][:] == [3, 8, 4, 7, 6]
 
 
-def test_low_rank_pipeline(tmp_path, monkeypatch, dataset):
-    """Fit a shuffled subset and score all rows in batches of query columns."""
+@pytest.mark.parametrize("attribute_tokens", [False, True])
+def test_low_rank_pipeline(tmp_path, monkeypatch, dataset, attribute_tokens):
+    """Compare saved factors with dense queries for document and output token scores."""
     docs = dataset.add_column("length", [5, 5])
     queries = docs.select([1, 0, 1])
     for target, rows in [
@@ -199,13 +200,14 @@ def test_low_rank_pipeline(tmp_path, monkeypatch, dataset):
             f"{target}.setup_data_pipeline", lambda cfg, rows=rows: (rows, len(rows))
         )
 
-    def run(name, compressed):
+    def run(name, compressed, tokens=False):
         path = tmp_path / name
         hessian_pipeline(
             IndexConfig(
                 run_path=str(path),
                 model="EleutherAI/tiny-Phi3ForCausalLM-3",
                 filter_modules="lm_head",
+                attribute_tokens=tokens,
                 distributed=DistributedConfig(nproc_per_node=1),
             ),
             HessianConfig(method="kfac", ev_correction=True, use_dataset_labels=True),
@@ -216,7 +218,7 @@ def test_low_rank_pipeline(tmp_path, monkeypatch, dataset):
             ),
         )
         scores = load_scores(path / "scores")
-        assert scores.is_written() and scores[:].shape == (2, 3)
+        assert scores.is_written() and scores[:].shape == (8 if tokens else 2, 3)
         assert (
             torch.load(
                 path / "hessian" / "kfac" / "total_processed.pt",
@@ -228,7 +230,11 @@ def test_low_rank_pipeline(tmp_path, monkeypatch, dataset):
         return torch.tensor(scores[:])
 
     dense = run("dense", False)
-    scores = run("compressed", True)
+    scores = run("compressed", True, tokens=attribute_tokens)
+    if attribute_tokens:
+        # Each five-token document has four next-token losses. Their output
+        # influence must sum to its score against each full query document.
+        scores = scores.reshape(2, 4, 3).sum(1)
     assert not (tmp_path / "compressed" / "query").exists()
     assert not list((tmp_path / "compressed").rglob("gradients.bin"))
     assert (tmp_path / "compressed" / "kfac_query" / "query_factors.bin").exists()

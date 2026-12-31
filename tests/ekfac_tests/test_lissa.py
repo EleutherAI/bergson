@@ -1,3 +1,5 @@
+import json
+
 import numpy as np
 import pytest
 import torch
@@ -14,9 +16,9 @@ from bergson.config import (
     QuerySetConfig,
     ScoreConfig,
 )
-from bergson.data import load_scores
+from bergson.data import create_index, load_scores
 from bergson.hessians.astra import GaussNewtonProduct
-from bergson.hessians.lissa import lissa, lissa_pipeline
+from bergson.hessians.lissa import lissa, lissa_pipeline, lissa_worker
 
 
 def test_lissa_reaches_the_damped_solution():
@@ -68,6 +70,35 @@ def test_lissa_reaches_the_damped_solution():
     )
     actual = lissa(product, q, len(data), cfg, torch.Generator().manual_seed(0))
     torch.testing.assert_close(torch.cat([actual[n] for n in names]), expected)
+
+
+def test_lissa_worker_records_module_shapes(tmp_path):
+    """The shapes scoring needs to truncate the solutions to ``query_rank``."""
+    model_path = str(tmp_path / "model")
+    GPT2LMHeadModel(
+        GPT2Config(vocab_size=16, n_positions=8, n_embd=4, n_layer=1, n_head=2)
+    ).save_pretrained(model_path)
+    data = str(tmp_path / "data")
+    Dataset.from_dict({"input_ids": [[1, 2, 3], [4, 5, 6]]}).save_to_disk(data)
+    # With a bias column
+    sizes = {"h.0.attn.c_attn": 12 * 5, "h.0.mlp.c_proj": 4 * 17}
+    for name in ("query", "solution"):
+        create_index(tmp_path / name, 1, sizes, np.float32)
+    cfg = IndexConfig(
+        run_path=str(tmp_path / "run"),
+        model=model_path,
+        tokenizer="EleutherAI/pythia-14m",
+        data=DataConfig(dataset=data),
+        include_bias=True,
+    )
+    paths = str(tmp_path / "query"), str(tmp_path / "solution")
+    lissa_worker(0, 0, 1, *paths, cfg, LissaConfig(depth=1, repeats=1, batch_size=1))
+
+    info = json.loads((tmp_path / "solution" / "info.json").read_text())
+    assert info["module_shapes"] == {
+        "h.0.attn.c_attn": [12, 5],
+        "h.0.mlp.c_proj": [4, 17],
+    }
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA not available")

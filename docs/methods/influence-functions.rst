@@ -81,7 +81,7 @@ See ``examples/pretraining_scale_attribution/query_and_rerank.yaml``.
 Attribute Tokens
 ----------------
 
-With ``attribute_tokens``, ``score_cfg.token_influence`` on ``score`` or ``influence`` chooses what each per-token row scores. ``output`` and ``gradient`` rows sum to the per-example score.
+With ``attribute_tokens``, ``score_cfg.token_influence`` (``approx_unrolling_cfg.token_influence`` for SOURCE) chooses what each per-token row scores. ``output`` and ``gradient`` rows sum to the per-example score.
 
 * ``output`` (the default) scores row ``t`` by the loss on token ``t + 1`` alone, which is the term that loss masking removes. This is the output token influence of `Studying Large Language Model Generalization with Influence Functions <https://arxiv.org/abs/2308.03296>`_ (Grosse et al., 2023, Appendix B.1, Eq. 36). Rows without a label are zero.
 * ``gradient`` scores row ``t`` by the per-token gradient at position ``t``. This is the paper's simpler tokenwise attribution (Eq. 31). Row ``t`` is position ``t``'s effect on the loss of every later token, since later tokens attend to it, so it isn't the influence of any one token.
@@ -149,7 +149,7 @@ To fit a large batch of unprojected queries into GPU memory when attributing usi
 
 This shrinks each module's query from ``out * in`` to ``(out + in) * query_rank`` entries on GPU. Rank 32 is usually sufficient. Set ``score_cfg.query_full_svd: true`` to use an exact SVD instead of the default randomized one.
 
-Not supported with ASTRA or projected gradients. With token or span attribution, ``query_rank`` is only supported with ``score_cfg.token_influence: gradient``.
+Projected gradients are unsupported. Forward-mode token scoring reconstructs one query direction at a time from the factors.
 
 Saving low-rank queries during collection
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~

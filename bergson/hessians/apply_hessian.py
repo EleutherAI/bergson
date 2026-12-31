@@ -17,7 +17,12 @@ from bergson.collector.collector import (
     project_global,
 )
 from bergson.config import InversionConfig
-from bergson.data import column_offsets, create_index, load_gradients
+from bergson.data import (
+    column_offsets,
+    create_index,
+    load_gradients,
+    record_module_shapes,
+)
 from bergson.distributed import init_dist
 from bergson.gradients import GradientProcessor
 from bergson.hessians.hessian_approximations import partition_modules
@@ -299,12 +304,11 @@ class EkfacApplicator:
             # Record how the output was projected, so scoring can check it
             # matches the index.
             self._processor().save(Path(self.cfg.run_path))
-            if self.apply_fn is None and not self.global_projection and p == 0:
-                # Scoring cuts gradients of these shapes to a lower rank.
-                info_path = Path(self.cfg.run_path, "info.json")
-                info = json.loads(info_path.read_text())
-                info["module_shapes"] = {n: (o_dims[n], i_dims[n]) for n in names}
-                info_path.write_text(json.dumps(info, indent=2))
+            if not self.global_projection and p == 0:
+                record_module_shapes(
+                    Path(self.cfg.run_path),
+                    {n: (o_dims[n], i_dims[n]) for n in names},
+                )
 
         self.logger.info(f"Saved IVHP gradients to {self.cfg.run_path}")
 

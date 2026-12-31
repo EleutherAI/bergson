@@ -6,7 +6,7 @@ import random
 import re
 from multiprocessing import cpu_count
 from pathlib import Path
-from typing import Any, Iterator, Sequence
+from typing import Any, Iterator, Mapping, Sequence
 
 import ml_dtypes  # noqa: F401  # registers bfloat16 dtype with numpy
 import numpy as np
@@ -91,6 +91,15 @@ def get_span_rows(
 
     counts = np.array([len(b) for b in bounds], dtype=np.int64)
     return counts, np.concatenate(bounds) if len(bounds) else np.zeros((0, 2), np.int64)
+
+
+def record_module_shapes(root: Path, shapes: Mapping[str, Sequence[int]]):
+    """Add each module's ``[out, in]`` gradient shape to an index's ``info.json``,
+    so scoring can cut its gradients to a lower rank."""
+    info_path = root / "info.json"
+    info = json.loads(info_path.read_text())
+    info["module_shapes"] = {name: list(shape) for name, shape in shapes.items()}
+    info_path.write_text(json.dumps(info, indent=2))
 
 
 def create_token_index(

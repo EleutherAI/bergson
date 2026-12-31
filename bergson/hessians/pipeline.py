@@ -22,9 +22,9 @@ from ..config.config import (
     ScoreConfig,
 )
 from ..config.config_io import save_run_config
-from ..data import create_index, load_gradients
+from ..data import create_index, load_gradients, record_module_shapes
 from ..distributed import launch_distributed_run
-from ..score.score import score_dataset
+from ..score.score import score_dataset, uses_forward_mode
 from ..utils.step_state import partial_path, prepare_step, promote_step
 from ..utils.worker_utils import validate_run_path
 from .apply_hessian import EkfacConfig, apply_worker
@@ -139,13 +139,8 @@ def hessian_pipeline(
             )
         if hessian_pipeline_cfg.inversion_cfg.inversion == "factored_tikhonov":
             raise ValueError("save_low_rank_queries does not support factored_tikhonov")
-        if (
-            index_cfg.attribute_tokens or index_cfg.data.span_column
-        ) and score_cfg.token_influence != "gradient":
-            raise ValueError(
-                "save_low_rank_queries requires token_influence='gradient' "
-                "for tokens or spans"
-            )
+        # Check the scoring mode before spending time fitting the Hessian.
+        uses_forward_mode(index_cfg, score_cfg, preprocess_cfg)
         print("  Collecting queries after the fit to save only the solved factors.")
     elif query_set_cfg.path:
         query_path = query_set_cfg.path
@@ -325,9 +320,11 @@ def run_astra(
         assert init_path is not None
         dtype = load_gradients(init_path).dtype
         with open(f"{init_path}/info.json") as f:
-            grad_sizes = json.load(f)["grad_sizes"]
+            info = json.load(f)
+        grad_sizes, shapes = info["grad_sizes"], info.get("module_shapes", {})
     part = partial_path(out_path)
     create_index(part, load_gradients(query_path).shape[0], grad_sizes, dtype)
+    record_module_shapes(part, shapes)
     shutil.copy(f"{init_path or query_path}/processor_config.yaml", part)
 
     checkpoints = Path(f"{out_path}.checkpoints")
