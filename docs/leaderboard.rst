@@ -69,10 +69,10 @@ Indicative performance of data attribution methods in the finetuning regime.
    * - Jina v5 semantic search
      - 0.046 [0.035, 0.059]
      - 0.124 [0.087, 0.160]
-   * - TrackStar (no optimizer correction, projection 64)
+   * - TrackStar (no optimizer correction, projection 196608)
      - 0.045 [0.036, 0.055]
      - 0.276 [0.252, 0.299]
-   * - TrackStar (Adam, projection 64)
+   * - TrackStar (Adam, projection 196608)
      - 0.043 [0.034, 0.052]
      - 0.242 [0.216, 0.267]
    * - `Qwen3-8B <https://huggingface.co/Qwen/Qwen3-8B>`_ LLM judge
@@ -90,10 +90,10 @@ Indicative performance of data attribution methods in the finetuning regime.
    * - EKFAC (P-SIFT, SRHT projection 131072)
      - 0.041 [0.031, 0.052]
      - 0.189 [0.160, 0.216]
-   * - TrackStar (no optimizer correction, projection 32)
+   * - TrackStar (no optimizer correction, projection 49152)
      - 0.035 [0.027, 0.044]
      - 0.194 [0.171, 0.216]
-   * - TrackStar (Adam, projection 32)
+   * - TrackStar (Adam, projection 49152)
      - 0.032 [0.025, 0.041]
      - 0.182 [0.156, 0.209]
    * - TRAK (8-model ensemble)
@@ -102,13 +102,13 @@ Indicative performance of data attribution methods in the finetuning regime.
    * - SOURCE
      - 0.022 [0.017, 0.027]
      - 0.165 [0.138, 0.191]
-   * - TrackStar (no optimizer correction, projection 16)
+   * - TrackStar (no optimizer correction, projection 12288)
      - 0.022 [0.016, 0.028]
      - 0.120 [0.090, 0.149]
    * - Gradient cosine similarity
      - 0.021 [0.016, 0.027]
      - 0.156 [0.131, 0.181]
-   * - TrackStar (Adam, projection 16)
+   * - TrackStar (Adam, projection 12288)
      - 0.020 [0.014, 0.026]
      - 0.114 [0.084, 0.143]
    * - Gradient dot product
@@ -151,7 +151,7 @@ Per-token attribution scores, which attribute each training token's loss term, e
      - 0.786 [0.758, 0.815]
    * - BM25
      - 0.677 [0.650, 0.704]
-   * - TrackStar (no optimizer correction, projection 64)
+   * - TrackStar (no optimizer correction, projection 196608)
      - 0.492 [0.467, 0.517]
    * - Gradient cosine similarity
      - 0.217 [0.206, 0.229]
