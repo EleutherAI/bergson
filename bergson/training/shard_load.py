@@ -188,8 +188,8 @@ class ShardReader:
         return sliced.to(param.dtype).contiguous()
 
     def stored_dtype(self, path: str) -> torch.dtype | None:
-        """The dtype the checkpoint holds ``path`` in, or None if it has no such
-        tensor or stores the parts of ``path`` in several dtypes."""
+        """Return the dtype of the tensor stored for the parameter named ``path``,
+        or ``None`` if it is missing or its parts have different dtypes."""
         key = checkpoint_key(path)
         dtypes = {
             self._handle(self.weight_map[source]).get_slice(source).get_dtype()  # type: ignore[attr-defined]
