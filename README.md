@@ -66,7 +66,7 @@ Per-module and per-attention head gradients can be extracted from the store.
 
 ### Evaluate
 
-Use `bergson validate` and `bergson recall` to compute LDS and recall@k metrics respectively.
+Use `bergson validate` and `bergson recall` to compute LDS, QLD and recall@k metrics.
 
 # Getting Started
 
