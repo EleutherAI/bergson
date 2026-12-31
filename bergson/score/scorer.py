@@ -9,6 +9,9 @@ from bergson.score.score_writer import ScoreWriter
 STACKED_QUERIES_NUMEL = 1 << 24
 """Most query gradient entries to stack for scoring several modules at once."""
 
+MAX_DIRECT_LOW_RANK_BATCH_SIZE = 1
+"""Maximum dense gradient rows per worker to score directly against query factors."""
+
 
 def low_rank_query(
     grads: Tensor, shape: tuple[int, int], rank: int, full_svd: bool = False
@@ -28,7 +31,10 @@ def low_rank_query(
     else:
         U, S, V = torch.svd_lowrank(mats, q=rank)
         Vh = V.mT
-    return (U * S.unsqueeze(-2)).contiguous(), Vh.contiguous()
+    # Keep each singular vector contiguous so scoring can flatten Q and rank
+    # together without copying the factors for every document.
+    left = (U.mT * S.unsqueeze(-1)).contiguous().mT
+    return left, Vh.contiguous()
 
 
 class Scorer:
@@ -249,8 +255,8 @@ def _low_rank_dot(
 
     Outer-product gradients ``g ⊗ a`` (without an Adam divisor) are contracted
     with the factors directly, ``sum_k (g . left_k)(right_k . a)`` per token,
-    which never forms an ``[out, in]`` matrix. Other gradients are dotted with
-    the rebuilt queries.
+    which never forms an ``[out, in]`` matrix. Small batches of dense gradients
+    can also be scored directly. Larger batches reuse the rebuilt queries.
     """
     if isinstance(g, OuterProductGradients) and g.divisor is None:
         # Contract a few rows at a time so the [rows, Q, r] products stay small.
@@ -268,6 +274,25 @@ def _low_rank_dot(
             col = torch.einsum("w,qrw->qr", g.bias_col.to(right.dtype), right)
             out = out + (torch.einsum("no,qor->nqr", g.bias, left) * col).sum(-1)
         return out
+    if isinstance(g, Tensor) and 0 < len(g) <= MAX_DIRECT_LOW_RANK_BATCH_SIZE:
+        # Contract the wider dimension first in <G, LR> = <L.T @ G, R>.
+        # The intermediate has Q * rank * min(out, in) entries per document.
+        grad = g.reshape(len(g), left.shape[1], right.shape[2])
+        if grad.shape[1] < grad.shape[2]:
+            grad, left, right = grad.mT, right.mT, left.mT
+        vectors = left.mT.flatten(0, 1)
+        if len(g) == 1:
+            grad = grad[0]
+            multiply = torch.mm
+        else:
+            vectors = vectors.expand(len(g), -1, -1)
+            multiply = torch.bmm
+        if grad.is_cuda and grad.dtype in (torch.float16, torch.bfloat16):
+            projected = multiply(vectors, grad, out_dtype=torch.float32)
+        else:
+            projected = multiply(vectors, grad)
+        return projected.view(len(g), *right.shape).mul_(right).sum((2, 3))
+
     full = torch.bmm(left, right).flatten(1)
     if isinstance(g, OuterProductGradients):
         return g.dot(full)
