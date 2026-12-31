@@ -23,24 +23,20 @@ pip install -e .
 
 ## Leaderboard
 
-Indicative performance of select data attribution methods in the finetuning regime - see the [leaderboard](https://bergson.readthedocs.io/en/latest/leaderboard.html) for more methods.
+We publish efficacies for all our data attribution methods and many gradient-free baselines in our GPT-2 finetuning [leaderboard](https://bergson.readthedocs.io/en/latest/leaderboard.html). Public method comparisons are important because open source implementations of data attribution methods sometimes contain bugs, and there is high variance in how performance is reported across the literature that can make comparison difficult. The most important metric we report is the  [linear datamodeling score](https://arxiv.org/abs/2303.14186) (LDS), a rank correlation between data subset influences and the actual effect of removing those subsets and retraining. We also report token- and document-level query loss differences (QLDs), which indicate filtering efficacy - how much model loss for a held-out query can be increased by retraining without the most influential 1% of data compared to a random removal baseline. Select results:
 
-[Linear datamodeling score](https://arxiv.org/abs/2303.14186) (LDS) is the accuracy of a method for producing global data rankings by influence. The query loss difference (QLD) shows how much model loss for a held-out query can be increased by retraining without the most highly ranked data by influence (here the top 1%), compared to a random removal baseline. The per-token QLD removes the loss terms of the top 1% of training tokens, ranked by the forward-mode equivalent of each method's scores.
-
-| Method | QLD | LDS | Per-token QLD |
-|:---|:---:|:---:|:---:|
-| MAGIC | 0.100 [0.090, 0.112] | 0.931 [0.925, 0.936] | 1.375 [1.348, 1.403] |
-| EKFAC + CG | 0.077 [0.066, 0.089] | 0.685 [0.664, 0.702] | 1.014 [0.986, 1.043] |
-| SOURCE (Adam, EKFAC) | 0.071 [0.060, 0.084] | 0.473 [0.446, 0.498] | 0.908 [0.877, 0.942] |
-| EKFAC | 0.070 [0.058, 0.082] | 0.454 [0.426, 0.479] | 0.863 [0.833, 0.894] |
-| BM25 | 0.062 [0.048, 0.076] | 0.220 [0.185, 0.252] | 0.677 [0.650, 0.704] |
-| Preconditioned activation similarity | 0.055 [0.043, 0.069] | 0.157 [0.120, 0.192] | 0.073 [0.056, 0.092] |
-| Semantic search ([Qwen3 8B](https://huggingface.co/Qwen/Qwen3-Embedding-8B)) | 0.049 [0.038, 0.061] | 0.132 [0.093, 0.169] | 0.008 [0.006, 0.010] |
-| TrackStar (no optimizer) | 0.045 [0.036, 0.055] | 0.276 [0.252, 0.299] | 0.492 [0.467, 0.517] |
-| TRAK (8-model ensemble) | 0.032 [0.024, 0.040] | 0.138 [0.111, 0.165] | 0.119 [0.112, 0.125] |
-| Gradient cosine similarity | 0.021 [0.016, 0.027] | 0.156 [0.131, 0.181] | 0.217 [0.206, 0.229] |
-
-Results with 95% confidence intervals for GPT-2 finetuned on 4 epochs of the WikiText corpus. Held-out loss dropped from 3.545 to 3.111 over training.
+| Method | LDS | Document QLD |
+|:---|:---:|:---:|
+| MAGIC | 0.931 [0.925, 0.936] | 0.100 [0.090, 0.112] |
+| EKFAC-ASTRA-SOURCE | 0.702 [0.683, 0.718] | 0.077 [0.066, 0.090] |
+| EKFAC + CG | 0.685 [0.664, 0.702] | 0.077 [0.066, 0.089] |
+| EKFAC | 0.454 [0.426, 0.479] | 0.070 [0.058, 0.082] |
+| KFAC (P-SIFT, SRHT projection 1M) | 0.362 [0.333, 0.389] | Not measured |
+| BM25 | 0.220 [0.185, 0.252] | 0.062 [0.048, 0.076] |
+| Preconditioned activation similarity | 0.157 [0.120, 0.192] | 0.055 [0.043, 0.069] |
+| Gradient cosine similarity | 0.156 [0.131, 0.181] | 0.021 [0.016, 0.027] |
+| TRAK (8-model ensemble) | 0.138 [0.111, 0.165] | 0.032 [0.024, 0.040] |
+| Semantic search ([Qwen3 8B](https://huggingface.co/Qwen/Qwen3-Embedding-8B)) | 0.132 [0.093, 0.169] | 0.049 [0.038, 0.061] |
 
 ## Functionality
 
