@@ -135,45 +135,13 @@ The column must be generated outside Bergson. You can generate fixed windows wit
 
 The cost of span attribution is the same as token attribution when ``score_cfg.token_influence`` is ``output``, and between per-token and per-document attribution when ``score_cfg.token_influence`` is ``gradient``. Unevenly chunked spans cost a little more than even ones because each batch of spans is padded. A span's attribution score is the sum of its per-token scores.
 
-Compress Gradients
-------------------
-
-``index_cfg.projection_dim`` randomly down-projects the gradients before they are scored, compressing each module's gradient to its own ``[projection_dim, projection_dim]`` block:
-
-.. code-block:: yaml
-
-   steps:
-     - influence:
-         index_cfg:
-           projection_dim: 64
-         hessian_cfg: {method: kfac}
-
-The Kronecker factors are projected with the same matrices as the gradients, and the inverse of :math:`(P_l G P_l^\top) \otimes (P_r A P_r^\top)` is applied to the projected query, where :math:`G` and :math:`A` are the gradient and activation factors. The damping is relative to the mean eigenvalue of the projected factors.
-
-With ``projection_target: global`` each module's gradient is projected and the results are summed into one ``[projection_dim]`` vector. ``projection_type: hadamard`` projects each module with a subsampled randomized Hadamard transform (SRHT): random signs, a fast Walsh-Hadamard transform and ``projection_dim`` sampled entries, so no projection matrix is formed. ``hessian_pipeline_cfg.precondition_index`` applies :math:`H^{-1/2}` to both the training and query gradients before they are projected, and scores them by their dot product (P-SIFT), which supports EKFAC:
-
-.. code-block:: yaml
-
-   steps:
-     - influence:
-         index_cfg:
-           projection_dim: 131072
-           projection_type: hadamard
-           projection_target: global
-         hessian_cfg: {method: kfac, ev_correction: true}
-         hessian_pipeline_cfg: {precondition_index: true}
-
-The projected scores are unbiased, with an error of about :math:`\sqrt{E(z,z) E(q,q) / \text{projection\_dim}}` for an influence :math:`E(z,q) = g_z^\top H^{-1} g_q`. Without ``precondition_index`` the inverse is applied to the query only, and the error scales with :math:`\|g_z\| \|H^{-1} g_q\|` instead.
-
-EKFAC (``ev_correction``) supports only ``precondition_index``.
-
 Method details
 --------------
 
 Gradient autocorrelation
 ~~~~~~~~~~~~~~~~~~~~~~~~
 
-The simplest preconditioner: for each module, the per-module second moments :math:`H = \sum_n g_n^\top g_n` of the per-example training gradients. It is the primary preconditioner for compressed gradients, including TrackStar's per-module Grams and TRAK's joint Gram over the whole projected gradient. See :doc:`trackstar` and :doc:`trak`.
+The simplest preconditioner: for each module, the per-module second moments :math:`H = \sum_n g_n^\top g_n` of the per-example training gradients. It is the primary preconditioner for compressed gradients, including TrackStar's per-module Grams and TRAK's joint Gram over the whole projected gradient. See :doc:`gradient-stores` and :doc:`trak`.
 
 KFAC
 ~~~~
