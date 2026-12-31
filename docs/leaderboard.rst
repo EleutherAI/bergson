@@ -45,6 +45,9 @@ Indicative performance of data attribution methods in the finetuning regime.
    * - EKFAC
      - 0.454 [0.426, 0.479]
      - 0.070 [0.058, 0.082]
+   * - EKFAC (P-SIFT, SRHT projection 33554432, 1 bit)
+     - 0.449 [0.421, 0.473]
+     - Not measured
    * - KFAC
      - 0.420 [0.391, 0.446]
      - 0.067 [0.056, 0.080]
