@@ -12,10 +12,12 @@ from bergson.approx_unrolling.approx_unrolling_math import (
 from bergson.approx_unrolling.pipeline import approx_unrolling_pipeline
 from bergson.config import (
     ApproxUnrollingConfig,
+    AstraConfig,
     DataConfig,
     HessianConfig,
     IndexConfig,
     QuerySetConfig,
+    ScoreConfig,
 )
 from bergson.data import create_index, load_module_gradients, load_scores
 
@@ -43,7 +45,20 @@ def _write_truncated(src: Path, dst: Path, rank: int):
     index.flush()
 
 
-def test_source_scores_with_truncated_queries(tmp_path):
+@pytest.mark.parametrize(
+    "settings",
+    [
+        {},
+        {"astra": AstraConfig(num_steps=1, batch_size=2)},
+        {"token_influence": "gradient"},
+        {"token_influence": "output"},
+        {"token_influence": "input"},
+        {"token_influence": "input_slope"},
+    ],
+    ids=["example", "astra", "gradient", "output", "input", "input_slope"],
+)
+def test_source_scores_with_truncated_queries(tmp_path, settings):
+    """Scores at a rank are those of queries truncated beforehand."""
     config = GPT2Config(
         vocab_size=16, n_positions=8, n_embd=EMBD, n_layer=1, n_head=2, n_inner=INNER
     )
@@ -63,6 +78,7 @@ def test_source_scores_with_truncated_queries(tmp_path):
         data=DataConfig(dataset=data),
         precision="fp32",
         token_batch_size=64,
+        attribute_tokens="token_influence" in settings,
     )
     approx_unrolling_pipeline(
         index_cfg,
@@ -75,6 +91,7 @@ def test_source_scores_with_truncated_queries(tmp_path):
             query=QuerySetConfig(dataset=data, split="train[:2]", aggregation="none"),
             query_rank=1,
             query_full_svd=True,
+            **settings,
         ),
     )
     scores = load_scores(tmp_path / "run" / "scores")[:]
@@ -87,20 +104,23 @@ def test_source_scores_with_truncated_queries(tmp_path):
     def score(name, query_paths):
         index_cfg.run_path = str(tmp_path / name)
         segments = [[c] for c in checkpoints]
+        score_cfg = ScoreConfig(
+            token_influence=settings.get("token_influence", "output")
+        )
         return load_scores(
-            score_per_segment_and_aggregate(index_cfg, query_paths, segments)
+            score_per_segment_and_aggregate(index_cfg, query_paths, segments, score_cfg)
         )[:]
 
     np.testing.assert_allclose(scores, score("cut", truncated), rtol=1e-3, atol=1e-6)
     assert not np.allclose(scores, score("full", queries), rtol=1e-2)
 
 
-def test_source_query_rank_rejects_attribute_tokens(tmp_path):
-    with pytest.raises(ValueError, match="query_rank"):
+def test_source_rejects_unsupported_token_influence_before_fitting(tmp_path):
+    with pytest.raises(ValueError, match="attribute_tokens=False"):
         approx_unrolling_pipeline(
-            IndexConfig(run_path=str(tmp_path / "run"), attribute_tokens=True),
+            IndexConfig(run_path=str(tmp_path / "run")),
             HessianConfig(method="kfac", ev_correction=True),
             ApproxUnrollingConfig(
-                checkpoints=["checkpoint-10"], segments=1, query_rank=32
+                checkpoints=["checkpoint-10"], segments=1, token_influence="input"
             ),
         )

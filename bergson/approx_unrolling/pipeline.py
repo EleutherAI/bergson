@@ -28,6 +28,7 @@ query_grad_0.. query_grad_{L-1} and save at
 import gc
 import shutil
 from copy import deepcopy
+from dataclasses import replace
 from pathlib import Path
 
 from ..build import build_query
@@ -36,8 +37,10 @@ from ..config import (
     HessianConfig,
     IndexConfig,
     PreprocessConfig,
+    ScoreConfig,
 )
 from ..distributed import parent_barrier
+from ..score.score import uses_forward_mode
 from ..utils.logger import get_logger
 from .adam_preconditioner import (
     OPTIMIZER_STATE_FILE,
@@ -110,13 +113,18 @@ def approx_unrolling_pipeline(
     assert hessian_cfg.ev_correction, "Approximate unrolling pipeline currently only "
     "supports EV correction on."
 
-    if approx_unrolling_cfg.query_rank and (
-        index_cfg.attribute_tokens or index_cfg.data.span_column is not None
-    ):
-        raise ValueError(
-            "approx_unrolling_cfg.query_rank does not support attribute_tokens or "
-            "data.span_column."
-        )
+    score_cfg = ScoreConfig(
+        higher_is_better=True,
+        query_batch_size=approx_unrolling_cfg.query_batch_size,
+        query_rank=approx_unrolling_cfg.query_rank,
+        query_full_svd=approx_unrolling_cfg.query_full_svd,
+        token_influence=approx_unrolling_cfg.token_influence,
+        input_window=approx_unrolling_cfg.input_window,
+    )
+    # Raise on unsupported settings before the Hessian fits rather than after.
+    uses_forward_mode(
+        replace(index_cfg, projection_dim=0), score_cfg, PreprocessConfig()
+    )
 
     astra_cfg = approx_unrolling_cfg.astra
     if astra_cfg.num_steps > 0:
@@ -317,8 +325,6 @@ def approx_unrolling_pipeline(
         index_cfg=index_cfg,
         query_grad_segment_paths=query_grad_segment_paths,
         segment_checkpoints=segment_checkpoints,
-        query_batch_size=approx_unrolling_cfg.query_batch_size,
-        query_rank=approx_unrolling_cfg.query_rank,
-        query_full_svd=approx_unrolling_cfg.query_full_svd,
+        score_cfg=score_cfg,
     )
     logger.info(f"[approximate unrolling pipeline] DONE. Final scores at {out_path}")

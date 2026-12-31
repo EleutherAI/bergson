@@ -17,8 +17,14 @@ from bergson.build import build_query
 from bergson.cli.commands import Score
 from bergson.config import IndexConfig, LissaConfig, PreprocessConfig, ScoreConfig
 from bergson.config.config_io import save_run_config
-from bergson.data import column_offsets, create_index, load_gradients
+from bergson.data import (
+    column_offsets,
+    create_index,
+    load_gradients,
+    record_module_shapes,
+)
 from bergson.distributed import launch_distributed_run
+from bergson.gradients import LayerAdapter
 from bergson.hessians.astra import GaussNewtonProduct
 from bergson.hessians.pipeline import _step_complete, _timed
 from bergson.score.score import score_dataset
@@ -94,6 +100,14 @@ class Lissa:
         )
         self.num_docs = len(data)
 
+    def module_shapes(self) -> dict[str, tuple[int, int]]:
+        shapes = {}
+        for name, layer in self.hvp.layers.items():
+            lo, hi = self.offsets[name]
+            out_dim = getattr(layer, LayerAdapter.out_attr(layer))
+            shapes[name] = (out_dim, (hi - lo) // out_dim)
+        return shapes
+
     def run(self, rows: range):
         query = load_gradients(self.query_path)
         out = np.memmap(
@@ -137,7 +151,10 @@ def lissa_worker(
     num_queries = load_gradients(query_path).shape[0]
     per_rank = math.ceil(num_queries / world_size)
     rows = range(rank * per_rank, min((rank + 1) * per_rank, num_queries))
-    Lissa(query_path, run_path, index_cfg, lissa_cfg, device).run(rows)
+    solver = Lissa(query_path, run_path, index_cfg, lissa_cfg, device)
+    if rank == 0:
+        record_module_shapes(Path(run_path), solver.module_shapes())
+    solver.run(rows)
 
 
 def lissa_pipeline(

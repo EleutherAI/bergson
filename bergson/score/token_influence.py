@@ -1,4 +1,4 @@
-from collections.abc import Iterator
+from collections.abc import Iterator, Mapping
 
 import torch
 from peft import PeftModel
@@ -10,6 +10,10 @@ from bergson.collector.collector import token_losses
 from bergson.config.config import IndexConfig, PreprocessConfig
 from bergson.gradients import LayerAdapter
 from bergson.utils.forward_ad import NormTangentDtype
+
+Direction = tuple[Tensor | tuple[Tensor, Tensor], str, str | None, bool]
+"""A module's queries, its weight and bias names, and whether it stores its
+weight ``[in, out]``. See :func:`query_directions`."""
 
 
 def check_token_influence_supported(
@@ -38,20 +42,21 @@ def check_token_influence_supported(
         raise ValueError(
             f"token_influence={token_influence!r} doesn't support "
             f"{', '.join(found)}. Set "
-            "score_cfg.token_influence='gradient' to score per-token gradients."
+            "token_influence='gradient' to score per-token gradients."
         )
 
 
 def query_directions(
     model: PreTrainedModel | PeftModel,
-    query_grads_t: dict[str, Tensor],
+    queries: Mapping[str, Tensor | tuple[Tensor, Tensor]],
     target_info: dict[str, tuple[torch.device, torch.Size, bool]],
-) -> list[tuple[Tensor, str, str | None, bool]]:
+) -> list[Direction]:
     """Match each scored module's query block to the parameters it moves.
 
-    ``query_grads_t`` maps a module name under ``model.base_model`` to its
-    ``[grad_dim, num_queries]`` query block, laid out ``[out, in]`` with the
-    bias as a trailing column when the module's bias is collected. Only
+    ``queries`` maps a module name under ``model.base_model`` to its
+    ``[grad_dim, num_queries]`` query block, or to the block's factors from
+    ``low_rank_query``. Queries are laid out ``[out, in]`` with the bias as a
+    trailing column when the module's bias is collected. Only
     modules in both the query and ``target_info`` are scored, as with gradients.
     Returns ``(block, weight name, bias name, transposed)`` per module, where
     ``transposed`` marks layers that store their weight ``[in, out]``.
@@ -59,7 +64,7 @@ def query_directions(
     param_names = {id(p): name for name, p in model.named_parameters()}
     directions = []
     seen = set()
-    for name, block in query_grads_t.items():
+    for name, block in queries.items():
         if name not in target_info:
             continue
         module = model.base_model.get_submodule(name)
@@ -78,9 +83,13 @@ def query_directions(
             )
         has_bias = target_info[name][2]
         cols = in_dim + int(has_bias)
-        if block.shape[0] != out_dim * cols:
+        if isinstance(block, tuple):
+            entries = block[0].shape[1] * block[1].shape[2]
+        else:
+            entries = block.shape[0]
+        if entries != out_dim * cols:
             raise ValueError(
-                f"The query for {name} has {block.shape[0]} entries, but the "
+                f"The query for {name} has {entries} entries, but the "
                 f"module has {out_dim * cols} parameters. Forward-mode "
                 "token_influence needs an unprojected query."
             )
@@ -103,8 +112,13 @@ def query_directions(
     return directions
 
 
+def count_queries(directions: list[Direction]) -> int:
+    block = directions[0][0]
+    return len(block[0]) if isinstance(block, tuple) else block.shape[1]
+
+
 def query_direction(
-    directions: list[tuple[Tensor, str, str | None, bool]],
+    directions: list[Direction],
     params: dict[str, Tensor],
     q: int,
 ) -> dict[str, Tensor]:
@@ -114,7 +128,11 @@ def query_direction(
         weight = params[weight_name]
         out_dim = weight.shape[1] if transposed else weight.shape[0]
         in_dim = weight.numel() // out_dim
-        v = block[:, q].reshape(out_dim, -1).to(weight.dtype)
+        if isinstance(block, tuple):
+            v = block[0][q] @ block[1][q]
+        else:
+            v = block[:, q].reshape(out_dim, -1)
+        v = v.to(weight.dtype)
         w = v[:, :in_dim]
         direction[weight_name] = (w.T if transposed else w).reshape(weight.shape)
         if bias_name is not None:
@@ -124,11 +142,11 @@ def query_direction(
 
 def query_moves(
     model: PreTrainedModel | PeftModel,
-    directions: list[tuple[Tensor, str, str | None, bool]],
+    directions: list[Direction],
 ) -> Iterator[tuple[dict[str, Tensor], dict[str, Tensor]]]:
     """Yield the parameters each query column moves and its direction for them."""
     params = {name: p.detach() for name, p in model.named_parameters()}
-    for q in range(directions[0][0].shape[1]):
+    for q in range(count_queries(directions)):
         direction = query_direction(directions, params, q)
         yield {name: params[name] for name in direction}, direction
 
@@ -148,7 +166,7 @@ def output_token_influence(
     model: PreTrainedModel | PeftModel,
     x: Tensor,
     y: Tensor,
-    directions: list[tuple[Tensor, str, str | None, bool]],
+    directions: list[Direction],
     cfg: IndexConfig,
     advantage: list[float] | None = None,
 ) -> tuple[Tensor, Tensor]:
@@ -182,7 +200,7 @@ def input_slope(
     model: PreTrainedModel | PeftModel,
     x: Tensor,
     y: Tensor,
-    directions: list[tuple[Tensor, str, str | None, bool]],
+    directions: list[Direction],
     cfg: IndexConfig,
     advantage: list[float] | None = None,
 ) -> tuple[Tensor, Tensor]:

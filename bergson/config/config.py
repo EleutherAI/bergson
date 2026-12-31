@@ -905,10 +905,9 @@ class ScoreConfig(Serializable):
 
     query_rank: int | None = None
     """Set for an influence function using a factored Hessian such as
-    EKFAC, to truncate each module's preconditioned query gradient to
-    the specified rank. This reduces the number of elements in each
-    module's query from ``out * in`` to ``(out + in) * query_rank``.
-    Ignored with ASTRA."""
+    EKFAC, or LiSSA, to truncate each module's preconditioned query
+    gradient to the specified rank. This reduces the number of elements
+    in each module's query from ``out * in`` to ``(out + in) * query_rank``."""
 
     query_full_svd: bool = False
     """Truncate query gradients with a full SVD (``torch.linalg.svd``)
@@ -1131,10 +1130,18 @@ class ApproxUnrollingConfig(Serializable):
 
     query_rank: int | None = None
     """Rank to truncate each segment's query gradients to for scoring (see
-    ScoreConfig.query_rank). Ignored with ASTRA-SOURCE."""
+    ScoreConfig.query_rank)."""
 
     query_full_svd: bool = False
     """Truncate with a full SVD (see ScoreConfig.query_full_svd)."""
+
+    token_influence: Literal["gradient", "output", "input", "input_slope"] = "output"
+    """What each row scores with ``attribute_tokens`` (see
+    ScoreConfig.token_influence)."""
+
+    input_window: int | None = None
+    """Positions to recompute per token with ``token_influence='input'`` (see
+    ScoreConfig.input_window)."""
 
     astra: AstraConfig = field(default_factory=AstraConfig)
     """ASTRA-SOURCE (Wang et al. 2025, App. C) when ``num_steps > 0``: each
