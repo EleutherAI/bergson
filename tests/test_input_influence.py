@@ -18,6 +18,7 @@ from bergson.score.input_influence import (
     ATTENTION,
     Layer,
     _causal,
+    _CausalAttention,
     _later_changes,
     _LogCumSumExp,
     input_token_influence,
@@ -575,3 +576,34 @@ def test_log_cumulative_sum_rates_with_large_logits():
     expected = (p * dx[:, None, :]).sum(-1) / p.sum(-1)
     _, rates = jvp(_LogCumSumExp.apply, (x.float(),), (dx.float(),))
     np.testing.assert_allclose(rates, expected, rtol=1e-4, atol=1e-4)
+
+
+def test_attention_gradients_with_large_logits():
+    """Logits as large as Pythia's last layer's, about 1e5, leave the single
+    precision attention gradients as accurate as autograd's softmax."""
+    rng = torch.Generator().manual_seed(0)
+    H, T, D = 2, 16, 8
+    q, k, v, g = (
+        torch.randn(1, H, T, D, generator=rng, dtype=torch.float64) for _ in range(4)
+    )
+    # Every key shares a component the queries weigh heavily, so the logits
+    # are about 1e5 but differ by ordinary amounts.
+    q[..., 0], k[..., 0] = 1e5, 1.0
+
+    def gradients(attention, dtype):
+        qkv = [t.to(dtype).requires_grad_() for t in (q, k, v)]
+        out = attention(*qkv)
+        return torch.autograd.grad((out * g.to(dtype)).sum(), qkv)
+
+    def softmax_attention(q, k, v):
+        return _causal(q @ k.transpose(-1, -2)).softmax(-1) @ v
+
+    expected = gradients(softmax_attention, torch.float64)
+    for ours, baseline, want in zip(
+        gradients(_CausalAttention.apply, torch.float32),
+        gradients(softmax_attention, torch.float32),
+        expected,
+    ):
+        error = (ours.double() - want).norm() / want.norm()
+        baseline_error = (baseline.double() - want).norm() / want.norm()
+        assert error <= 1.2 * baseline_error

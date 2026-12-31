@@ -77,30 +77,27 @@ class ZeroingPass:
 
 
 class _CausalAttention(torch.autograd.Function):
-    """Causal ``softmax(q k^T) v`` and each query's log-normalizer. It saves
-    ``q``, ``k``, ``v`` and the log-normalizers rather than the ``[T, T]``
-    probabilities, and recomputes those in its backward and forward-mode
-    rules."""
+    """Causal ``softmax(q k^T) v``. It saves ``q``, ``k`` and ``v`` rather than
+    the ``[T, T]`` probabilities, and recomputes those in its backward and
+    forward-mode rules."""
 
     @staticmethod
     def forward(q, k, v):
-        logits = _wide(_causal(q @ k.transpose(-1, -2)))
-        lse = logits.logsumexp(-1)
-        return (logits - lse[..., None]).exp().to(v.dtype) @ v, lse
+        return _probabilities(q, k).to(v.dtype) @ v
 
     @staticmethod
     def setup_context(ctx, inputs, output):
-        ctx.save_for_backward(*inputs, *output)
-        ctx.save_for_forward(*inputs, *output)
+        ctx.save_for_backward(*inputs, output)
+        ctx.save_for_forward(*inputs, output)
 
     @staticmethod
     def backward(ctx, *grads):
-        grad_o, grad_lse = grads
-        q, k, v, o, lse = ctx.saved_tensors
-        p = _probabilities(q, k, lse)
+        (grad_o,) = grads
+        q, k, v, o = ctx.saved_tensors
+        p = _probabilities(q, k)
         grad_p = _wide(grad_o @ v.transpose(-1, -2))
         grad_logits = p * (grad_p - _wide((grad_o * o).sum(-1, keepdim=True)))
-        grad_logits = (grad_logits + p * grad_lse[..., None]).to(q.dtype)
+        grad_logits = grad_logits.to(q.dtype)
         p = p.to(v.dtype)
         return (
             grad_logits @ k,
@@ -111,14 +108,14 @@ class _CausalAttention(torch.autograd.Function):
     @staticmethod
     def jvp(ctx, *tangents):
         dq, dk, dv = tangents
-        q, k, v, o, lse = ctx.saved_tensors
-        p = _probabilities(q, k, lse)
+        q, k, v, o = ctx.saved_tensors
+        p = _probabilities(q, k)
         # Unmasked: masked entries have zero probability, and masking would
         # give 0 * -inf.
         d_logits = _wide(dq @ k.transpose(-1, -2) + q @ dk.transpose(-1, -2))
         d_lse = (p * d_logits).sum(-1)
         d_p = (p * (d_logits - d_lse[..., None])).to(v.dtype)
-        return d_p @ v + p.to(v.dtype) @ dv, d_lse
+        return d_p @ v + p.to(v.dtype) @ dv
 
 
 def _causal(logits: Tensor) -> Tensor:
@@ -132,8 +129,11 @@ def _wide(x: Tensor) -> Tensor:
     return x.to(torch.promote_types(x.dtype, torch.float32))
 
 
-def _probabilities(q: Tensor, k: Tensor, lse: Tensor) -> Tensor:
-    return (_wide(_causal(q @ k.transpose(-1, -2))) - lse[..., None]).exp()
+def _probabilities(q: Tensor, k: Tensor) -> Tensor:
+    """Causal attention probabilities. Subtracting each row's largest logit
+    rather than its log-normalizer, which is rounded, keeps the probabilities
+    summing to one when the logits are large."""
+    return _wide(_causal(q @ k.transpose(-1, -2))).softmax(-1)
 
 
 def zeroing_attention(
@@ -159,7 +159,7 @@ def zeroing_attention(
         groups = query.shape[1] // key.shape[1]
         k = key.repeat_interleave(groups, 1)
         v = value.repeat_interleave(groups, 1)
-        o, _ = _CausalAttention.apply(q, k, v)
+        o = _CausalAttention.apply(q, k, v)
         if state.grad_probe is not None:
             return (o + state.grad_probe).transpose(1, 2), None
         layer = Layer(key[0], value[0])
