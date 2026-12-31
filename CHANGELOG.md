@@ -1,6 +1,14 @@
 # CHANGELOG
 
 
+## v2.19.0 (2026-12-31)
+
+### Features
+
+- SVD ([#673](https://github.com/EleutherAI/bergson/pull/673),
+  [`dc94484`](https://github.com/EleutherAI/bergson/commit/dc94484418d1f38569f142d553208c8a8a711419))
+
+
 ## v2.18.1 (2026-12-31)
 
 ### Performance Improvements
