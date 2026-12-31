@@ -78,6 +78,12 @@ Indicative performance of data attribution methods in the finetuning regime.
    * - `Qwen3-8B <https://huggingface.co/Qwen/Qwen3-8B>`_ LLM judge
      - 0.042 [0.031, 0.054]
      - 0.109 [0.073, 0.143]
+   * - KFAC (P-SIFT, SRHT projection 1048576)
+     - Not measured
+     - 0.362 [0.333, 0.389]
+   * - EKFAC (P-SIFT, SRHT projection 1048576)
+     - Not measured
+     - 0.353 [0.323, 0.379]
    * - KFAC (P-SIFT, SRHT projection 131072)
      - 0.041 [0.031, 0.052]
      - 0.195 [0.167, 0.221]
