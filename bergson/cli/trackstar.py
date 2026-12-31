@@ -150,6 +150,7 @@ def trackstar(index_cfg: IndexConfig, trackstar_cfg: TrackstarConfig):
         score_index_cfg.run_path = scores_path
         trackstar_cfg.score_cfg.query_path = query_path
         trackstar_cfg.score_cfg.higher_is_better = True
+        trackstar_cfg.score_cfg.resume = resume
         _validate(score_index_cfg)
         save_run_config(
             Score(

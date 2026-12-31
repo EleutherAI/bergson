@@ -2,6 +2,7 @@ import math
 from collections import defaultdict
 from dataclasses import dataclass, field, replace
 
+import numpy as np
 import torch
 import torch.distributed as dist
 import torch.nn as nn
@@ -54,6 +55,10 @@ class GradientCollector(HookCollectorBase):
     """Collect gradients into ``mod_grads`` without writing an on-disk index
     (e.g. batch-size probing or gradient inspection). No effect when a
     ``scorer`` is set, since scoring already skips the index."""
+
+    saved_losses: np.ndarray | None = None
+    """Every document's loss in a file all ranks share, which keeps those of an
+    interrupted run."""
 
     def setup(self) -> None:
         """
@@ -195,6 +200,8 @@ class GradientCollector(HookCollectorBase):
         self._collect_unrouted(len(indices))
         self.finalize_global_projection()
 
+        if self.saved_losses is not None:
+            self.saved_losses[indices] = losses.detach().float().cpu().numpy()
         if self.builder:
             self.builder(indices, self.mod_grads)
         if self.scorer:
@@ -211,6 +218,9 @@ class GradientCollector(HookCollectorBase):
         ), "cfg is required for GradientCollector"  # pleasing type checker
         if dist.is_initialized():
             dist.reduce(self.per_doc_losses, dst=0)
+        doc_losses = self.per_doc_losses.cpu().numpy()
+        if self.saved_losses is not None:
+            doc_losses = np.array(self.saved_losses)
 
         if self.builder:
             self.builder.teardown()
@@ -231,7 +241,7 @@ class GradientCollector(HookCollectorBase):
 
                 self.data = self.data.add_column(
                     "loss",
-                    self.per_doc_losses.cpu().numpy(),
+                    doc_losses,
                     feature=Value("float32"),
                     new_fingerprint="loss",
                 )

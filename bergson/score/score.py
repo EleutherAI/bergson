@@ -16,9 +16,10 @@ from bergson.collector.gradient_collectors import GradientCollector
 from bergson.config.config import IndexConfig, PreprocessConfig, ScoreConfig
 from bergson.config.config_io import load_subconfig
 from bergson.data import (
-    allocate_batches,
+    _allocate_batches_world,
     column_offsets,
     load_gradients,
+    load_scores,
     pad_and_tensor,
 )
 from bergson.distributed import (
@@ -61,6 +62,10 @@ from bergson.utils.worker_utils import (
     setup_data_pipeline,
     setup_model_and_peft,
 )
+
+RESUME_SETTINGS = "resume_settings.json"
+LOSSES = "losses.bin"
+"""Files an unfinished run keeps to resume from."""
 
 
 def get_query_grads(
@@ -277,6 +282,98 @@ def create_scorer(
     )
 
 
+def _resume_settings(
+    index_cfg: IndexConfig,
+    score_cfg: ScoreConfig,
+    preprocess_cfg: PreprocessConfig,
+    ds: Dataset,
+) -> dict[str, str]:
+    """The settings a run's scores depend on."""
+    unrelated = {
+        "run_path",
+        "overwrite",
+        "distributed",
+        "token_batch_size",
+        "max_batch_size",
+        "auto_batch_size",
+        "grad_checkpointing",
+        "fsdp",
+        "profile",
+        "batch_size",
+        "query_batch_size",
+        "resume",
+    }
+    settings = {"num_documents": str(len(ds))}
+    query_info = Path(score_cfg.query_path) / "info.json"
+    if query_info.exists():
+        settings["query"] = str(query_info.stat().st_mtime_ns)
+    for cfg in (index_cfg, score_cfg, preprocess_cfg):
+        for key, value in cfg.to_dict().items():
+            if key not in unrelated:
+                settings[f"{type(cfg).__name__}.{key}"] = str(value)
+    return settings
+
+
+def _prepare_resume(path: Path, settings: dict[str, str], resume: bool) -> None:
+    """Check that the interrupted run in ``path`` had the same ``settings``, or
+    clear its scores unless ``resume`` is set."""
+    file = path / RESUME_SETTINGS
+    if resume and file.exists():
+        done = json.loads(file.read_text())
+        changed = [k for k in settings | done if settings.get(k) != done.get(k)]
+        if changed:
+            raise ValueError(f"Cannot resume from {path}: {', '.join(changed)} changed")
+        return
+    for name in ("scores.bin", LOSSES):
+        (path / name).unlink(missing_ok=True)
+    file.write_text(json.dumps(settings))
+
+
+def _open_losses(path: Path, num_documents: int) -> np.memmap:
+    """Open the losses in ``path`` that every rank writes to."""
+    rank = dist.get_rank() if dist.is_initialized() else 0
+    if rank == 0 and not (path / LOSSES).exists():
+        np.zeros(num_documents, dtype=np.float32).tofile(path / LOSSES)
+    if dist.is_initialized():
+        dist.barrier()
+    return np.memmap(path / LOSSES, dtype=np.float32, mode="r+")
+
+
+def _unscored_documents(
+    path: Path, num_documents: int, query_range: tuple[int, int] | None
+) -> np.ndarray:
+    """The documents without a score for every query in ``query_range``."""
+    if not (path / "scores.bin").exists():
+        return np.arange(num_documents)
+    scores = load_scores(path)
+    missing = np.zeros(len(scores.mmap), dtype=np.int64)
+    for i in range(*(query_range or (0, scores.num_scores))):
+        missing |= ~scores.mmap[f"written_{i}"]
+    if scores.offsets is not None:
+        missing = np.diff(np.concatenate([[0], missing.cumsum()])[scores.offsets])
+    return np.flatnonzero(missing)
+
+
+def _batches_to_score(
+    ds: Dataset, index_cfg: IndexConfig, unscored: np.ndarray
+) -> list[list[int]]:
+    """This rank's share of the batches with ``unscored`` documents."""
+    rank = dist.get_rank() if dist.is_initialized() else 0
+    world_size = dist.get_world_size() if dist.is_initialized() else 1
+    allocation = _allocate_batches_world(
+        ds["length"][:],
+        index_cfg.token_batch_size,
+        world_size,
+        max_batch_size=index_cfg.max_batch_size,
+    )
+    batches = [batch for step in zip(*allocation) for batch in step]
+    missing = set(unscored.tolist())
+    todo = [batch for batch in batches if not missing.isdisjoint(batch)]
+    # Every rank needs the same number of batches, so score some again.
+    short = world_size if not todo else -len(todo) % world_size
+    return (todo + batches[:short])[rank::world_size]
+
+
 def score_worker(
     rank: int,  # global
     local_rank: int,  # local
@@ -347,12 +444,6 @@ def score_worker(
     )
     score_device = torch.device(get_device(local_rank))
 
-    kwargs["batches"] = allocate_batches(
-        ds["length"][:],
-        index_cfg.token_batch_size,
-        max_batch_size=index_cfg.max_batch_size,
-    )
-
     with open(Path(score_cfg.query_path) / "info.json") as f:
         num_queries = json.load(f)["num_grads"]
     qbs = score_cfg.query_batch_size
@@ -373,7 +464,16 @@ def score_worker(
         kwargs["preprocess_cfg"] = preprocess_cfg
         scorer_cfg = replace(preprocess_cfg, hessian_path=None)
 
-    for query_range in query_ranges:
+    path = index_cfg.partial_run_path
+    # Read before any rank writes, so that all of them make the same batches.
+    unscored = [_unscored_documents(path, len(ds), r) for r in query_ranges]
+    kwargs["saved_losses"] = _open_losses(path, len(ds))
+
+    for query_range, documents in zip(query_ranges, unscored):
+        # The last pass also saves the dataset
+        if not len(documents) and query_range != query_ranges[-1]:
+            continue
+        kwargs["batches"] = _batches_to_score(ds, index_cfg, documents)
         kwargs["scorer"] = create_scorer(
             index_cfg.partial_run_path,
             ds,
@@ -433,6 +533,9 @@ def token_influence_worker(
     create_processor(model, index_cfg, target_modules)
     device = torch.device(get_device(local_rank))
 
+    path = index_cfg.partial_run_path
+    batches = _batches_to_score(ds, index_cfg, _unscored_documents(path, len(ds), None))
+    saved_losses = _open_losses(path, len(ds))
     scorer = create_scorer(
         index_cfg.partial_run_path,
         ds,
@@ -458,12 +561,6 @@ def token_influence_worker(
         ),
     )
 
-    per_doc_losses = torch.zeros(len(ds), device=device, dtype=torch.float32)
-    batches = allocate_batches(
-        ds["length"][:],
-        index_cfg.token_batch_size,
-        max_batch_size=index_cfg.max_batch_size,
-    )
     influence_fn = {
         "output": output_token_influence,
         "input": partial(input_token_influence, window=score_cfg.input_window),
@@ -482,7 +579,7 @@ def token_influence_worker(
         rates, losses = influence_fn(
             model, x, y, directions, index_cfg, batch.get("advantage")
         )
-        per_doc_losses[indices] = losses
+        saved_losses[indices] = losses.detach().float().cpu().numpy()
         if score_cfg.token_influence == "output":
             # Row t of a ragged store is the loss on token t + 1.
             rates = torch.cat([rates, rates.new_zeros(rates[:, :1].shape)], dim=1)
@@ -507,12 +604,12 @@ def token_influence_worker(
 
     # The dataset beside the scores, as GradientCollector.teardown saves it.
     if dist.is_initialized():
-        dist.reduce(per_doc_losses, dst=0)
+        dist.barrier()
     if rank == 0:
         data = ds.remove_columns(["input_ids"]) if index_cfg.drop_columns else ds
         data = data.add_column(
             "loss",
-            per_doc_losses.cpu().numpy(),
+            np.array(saved_losses),
             feature=Value("float32"),
             new_fingerprint="loss",
         )
@@ -609,6 +706,13 @@ def score_dataset(
             f"reducing to nnode=1 and nproc_per_node={dist_cfg.nproc_per_node} for step"
         )
 
+    if dist_cfg.rank == 0:
+        _prepare_resume(
+            index_cfg.partial_run_path,
+            _resume_settings(index_cfg, score_cfg, preprocess_cfg, ds),
+            score_cfg.resume,
+        )
+
     launch_distributed_run(
         "score",
         token_influence_worker if forward_mode else score_worker,
@@ -617,6 +721,8 @@ def score_dataset(
     )
 
     if dist_cfg.rank == 0:
+        for name in (RESUME_SETTINGS, LOSSES):
+            (index_cfg.partial_run_path / name).unlink()
         shutil.move(index_cfg.partial_run_path, index_cfg.run_path)
 
     if dist_cfg.world_size < index_cfg.distributed.world_size:

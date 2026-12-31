@@ -183,6 +183,7 @@ def _trak_single(
         score_cfg = deepcopy(trak_cfg.score_cfg)
         score_cfg.query_path = query_path
         score_cfg.higher_is_better = True
+        score_cfg.resume = resume
         _validate(score_index_cfg)
         save_run_config(
             Score(score_cfg, score_index_cfg, preprocess_cfg),
