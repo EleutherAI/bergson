@@ -1,3 +1,5 @@
+from collections.abc import Callable
+
 from datasets import Dataset
 from transformers import PreTrainedModel
 
@@ -19,11 +21,12 @@ def collect_gradients(
     attention_cfgs: dict[str, AttentionConfig] | None = None,
     scorer: Scorer | None = None,
     preprocess_cfg: PreprocessConfig | None = None,
+    collector_cls: Callable[..., GradientCollector] = GradientCollector,
 ):
     """
     Compute gradients using the hooks specified in the GradientCollector.
     """
-    collector = GradientCollector(
+    collector = collector_cls(
         model=model.base_model,  # type: ignore
         cfg=cfg,
         processor=processor,

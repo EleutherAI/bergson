@@ -1,6 +1,7 @@
 import os
 import shutil
 from copy import deepcopy
+from functools import partial
 
 import numpy as np
 import torch
@@ -8,11 +9,13 @@ import torch.distributed as dist
 from datasets import Dataset
 
 from bergson.collection import collect_gradients
+from bergson.collector.low_rank import LowRankQueryCollector
 from bergson.config.config import (
     DataConfig,
     IndexConfig,
     PreprocessConfig,
     QuerySetConfig,
+    ScoreConfig,
 )
 from bergson.data import allocate_batches, load_gradients
 from bergson.distributed import (
@@ -24,6 +27,7 @@ from bergson.distributed import (
 from bergson.process_grads import normalize_flat_grad
 from bergson.utils.batch_size import maybe_auto_batch_size
 from bergson.utils.utils import (
+    convert_precision_to_torch,
     dist_backend,
     dist_device_id,
     get_device_index,
@@ -43,6 +47,7 @@ def build_worker(
     index_cfg: IndexConfig,
     preprocess_cfg: PreprocessConfig,
     ds: Dataset,
+    low_rank: ScoreConfig | None = None,
 ):
     """
     Build worker executed per rank to collect gradients to populate the
@@ -113,6 +118,19 @@ def build_worker(
         index_cfg.token_batch_size,
         max_batch_size=index_cfg.max_batch_size,
     )
+    if low_rank is not None:
+        assert low_rank.query_rank is not None
+        dtype = (
+            convert_precision_to_torch(low_rank.precision)
+            if low_rank.precision != "auto"
+            else None
+        )
+        kwargs["collector_cls"] = partial(
+            LowRankQueryCollector,
+            query_rank=low_rank.query_rank,
+            full_svd=low_rank.query_full_svd,
+            query_dtype=dtype,
+        )
     kwargs["batches"] = batches
     collect_gradients(**kwargs)
 
@@ -120,6 +138,8 @@ def build_worker(
 def build(
     index_cfg: IndexConfig,
     preprocess_cfg: PreprocessConfig,
+    *,
+    low_rank: ScoreConfig | None = None,
 ):
     """
     Convert a dataset to an on-disk index.
@@ -132,6 +152,9 @@ def build(
     preprocess_cfg : PreprocessConfig
         Preprocessing configuration for gradient normalization, preconditioning,
         and aggregation.
+    low_rank : ScoreConfig | None
+        For individual influence queries, solve and save factors during collection
+        using this rank, SVD method and score precision.
     """
     if index_cfg.debug:
         setup_reproducibility()
@@ -150,7 +173,7 @@ def build(
     launch_distributed_run(
         "build",
         build_worker,
-        [index_cfg, preprocess_cfg, ds],
+        [index_cfg, preprocess_cfg, ds, low_rank],
         dist_cfg,
     )
 

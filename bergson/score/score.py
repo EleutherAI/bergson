@@ -38,6 +38,7 @@ from bergson.hessians.preconditioner import (
 from bergson.process_grads import normalize_and_aggregate_grads
 from bergson.score.candidates import select_candidates
 from bergson.score.input_influence import ATTENTION, input_token_influence
+from bergson.score.low_rank_index import load_low_rank_queries
 from bergson.score.score_writer import (
     MemmapSequenceScoreWriter,
     MemmapTokenScoreWriter,
@@ -91,6 +92,10 @@ def get_query_grads(
 
     with open(query_path / "info.json", "r") as f:
         metadata = json.load(f)
+        if "query_rank" in metadata:
+            raise ValueError(
+                "Saved low-rank queries have no dense gradients. Use create_scorer."
+            )
         grad_sizes = metadata["grad_sizes"]
         target_modules = list(grad_sizes)
 
@@ -191,6 +196,71 @@ def create_scorer(
     Queries preconditioned with a factored Hessian, here or upstream, are cut to
     ``score_cfg.query_rank`` when it is set.
     """
+    if query_range is not None and score_cfg.score != "individual":
+        raise ValueError(
+            "query_batch_size requires score='individual': 'nearest' reduces "
+            "over all queries, which per-chunk passes would compute wrongly."
+        )
+
+    full_queries, query_low_rank, num_queries, index_transform = _prepare_queries(
+        score_cfg, preprocess_cfg, device, dtype, query_range
+    )
+    modules = score_cfg.modules
+    if score_cfg.score == "nearest":
+        # 'nearest' maxes over all queries, producing a single column.
+        num_scores = 1
+    else:
+        num_scores = num_queries_total if num_queries_total is not None else num_queries
+    if span_column is not None:
+        writer = MemmapTokenScoreWriter.from_spans(
+            path,
+            data,
+            num_scores,
+            span_column,
+            TOKEN_INFLUENCE_SHIFT[score_cfg.token_influence],
+            dtype=dtype,
+        )
+    elif attribute_tokens:
+        writer = MemmapTokenScoreWriter.from_dataset(
+            path,
+            data,
+            num_scores,
+            dtype=dtype,
+        )
+    else:
+        writer = MemmapSequenceScoreWriter(path, len(data), num_scores, dtype=dtype)
+
+    return Scorer(
+        query_grads=full_queries,
+        modules=modules,
+        writer=writer,
+        device=device,
+        dtype=dtype,
+        unit_normalize=preprocess_cfg.unit_normalize,
+        score_mode=score_cfg.score,
+        attribute_tokens=attribute_tokens,
+        index_transform=index_transform,
+        query_offset=query_range[0] if query_range is not None else 0,
+        query_low_rank=query_low_rank,
+    )
+
+
+def _prepare_queries(
+    score_cfg: ScoreConfig,
+    preprocess_cfg: PreprocessConfig,
+    device: torch.device,
+    dtype: torch.dtype,
+    query_range: tuple[int, int] | None,
+):
+    """Prepare dense queries or map factors already solved at build time."""
+    path = Path(score_cfg.query_path)
+    if (path / "query_factors.bin").is_file():
+        info = json.loads((path / "info.json").read_text())
+        dense, factors, count = load_low_rank_queries(
+            score_cfg, preprocess_cfg, info, query_range
+        )
+        return dense, factors, count, None
+
     query_grads, query_preprocess_cfg = get_query_grads(score_cfg, query_range)
 
     # Load hessian: H^(-1/2) for split, H^(-1) for one-sided.
@@ -235,12 +305,6 @@ def create_scorer(
             "query_batch_size requires aggregation='none': aggregation mixes "
             "gradients across queries, which a row slice would corrupt."
         )
-    if query_range is not None and score_cfg.score != "individual":
-        raise ValueError(
-            "query_batch_size requires score='individual': 'nearest' reduces "
-            "over all queries, which per-chunk passes would compute wrongly."
-        )
-
     rank = score_cfg.query_rank
     shapes = _factored_shapes(score_cfg, preconditioner) if rank else {}
 
@@ -277,43 +341,7 @@ def create_scorer(
             left, right = low_rank_query(grad, shape, rank, score_cfg.query_full_svd)
             query_low_rank[name] = (left.to(dtype), right.to(dtype))
 
-    if score_cfg.score == "nearest":
-        # 'nearest' maxes over all queries, producing a single column.
-        num_scores = 1
-    else:
-        num_scores = num_queries_total if num_queries_total is not None else num_queries
-    if span_column is not None:
-        writer = MemmapTokenScoreWriter.from_spans(
-            path,
-            data,
-            num_scores,
-            span_column,
-            TOKEN_INFLUENCE_SHIFT[score_cfg.token_influence],
-            dtype=dtype,
-        )
-    elif attribute_tokens:
-        writer = MemmapTokenScoreWriter.from_dataset(
-            path,
-            data,
-            num_scores,
-            dtype=dtype,
-        )
-    else:
-        writer = MemmapSequenceScoreWriter(path, len(data), num_scores, dtype=dtype)
-
-    return Scorer(
-        query_grads=full_queries,
-        modules=modules,
-        writer=writer,
-        device=device,
-        dtype=dtype,
-        unit_normalize=preprocess_cfg.unit_normalize,
-        score_mode=score_cfg.score,
-        attribute_tokens=attribute_tokens,
-        index_transform=index_transform,
-        query_offset=query_range[0] if query_range is not None else 0,
-        query_low_rank=query_low_rank,
-    )
+    return full_queries, query_low_rank, num_queries, index_transform
 
 
 def score_worker(
@@ -620,7 +648,10 @@ def score_dataset(
             f"token_influence={score_cfg.token_influence!r}."
         )
     if forward_mode:
-        if score_cfg.query_rank:
+        if (
+            score_cfg.query_rank
+            or (Path(score_cfg.query_path) / "query_factors.bin").is_file()
+        ):
             raise ValueError("query_rank needs score_cfg.token_influence='gradient'.")
         check_token_influence_supported(
             index_cfg, preprocess_cfg, score_cfg.token_influence

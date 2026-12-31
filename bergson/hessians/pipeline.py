@@ -10,7 +10,7 @@ import numpy as np
 import torch
 from safetensors import safe_open
 
-from ..build import build_query
+from ..build import build, build_query
 from ..cli.commands import Score
 from ..config.config import (
     AstraConfig,
@@ -65,9 +65,9 @@ def hessian_pipeline(
 ):
     """Run the full Hessian-preconditioned influence pipeline.
 
-    1. Build mean query gradient.
+    1. Prepare queries, deferring their collection when saving low-rank factors.
     2. Fit Hessian factors (kfac, tkfac, shampoo) on the training dataset.
-    3. Apply the inverse Hessian to the mean query gradient, refining it with
+    3. Apply the inverse Hessian to the query gradients, refining them with
        ASTRA when ``hessian_pipeline_cfg.astra.num_steps > 0``.
     4. Score each training example against the transformed query gradient.
     """
@@ -105,8 +105,49 @@ def hessian_pipeline(
     # ── Step 1: Build query gradient(s) ───────────────────────────────────
     query_set_cfg = hessian_pipeline_cfg.query
     aggregation = query_set_cfg.aggregation
-    print(f"Step 1/4: Building query gradient(s) (aggregation={aggregation})...")
-    if query_set_cfg.path:
+    limit = hessian_pipeline_cfg.max_fit_documents
+    if limit < 0:
+        raise ValueError("max_fit_documents must be nonnegative")
+    save_factors = hessian_pipeline_cfg.save_low_rank_queries
+    print(f"Step 1/4: Preparing query gradient(s) (aggregation={aggregation})...")
+    if save_factors:
+        if not score_cfg.query_rank or score_cfg.query_rank < 1:
+            raise ValueError(
+                "save_low_rank_queries requires a positive score_cfg.query_rank"
+            )
+        if (
+            query_set_cfg.path
+            or aggregation != "none"
+            or query_set_cfg.contrast
+            or query_set_cfg.span_column
+        ):
+            raise ValueError(
+                "save_low_rank_queries requires individual queries from a dataset"
+            )
+        if (
+            index_cfg.projection_dim
+            or index_cfg.projection_target == "global"
+            or hessian_pipeline_cfg.astra.num_steps
+        ):
+            raise ValueError(
+                "save_low_rank_queries does not support projection or ASTRA"
+            )
+        if preprocess_cfg.hessian_path or preprocess_cfg.aggregation != "none":
+            raise ValueError(
+                "Saved queries already include the inverse Hessian and require "
+                "preprocess_cfg.aggregation='none'."
+            )
+        if hessian_pipeline_cfg.inversion_cfg.inversion == "factored_tikhonov":
+            raise ValueError("save_low_rank_queries does not support factored_tikhonov")
+        if (
+            index_cfg.attribute_tokens or index_cfg.data.span_column
+        ) and score_cfg.token_influence != "gradient":
+            raise ValueError(
+                "save_low_rank_queries requires token_influence='gradient' "
+                "for tokens or spans"
+            )
+        print("  Collecting queries after the fit to save only the solved factors.")
+    elif query_set_cfg.path:
         query_path = query_set_cfg.path
         print(f"  using the existing query index at {query_path}")
     elif not _step_complete(query_path, resume):
@@ -133,11 +174,33 @@ def hessian_pipeline(
                 hessian_index_cfg.projection_dim = 0
             _validate(hessian_index_cfg)
 
-            approximate_hessians(hessian_index_cfg, hessian_cfg)
+            approximate_hessians(
+                hessian_index_cfg, hessian_cfg, max_fit_documents=limit
+            )
 
-    # ── Step 3: Apply inverse Hessian to the mean query gradient ──────────
-    print(f"Step 3/4: Applying {method} inverse Hessian to mean query gradient...")
-    if not _step_complete(transformed_query_path, resume):
+    # ── Step 3: Apply inverse Hessian to query gradients ──────────
+    print(f"Step 3/4: Applying {method} inverse Hessian to query gradients...")
+    build_transformed = not _step_complete(transformed_query_path, resume)
+    if build_transformed and save_factors:
+        with _timed("step3_build_low_rank_queries", durations):
+            query_cfg = replace(
+                index_cfg,
+                run_path=transformed_query_path,
+                data=query_set_cfg.to_data(),
+                attribute_tokens=False,
+                auto_batch_size=False,
+            )
+            _validate(query_cfg)
+            build(
+                query_cfg,
+                PreprocessConfig(
+                    hessian_path=f"{hessian_path}/{method}",
+                    ev_correction=hessian_cfg.ev_correction,
+                    inversion_cfg=hessian_pipeline_cfg.inversion_cfg,
+                ),
+                low_rank=score_cfg,
+            )
+    elif build_transformed:
         hessian_method_path = f"{hessian_path}/{method}"
         # Written to .part and promoted below, so an interrupted apply reruns.
         ekfac_cfg = EkfacConfig(

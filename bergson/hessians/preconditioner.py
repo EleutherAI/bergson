@@ -480,6 +480,70 @@ class FactoredPreconditioner:
         return rotated
 
 
+class MappedFactors:
+    """Read a factored Hessian shared by data-parallel query workers on one node.
+
+    Keep the safetensors mappings on CPU. Different ranks can solve different
+    experts without issuing collectives from inside their backward hooks.
+    """
+
+    def __init__(self, path: Path, inversion: InversionConfig, ev_correction: bool):
+        if inversion.inversion == "factored_tikhonov":
+            raise ValueError("Streaming queries do not support factored_tikhonov")
+        self.inversion = inversion
+        self.parts: list[list[dict[str, Tensor]]] = []
+        for subdir in (
+            "eigen_activation_sharded",
+            "eigen_gradient_sharded",
+            "eigenvalue_correction_sharded" if ev_correction else "eigenvalue_sharded",
+        ):
+            files = list((path / subdir).glob("shard_*.safetensors"))
+            expected = [
+                path / subdir / f"shard_{j}.safetensors" for j in range(len(files))
+            ]
+            if not files or set(files) != set(expected):
+                raise ValueError(f"Missing or misnumbered shards in {subdir}")
+            self.parts.append([load_file(p, device="cpu") for p in expected])
+        if len(set(map(len, self.parts))) != 1:
+            raise ValueError("Inconsistent shard counts")
+
+    def check(self, name: str, o: int, i: int) -> None:
+        for shards, (rows, cols) in zip(
+            self.parts, [(i, i), (o, o), (o, i)], strict=True
+        ):
+            if any(name not in part for part in shards):
+                raise ValueError(f"Missing EKFAC factors for {name}")
+            pieces = [part[name] for part in shards]
+            if (
+                any(p.ndim != 2 or p.shape[1] != cols for p in pieces)
+                or sum(p.shape[0] for p in pieces) != rows
+            ):
+                raise ValueError(f"Incomplete EKFAC factors for {name}")
+
+    @torch.no_grad()
+    def solve(self, name: str, flat: Tensor) -> Tensor:
+        def assemble(shards):
+            parts = [s[name] for s in shards]
+            result = flat.new_empty(
+                (sum(len(p) for p in parts), parts[0].shape[1]), dtype=torch.float32
+            )
+            offset = 0
+            for part in parts:
+                result.narrow(0, offset, len(part)).copy_(part)
+                offset += len(part)
+            return {name: result}
+
+        a, g, lam = self.parts
+        module = FactoredPreconditioner(
+            assemble(a),
+            assemble(g),
+            assemble(lam),
+            inversion_cfg=self.inversion,
+            sharded=False,
+        )
+        return module.apply({name: flat})[name]
+
+
 class DiagonalFactoredPreconditioner:
     """Elementwise eigenfunctions on the preconditioned Hessian's diagonal
     (the Adam/AdamW variant, Bae et al. 2024, App. C and D.2):
