@@ -13,6 +13,7 @@ Every method scores the same 50 test chunks (`test[0:50]`). We report the QLD an
 | MAGIC (per-query) | 0.100 | [0.090, 0.112] | 0.931 | [0.925, 0.936] | 0.933 | 0.804 | 0.970 | 50/50 |
 | Unrolled Gauss-Newton | 0.084 | [0.072, 0.096] | 0.819 | [0.806, 0.829] | 0.829 | 0.651 | 0.912 | 50/50 |
 | MAGIC (cross-seed) | 0.098 | [0.087, 0.110] | 0.829 | [0.815, 0.840] | 0.836 | 0.658 | 0.932 | 50/50 |
+| ASTRA-SOURCE (Adam) | 0.077 | [0.066, 0.090] | 0.702 | [0.683, 0.718] | 0.704 | 0.524 | 0.847 | 50/50 |
 | EKFAC + CG | 0.077 | [0.066, 0.089] | 0.685 | [0.664, 0.702] | 0.699 | 0.457 | 0.805 | 50/50 |
 | EKFAC + ASTRA | 0.076 | [0.064, 0.089] | 0.605 | [0.581, 0.625] | 0.614 | 0.201 | 0.811 | 50/50 |
 | Eigenvalue-corrected Shampoo + ASTRA | 0.072 | [0.061, 0.085] | 0.625 | [0.604, 0.643] | 0.644 | 0.095 | 0.805 | 49/50 |
@@ -26,18 +27,20 @@ Every method scores the same 50 test chunks (`test[0:50]`). We report the QLD an
 | [Gemma Scope 2](https://huggingface.co/google/gemma-scope-2-27b-pt) SAE feature similarity | 0.053 | [0.040, 0.067] | 0.165 | [0.129, 0.200] | 0.162 | -0.101 | 0.427 | 22/50 |
 | [Qwen3-Embedding-8B](https://huggingface.co/spaces/mteb/leaderboard) semantic search | 0.049 | [0.038, 0.061] | 0.132 | [0.093, 0.169] | 0.132 | -0.119 | 0.483 | 17/50 |
 | Jina v5 semantic search | 0.046 | [0.035, 0.059] | 0.124 | [0.087, 0.160] | 0.115 | -0.108 | 0.483 | 11/50 |
-| TrackStar (no optimizer correction, projection 64) | 0.045 | [0.036, 0.055] | 0.276 | [0.252, 0.299] | 0.280 | -0.017 | 0.487 | 42/50 |
-| TrackStar (Adam, projection 64) | 0.043 | [0.034, 0.052] | 0.242 | [0.216, 0.267] | 0.249 | -0.072 | 0.392 | 36/50 |
+| TrackStar (no optimizer correction, projection 196608) | 0.045 | [0.036, 0.055] | 0.276 | [0.252, 0.299] | 0.280 | -0.017 | 0.487 | 42/50 |
+| TrackStar (Adam, projection 196608) | 0.043 | [0.034, 0.052] | 0.242 | [0.216, 0.267] | 0.249 | -0.072 | 0.392 | 36/50 |
 | [Qwen3-8B](https://huggingface.co/Qwen/Qwen3-8B) LLM judge | 0.042 | [0.031, 0.054] | 0.109 | [0.073, 0.143] | 0.082 | -0.100 | 0.470 | 11/50 |
+| KFAC (P-SIFT, SRHT projection 1048576) | Not measured | — | 0.362 | [0.333, 0.389] | — | — | — | 49/50 |
+| EKFAC (P-SIFT, SRHT projection 1048576) | Not measured | — | 0.353 | [0.323, 0.379] | — | — | — | 43/50 |
 | KFAC (P-SIFT, SRHT projection 131072) | 0.041 | [0.031, 0.052] | 0.195 | [0.167, 0.221] | 0.198 | -0.110 | 0.464 | 26/50 |
 | EKFAC (P-SIFT, SRHT projection 131072) | 0.041 | [0.031, 0.052] | 0.189 | [0.160, 0.216] | 0.200 | -0.106 | 0.444 | 25/50 |
-| TrackStar (no optimizer correction, projection 32) | 0.035 | [0.027, 0.044] | 0.194 | [0.171, 0.216] | 0.195 | -0.098 | 0.455 | 25/50 |
-| TrackStar (Adam, projection 32) | 0.032 | [0.025, 0.041] | 0.182 | [0.156, 0.209] | 0.191 | -0.074 | 0.458 | 24/50 |
+| TrackStar (no optimizer correction, projection 49152) | 0.035 | [0.027, 0.044] | 0.194 | [0.171, 0.216] | 0.195 | -0.098 | 0.455 | 25/50 |
+| TrackStar (Adam, projection 49152) | 0.032 | [0.025, 0.041] | 0.182 | [0.156, 0.209] | 0.191 | -0.074 | 0.458 | 24/50 |
 | TRAK (8-model ensemble) | 0.032 | [0.024, 0.040] | 0.138 | [0.111, 0.165] | 0.141 | -0.131 | 0.430 | 13/50 |
 | SOURCE | 0.022 | [0.017, 0.027] | 0.165 | [0.138, 0.191] | 0.171 | -0.120 | 0.419 | 16/50 |
-| TrackStar (no optimizer correction, projection 16) | 0.022 | [0.016, 0.028] | 0.120 | [0.090, 0.149] | 0.116 | -0.091 | 0.314 | 12/50 |
+| TrackStar (no optimizer correction, projection 12288) | 0.022 | [0.016, 0.028] | 0.120 | [0.090, 0.149] | 0.116 | -0.091 | 0.314 | 12/50 |
 | Gradient cosine similarity | 0.021 | [0.016, 0.027] | 0.156 | [0.131, 0.181] | 0.154 | -0.142 | 0.396 | 15/50 |
-| TrackStar (Adam, projection 16) | 0.020 | [0.014, 0.026] | 0.114 | [0.084, 0.143] | 0.087 | -0.104 | 0.330 | 13/50 |
+| TrackStar (Adam, projection 12288) | 0.020 | [0.014, 0.026] | 0.114 | [0.084, 0.143] | 0.087 | -0.104 | 0.330 | 13/50 |
 | Gradient dot product | 0.019 | [0.015, 0.024] | 0.156 | [0.130, 0.180] | 0.151 | -0.138 | 0.390 | 16/50 |
 | Projected gradient cosine similarity | 0.016 | [0.012, 0.020] | 0.132 | [0.103, 0.159] | 0.133 | -0.214 | 0.360 | 13/50 |
 | Activation similarity (activation covariance preconditioner) | 0.055 | [0.043, 0.069] | 0.157 | [0.120, 0.192] | 0.152 | -0.110 | 0.476 | 19/50 |
@@ -56,6 +59,8 @@ EKFAC + ASTRA takes queries 15 and 44 from the lr 1e-6 step of `ekfac_astra.yaml
 
 The ASTRA lr should be tuned on the query.
 
+ASTRA-SOURCE (Adam) is `astra_source.yaml`: the SOURCE (Adam) row with each segment's EKFAC solve refined by 300 ASTRA steps (momentum 0.9, 16 chunks per step, step size decayed by 0.9 every 100 steps). Its step size 1e-4 has the lowest mean final / |step-0| ASTRA objective on the held-out queries `test[50:60]` among 3e-3, 1e-3, 3e-4, 1e-4, 3e-5 and 1e-5; the three larger values diverged on some held-out queries. On the 50 scored queries every solve ended below its starting objective.
+
 LiSSA is `lissa.yaml`, the influence function of Bae et al. (2022): each query's damped Gauss-Newton Hessian inverse `(G + 0.01 I)^-1 q`, estimated by LiSSA with the paper's Transformer settings (5,000 terms, 5 repeats) on fresh 8-chunk batches, with each chunk's loss the mean over its tokens as in the paper; the scale 50 is the smallest of the paper's grid (10 to 500) that stays bounded over 5,000 terms (10 and 25 diverge on some queries). At depth 5,000 the estimates have not fully converged: their norm still changes by 5.8% (median) over the last 500 terms. It ran 25.4 h on 8 A40s.
 
 KFAC (P-SIFT, SRHT projection 131072) and EKFAC (P-SIFT, SRHT projection 131072) are `kfac_psift.yaml` and `ekfac_psift.yaml`: the factors and damping of `kfac.yaml` and `ekfac.yaml`, with `H^-1/2` applied to both the training and query gradients, each module's result sketched by a subsampled randomized Hadamard transform and summed into one 131072-entry vector, and the two sketches scored by their dot product. Without projection these scores equal the KFAC and EKFAC scores (largest difference 1.3e-7 of the largest score).
@@ -71,9 +76,9 @@ The sketch adds noise of standard deviation `sqrt(E(z,z) E(q,q) / k)` to each in
 | 262144 | 0.176 [0.130, 0.225] | 0.244 [0.211, 0.273] | 0.170 [0.124, 0.219] | 0.237 [0.206, 0.266] |
 | 1048576 | 0.633 [0.550, 0.714] | 0.362 [0.333, 0.389] | 0.578 [0.496, 0.660] | 0.353 [0.323, 0.379] |
 
-Unprojected KFAC and EKFAC have LDS 0.420 [0.391, 0.446] and 0.454 [0.426, 0.479]. The index stores one 131072-entry float32 vector per chunk (2.4 GB). Applying `H^-1` to the query only and storing the raw training gradients makes the noise scale with `||g_z|| ||H^-1 g_q||` instead: at k = 1048576 that detects 0.084 [0.058, 0.112] of the top 1% and reaches LDS 0.195 [0.168, 0.221].
+Unprojected KFAC and EKFAC have LDS 0.420 [0.391, 0.446] and 0.454 [0.426, 0.479]. The index stores one float32 vector per chunk: 2.4 GB at k = 131072 and 19 GB at k = 1048576. For the 1048576 rows, set `projection_dim: 1048576` in `kfac_psift.yaml` and `ekfac_psift.yaml`. Applying `H^-1` to the query only and storing the raw training gradients makes the noise scale with `||g_z|| ||H^-1 g_q||` instead: at k = 1048576 that detects 0.084 [0.058, 0.112] of the top 1% and reaches LDS 0.195 [0.168, 0.221].
 
-TrackStar is swept over projection dims 16/32/64 (per-module random projection of the gradients), plain and Adam-normalized.
+TrackStar randomly projects each of the 48 modules' gradients to p x p and is swept over `projection_dim` p = 16, 32 and 64, plain and Adam-normalized. The projection sizes in the table are the total entries per chunk, 48 p^2: 12288, 49152 and 196608.
 
 TRAK follows Park et al. (2023): eight GPT-2 models trained on independent random 50% subsets of the training set (`trak_ensemble/train_s*.yaml`, seeds 101-104), scored by `trak.yaml` with one global random projection (dim 4096, a different seed per member) of the negative log-odds gradients whitened by the undamped Gram over the training set, each member's scores scale-normalized by the mean absolute entry of its inverse Gram, averaged, and weighted by the members' mean 1 - p.
 
@@ -102,9 +107,10 @@ bergson examples/gpt2_wikitext_leaderboard/kfac.yaml
 bergson examples/gpt2_wikitext_leaderboard/kfac_psift.yaml
 bergson examples/gpt2_wikitext_leaderboard/ekfac_psift.yaml
 bergson examples/gpt2_wikitext_leaderboard/shampoo.yaml
-bergson examples/gpt2_wikitext_leaderboard/trackstar.yaml       # projection 16/32/64
-bergson examples/gpt2_wikitext_leaderboard/trackstar_adam.yaml  # projection 16/32/64
+bergson examples/gpt2_wikitext_leaderboard/trackstar.yaml       # projection_dim 16/32/64
+bergson examples/gpt2_wikitext_leaderboard/trackstar_adam.yaml  # projection_dim 16/32/64
 bergson examples/gpt2_wikitext_leaderboard/source.yaml          # plain and Adam-preconditioned
+bergson examples/gpt2_wikitext_leaderboard/astra_source.yaml    # Adam-preconditioned SOURCE refined by ASTRA
 for i in 0 1 2 3; do bergson examples/gpt2_wikitext_leaderboard/trak_ensemble/train_s$i.yaml; done           # eight 50%-subset models
 bergson examples/gpt2_wikitext_leaderboard/trak.yaml                # scores the eight subset models and averages them
 bergson examples/gpt2_wikitext_leaderboard/gradient_cosine.yaml # full and projected gradients
@@ -126,11 +132,11 @@ python examples/gpt2_wikitext_leaderboard/lds_from_bank.py --validation runs/com
 for m in ekfac lissa ekfac_astra_cg ekfac_astra_exact_replication ekfac_astra kfac kfac_psift ekfac_psift shampoo trackstar_p16 trackstar_p32 trackstar_p64 trackstar_adam_p16 trackstar_adam_p32 trackstar_adam_p64 gradient_cosine gradient_cosine_projected gradient_dot; do python examples/gpt2_wikitext_leaderboard/lds_from_bank.py --sign grad --scores runs/compare_wikitext/$m/scores --bank runs/compare_wikitext/random --out runs/compare_wikitext/lds_$m.json; done
 python examples/gpt2_wikitext_leaderboard/lds_from_bank.py --sign grad --scores runs/compare_wikitext/trak/scores --bank runs/compare_wikitext/random --out runs/compare_wikitext/lds_trak_ens.json
 for b in bm25 semantic qwen3 sae activation activation_ekfac activation_ekfac_p64 llm_judge; do python examples/gpt2_wikitext_leaderboard/lds_from_bank.py --sign loss --scores runs/compare_wikitext/baselines/${b}_scores/scores --bank runs/compare_wikitext/random --out runs/compare_wikitext/lds_$b.json; done
-for m in unrolled_gauss_newton source source_adam; do python examples/gpt2_wikitext_leaderboard/lds_from_bank.py --sign loss --scores runs/compare_wikitext/$m/scores --bank runs/compare_wikitext/random --out runs/compare_wikitext/lds_$m.json; done
+for m in unrolled_gauss_newton source source_adam astra_source_adam; do python examples/gpt2_wikitext_leaderboard/lds_from_bank.py --sign loss --scores runs/compare_wikitext/$m/scores --bank runs/compare_wikitext/random --out runs/compare_wikitext/lds_$m.json; done
 python examples/gpt2_wikitext_leaderboard/qld_from_filters.py runs/compare_wikitext runs/compare_wikitext/random
 python examples/gpt2_wikitext_leaderboard/lds_tables.py runs/compare_wikitext
 ```
 
 ## Notes
 
-EKFAC, KFAC, Eigenvalue-corrected Shampoo, TRAK, TrackStar and gradient dot-product scores are influence-signed (higher = proponent) and MAGIC and SOURCE loss-signed, hence `--sign`; the baseline scripts already write loss-signed matrices (negated similarity), so their score directories need no sign flip. `filters/` reuses the bank's random retrains as the matched control.
+EKFAC, KFAC, Eigenvalue-corrected Shampoo, TRAK, TrackStar and gradient dot-product scores are influence-signed (higher = proponent) and MAGIC, SOURCE and ASTRA-SOURCE loss-signed, hence `--sign`; the baseline scripts already write loss-signed matrices (negated similarity), so their score directories need no sign flip. `filters/` reuses the bank's random retrains as the matched control.

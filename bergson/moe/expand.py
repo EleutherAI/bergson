@@ -60,8 +60,13 @@ class ExpertLinear(nn.Module):
         )
 
     @property
+    def fused_weight(self) -> Tensor:
+        """The parameter holding every expert's weights."""
+        return getattr(self._experts, self.weight_name)
+
+    @property
     def weight(self) -> Tensor:
-        return getattr(self._experts, self.weight_name)[self.expert_idx]
+        return self.fused_weight[self.expert_idx]
 
     @property
     def bias(self) -> Tensor | None:

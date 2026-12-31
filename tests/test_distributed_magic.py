@@ -8,6 +8,8 @@ control for the gradient-clipping test.
 Requires at least 2 CUDA devices.
 """
 
+from pathlib import Path
+
 import pytest
 import torch
 
@@ -21,23 +23,14 @@ from bergson.config.validation import LDSConfig
 from bergson.data import load_scores_loss_signed
 from bergson.magic.cli import MagicConfig, run_magic
 
-# Tests consuming the module-scoped noclip_scores fixture must run on the same
-# xdist worker or each worker recomputes the two no-clip runs. Tests that don't
-# use the fixture stay unmarked so they can run in parallel with the group,
-# which is the suite's wall-clock critical path.
-shares_noclip_runs = pytest.mark.xdist_group("distributed_magic")
+from .multi_gpu import requires_gpus
 
 # Config default lr (1e-5) gives scores ~1e-6, too small to separate a
 # world-size gradient-sync bug from fp32 noise.
 _LR_SCHEDULE = LRScheduleConfig(lr=8e-4)
 
-# tiny-Phi3 grad norms on this data are ~0.35, so 0.2 clips on every step.
-MAX_GRAD_NORM = 0.2
-
-requires_multi_gpu = pytest.mark.skipif(
-    not torch.cuda.is_available() or torch.cuda.device_count() < 2,
-    reason="Requires at least 2 CUDA devices",
-)
+# tiny-Phi3 grad norms on this data are ~0.35, so 0.1 clips on every step.
+MAX_GRAD_NORM = 0.1
 
 
 def magic_cfg(
@@ -52,7 +45,7 @@ def magic_cfg(
     data = DataConfig(
         dataset="Salesforce/wikitext",
         subset="wikitext-2-raw-v1",
-        split="train[:64]",
+        split="train[:32]",
         chunk_length=32,
     )
     # Single query doc: query.aggregation="none" runs one backward per query, which
@@ -84,18 +77,27 @@ def magic_cfg(
 
 
 @pytest.fixture(scope="module")
-def noclip_scores(tmp_path_factory) -> dict[str, torch.Tensor]:
-    """DDP and FSDP attribution scores without gradient clipping."""
-    tmpdir = tmp_path_factory.mktemp("magic_noclip")
-    scores = {}
+def noclip_runs(tmp_path_factory) -> Path:
+    """DDP and FSDP runs without gradient clipping. The FSDP run also saves its
+    optimizer state."""
+    root = tmp_path_factory.mktemp("magic_noclip")
     for mode, fsdp in [("ddp", False), ("fsdp", True)]:
-        run_magic(magic_cfg(f"{tmpdir}/{mode}", fsdp=fsdp, clip=False))
-        scores[mode] = load_scores_loss_signed(f"{tmpdir}/{mode}/scores")[0]
-    return scores
+        cfg = magic_cfg(f"{root}/{mode}", fsdp=fsdp, clip=False)
+        cfg.save_optimizer_state = fsdp
+        run_magic(cfg)
+    return root
 
 
-@requires_multi_gpu
-@shares_noclip_runs
+@pytest.fixture(scope="module")
+def noclip_scores(noclip_runs) -> dict[str, torch.Tensor]:
+    """DDP and FSDP attribution scores without gradient clipping."""
+    return {
+        mode: load_scores_loss_signed(f"{noclip_runs}/{mode}/scores")[0]
+        for mode in ("ddp", "fsdp")
+    }
+
+
+@requires_gpus(2)
 def test_fsdp_ddp_scores_match(noclip_scores):
     """FSDP and DDP should produce equivalent attribution scores."""
     ddp_scores = noclip_scores["ddp"]
@@ -122,8 +124,7 @@ def test_fsdp_ddp_scores_match(noclip_scores):
         )
 
 
-@requires_multi_gpu
-@shares_noclip_runs
+@requires_gpus(2)
 def test_fsdp_ddp_scores_match_with_grad_clipping(noclip_scores, tmp_path):
     """Gradient clipping is consistent across FSDP shards and DDP replicas.
 
@@ -160,8 +161,7 @@ def test_fsdp_ddp_scores_match_with_grad_clipping(noclip_scores, tmp_path):
     )
 
 
-@requires_multi_gpu
-@shares_noclip_runs
+@requires_gpus(2)
 def test_grad_accum_matches_full_batch(noclip_scores, tmp_path):
     """grad_accum_steps > 1 must not change the trajectory or the metagradient.
 
@@ -201,7 +201,7 @@ def test_grad_accum_matches_full_batch(noclip_scores, tmp_path):
     )
 
 
-@requires_multi_gpu
+@requires_gpus(2)
 def test_grad_accum_matches_across_fsdp_ddp_under_dropout(tmp_path):
     """Micro-batched attribution stays shard-correct when the model is stochastic.
 
@@ -260,8 +260,8 @@ def test_grad_accum_matches_across_fsdp_ddp_under_dropout(tmp_path):
     )
 
 
-@requires_multi_gpu
-def test_save_optimizer_state_completes_under_fsdp(tmp_path):
+@requires_gpus(2)
+def test_save_optimizer_state_completes_under_fsdp(noclip_runs):
     """save_optimizer_state must not hang under FSDP.
 
     Gathering each rank's sharded second moments (DTensor.full_tensor()) is a
@@ -270,17 +270,13 @@ def test_save_optimizer_state_completes_under_fsdp(tmp_path):
     hangs instead of failing cleanly, since the rank-0 all-gather then waits
     forever for peers that never join it.
     """
-    cfg = magic_cfg(f"{tmp_path}/fsdp_opt", fsdp=True, clip=False)
-    cfg.save_optimizer_state = True
-    run_magic(cfg)
-
-    optimizer_pt = torch.load(f"{tmp_path}/fsdp_opt/optimizer.pt", weights_only=False)
+    optimizer_pt = torch.load(f"{noclip_runs}/fsdp/optimizer.pt", weights_only=False)
     assert optimizer_pt["state"], "optimizer.pt has no second-moment entries"
     for entry in optimizer_pt["state"].values():
         assert torch.isfinite(entry["exp_avg_sq"]).all()
 
 
-@requires_multi_gpu
+@requires_gpus(2)
 @pytest.mark.parametrize("peft", ["", "r=4,target_modules=qkv_proj|o_proj"])
 def test_fsdp_save_models_matches_ddp(tmp_path, peft):
     """save_models under FSDP writes the gathered weights, not one rank's shard."""

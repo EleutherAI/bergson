@@ -1,6 +1,58 @@
 # CHANGELOG
 
 
+## v2.19.2 (2026-12-31)
+
+### Performance Improvements
+
+- Score very long rollouts directly against low-rank queries
+  ([#686](https://github.com/EleutherAI/bergson/pull/686),
+  [`b056624`](https://github.com/EleutherAI/bergson/commit/b0566247c2e3f4f199773fa3d2b9f93cb50d77e0))
+
+
+## v2.19.1 (2026-12-31)
+
+### Documentation
+
+- Add gradient stores page ([#682](https://github.com/EleutherAI/bergson/pull/682),
+  [`c0e41c2`](https://github.com/EleutherAI/bergson/commit/c0e41c2c752fb71fcc5b63d263f0ed5c716fc1b3))
+
+- Document low-rank SVD query gradients ([#685](https://github.com/EleutherAI/bergson/pull/685),
+  [`e6c475a`](https://github.com/EleutherAI/bergson/commit/e6c475a14b6de8ab958ea5bb24748d57d2d5e9d6))
+
+### Performance Improvements
+
+- Multiply fused MoE experts with torch._grouped_mm
+  ([#671](https://github.com/EleutherAI/bergson/pull/671),
+  [`f982d4c`](https://github.com/EleutherAI/bergson/commit/f982d4c0244aa767f08850a8fe36583fd2141893))
+
+
+## v2.19.0 (2026-12-31)
+
+### Features
+
+- SVD ([#673](https://github.com/EleutherAI/bergson/pull/673),
+  [`dc94484`](https://github.com/EleutherAI/bergson/commit/dc94484418d1f38569f142d553208c8a8a711419))
+
+
+## v2.18.1 (2026-12-31)
+
+### Performance Improvements
+
+- Eigendecompose both sides' covariances before ranks exchange eigenvectors
+  ([#676](https://github.com/EleutherAI/bergson/pull/676),
+  [`26518d6`](https://github.com/EleutherAI/bergson/commit/26518d661024b8d71f80e32433207ef4bb28e2d2))
+
+- Precondition P-SIFT indexes up to 3x faster on MoE experts
+  ([#681](https://github.com/EleutherAI/bergson/pull/681),
+  [`18e7eca`](https://github.com/EleutherAI/bergson/commit/18e7eca90b50a2d57ff8706155b19dd0a0c8550e))
+
+### Testing
+
+- Make the suite faster on GPUs ([#675](https://github.com/EleutherAI/bergson/pull/675),
+  [`271c79b`](https://github.com/EleutherAI/bergson/commit/271c79b03243126e3f3141eb200f3b909e2f1943))
+
+
 ## v2.18.0 (2026-12-30)
 
 ### Features

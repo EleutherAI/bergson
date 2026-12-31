@@ -19,6 +19,8 @@ from bergson.training.query import compute_query_gradients
 from bergson.utils.math import weighted_causal_lm_ce
 from bergson.validate import mean_query_loss, per_doc_query_losses
 
+from .multi_gpu import requires_gpus
+
 
 def _make_model():
     torch.manual_seed(42)
@@ -230,10 +232,7 @@ def test_ddp_matches_single_process_multistep():
     )
 
 
-@pytest.mark.skipif(
-    not torch.cuda.is_available() or torch.cuda.device_count() < 2,
-    reason="Need >= 2 GPUs for DDP test",
-)
+@requires_gpus(2)
 def test_ddp_matches_single_process():
     """DDP MAGIC scores should match single-process scores."""
     dataset = _make_dataset()
@@ -306,10 +305,7 @@ def _padded_query_worker(rank, world_size, port, result_dict):
             dist.destroy_process_group()
 
 
-@pytest.mark.skipif(
-    not torch.cuda.is_available() or torch.cuda.device_count() < 2,
-    reason="Need >= 2 GPUs for DDP test",
-)
+@requires_gpus(2)
 def test_padded_query_eval_matches_single_process():
     """Every rank returns the single-process query loss, per-document losses and
     mean query gradient, even when part of its shard is zero-weight padding."""

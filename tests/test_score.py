@@ -1,7 +1,7 @@
 import json
 import math
-import subprocess
 from pathlib import Path
+from unittest.mock import patch
 
 import numpy as np
 import pytest
@@ -29,13 +29,15 @@ from bergson.data import (
     create_token_index,
     load_scores,
 )
-from bergson.gradients import GradientProcessor
+from bergson.gradients import GradientProcessor, OuterProductGradients
+from bergson.hessians.apply_hessian import EkfacApplicator, EkfacConfig
 from bergson.hessians.preconditioner import (
     DensePreconditioner,
     FactoredPreconditioner,
     load_preconditioner,
 )
 from bergson.hessians.sharded_computation import shard_bounds
+from bergson.score import scorer as scorer_module
 from bergson.score.score import (
     _make_split_hessian,
     create_scorer,
@@ -47,13 +49,13 @@ from bergson.score.score_writer import (
     MemmapSequenceScoreWriter,
     save_sequence_scores,
 )
-from bergson.score.scorer import Scorer
+from bergson.score.scorer import Scorer, low_rank_query
 from bergson.utils.utils import (
     get_gradient_dtype,
     tensor_to_numpy,
 )
 
-from .cli_command import bergson_cmd, bergson_env
+from .warm_workers import run_bergson
 
 
 def _h_inv(path, device, power):
@@ -65,14 +67,15 @@ def _h_inv(path, device, power):
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA not available")
 def test_large_gradients_query(tmp_path: Path, dataset):
-    if torch.cuda.get_device_properties(0).total_memory < 20 * 2**30:
-        pytest.skip("Unprojected pythia-1.4b gradients need about 17 GB of GPU memory")
+    if torch.cuda.get_device_properties(0).total_memory < 11 * 2**30:
+        pytest.skip("Unprojected pythia-1.4b gradients need about 9 GB of GPU memory")
 
     # Create index for uncompressed gradients from a large model.
     config = AutoConfig.from_pretrained(
         "EleutherAI/pythia-1.4b", trust_remote_code=True
     )
-    model = AutoModelForCausalLM.from_config(config, torch_dtype=torch.float32)
+    with torch.device("meta"):  # Only the gradient shapes are needed
+        model = AutoModelForCausalLM.from_config(config, torch_dtype=torch.float32)
 
     collector = GradientCollector(
         model.base_model, data=dataset, cfg=IndexConfig(run_path=str(tmp_path))
@@ -84,33 +87,33 @@ def test_large_gradients_query(tmp_path: Path, dataset):
         tmp_path / "query_ds",
         num_grads=len(dataset),
         grad_sizes=grad_sizes,
-        dtype=np.float32,
+        dtype=np.float16,
     )
 
-    result = subprocess.run(
-        bergson_cmd(
-            "score",
-            "test_score_e2e",
-            "--projection_dim",
-            "0",
-            "--query_path",
-            str(tmp_path / "query_ds"),
-            "--model",
-            "EleutherAI/pythia-1.4b",
-            "--dataset",
-            "NeelNanda/pile-10k",
-            "--split",
-            "train[:8]",
-            "--truncation",
-            "--token_batch_size",
-            "256",
-            "--nproc_per_node",
-            "1",
-        ),
+    result = run_bergson(
+        "score",
+        "test_score_e2e",
+        "--projection_dim",
+        "0",
+        "--query_path",
+        str(tmp_path / "query_ds"),
+        "--model",
+        "EleutherAI/pythia-1.4b",
+        "--dataset",
+        "NeelNanda/pile-10k",
+        "--split",
+        "train[:8]",
+        "--truncation",
+        "--token_batch_size",
+        "256",
+        "--nproc_per_node",
+        "1",
+        # Half precision halves the memory, not the number of gradient elements
+        "--index_cfg.precision",
+        "fp16",
+        "--score_cfg.precision",
+        "fp16",
         cwd=tmp_path,
-        env=bergson_env(),
-        capture_output=True,
-        text=True,
     )
 
     assert result.returncode == 0
@@ -931,3 +934,127 @@ def test_in_memory_collector_streams_to_scorer(tmp_path: Path, model, dataset):
     assert set(streamed) == set(queries)
 
     torch.testing.assert_close(writer.scores, make_scorer(writer).score(gradients))
+
+
+@pytest.mark.parametrize("kind", ["dense", "example", "bias", "experts"])
+def test_low_rank_scores_match_full_queries(kind):
+    """Scoring with a query's factors equals scoring with their product."""
+    O, W = 6, 5
+    names = ["a", "b"]
+    factors = {m: (torch.randn(3, O, 2), torch.randn(3, 2, W)) for m in names}
+    full = {m: (left @ right).flatten(1) for m, (left, right) in factors.items()}
+
+    g, a = torch.randn(7, O), torch.randn(7, W)
+    if kind == "example":
+        g, a = torch.randn(7, 9, O), torch.randn(7, 9, W)
+    grads = OuterProductGradients(g=g, a=a)
+    if kind == "bias":
+        a[:, -1] = 0
+        grads.bias, grads.bias_col = torch.randn(7, O), torch.eye(W)[-1]
+
+    def score(**kwargs):
+        writer = InMemorySequenceScoreWriter(7, 3)
+        scorer = Scorer(
+            full,
+            names,
+            writer,
+            torch.device("cpu"),
+            torch.float32,
+            **kwargs,
+        )
+        dense = grads.materialize().flatten(1)
+        if kind == "experts":
+            scorer.accumulate_modules(names, torch.stack([dense, 2 * dense]))
+        else:
+            for name in names:
+                scorer.accumulate(name, dense if kind == "dense" else grads)
+        scorer(list(range(7)), {})
+        return writer.scores
+
+    torch.testing.assert_close(
+        score(query_low_rank=factors), score(), rtol=1e-4, atol=1e-4
+    )
+
+
+@pytest.mark.parametrize("shape", [(11, 7), (7, 11), (7, 7)])
+@pytest.mark.parametrize("unit_normalize", [True, False])
+def test_single_document_low_rank_experts(shape, unit_normalize, monkeypatch):
+    """Score both expert projections without reconstructing dense queries."""
+    o, i = shape
+    names = ["a", "b"]
+    grads = torch.randn(2, 1, o * i)
+    factors = {
+        m: low_rank_query(torch.randn(5, o * i), shape, 3, full_svd=True) for m in names
+    }
+    full = torch.stack([(l @ r).flatten(1) for l, r in factors.values()])
+    expected = (grads @ full.mT).sum(0)
+    if unit_normalize:
+        expected /= grads.norm()
+
+    writer = InMemorySequenceScoreWriter(1, 5)
+    scorer = Scorer(
+        {},
+        names,
+        writer,
+        torch.device("cpu"),
+        torch.float32,
+        query_low_rank=factors,
+        unit_normalize=unit_normalize,
+    )
+
+    def no_rebuild(*args, **kwargs):
+        pytest.fail("Rebuilt the dense query matrices")
+
+    monkeypatch.setattr(torch, "bmm", no_rebuild)
+    scorer.accumulate_modules(names, grads)
+    scorer([0], {})
+    torch.testing.assert_close(writer.scores, expected, rtol=1e-5, atol=1e-5)
+
+
+@pytest.mark.parametrize("shape", [(11, 7), (7, 11)])
+@pytest.mark.parametrize(
+    "limit, rows, rebuild", [(0, 1, True), (3, 2, False), (3, 3, False), (3, 4, True)]
+)
+def test_direct_low_rank_batch_limit(shape, limit, rows, rebuild, monkeypatch):
+    """Rebuild the query matrices only above the per-worker batch limit."""
+    monkeypatch.setattr(scorer_module, "MAX_DIRECT_LOW_RANK_BATCH_SIZE", limit)
+    size = math.prod(shape)
+    left, right = low_rank_query(torch.randn(5, size), shape, 3, full_svd=True)
+    grads = torch.randn(rows, size)
+    expected = grads @ (left @ right).flatten(1).T
+
+    with patch.object(torch, "bmm", wraps=torch.bmm) as bmm:
+        scores = scorer_module._low_rank_dot(grads, left, right)
+    assert any(call.args[0] is left for call in bmm.call_args_list) == rebuild
+    torch.testing.assert_close(scores, expected, rtol=1e-5, atol=1e-5)
+
+
+def test_ekfac_queries_are_cut_to_query_rank(tmp_path, dataset):
+    """Including queries that were preconditioned in an earlier step."""
+    modules = {"wide": (12, 10), "narrow": (3, 10)}
+    hessian = tmp_path / "hessian"
+    _write_factored_hessian(hessian, modules)
+    grads = {name: torch.randn(2, o * i) for name, (o, i) in modules.items()}
+    query = _write_query_index(tmp_path / "query", grads, PreprocessConfig(), 2)
+    applied = tmp_path / "applied"
+    cfg = EkfacConfig(str(hessian), str(query), str(applied), ev_correction=False)
+    EkfacApplicator(cfg, inversion_cfg=InversionConfig()).compute_ivhp_sharded()
+
+    def scorer(rank: int | None):
+        return create_scorer(
+            tmp_path / f"scores_{rank}",
+            dataset,
+            ScoreConfig(query_path=str(applied), query_rank=rank, query_full_svd=True),
+            PreprocessConfig(),
+            torch.device("cpu"),
+            torch.float32,
+        )
+
+    full, cut = scorer(None), scorer(4)
+    assert full.query_low_rank.keys() == set()
+    assert cut.query_low_rank.keys() == {"wide"}
+    assert cut.query_grads_t.keys() == {"narrow"}
+    left, right = cut.query_low_rank["wide"]
+    U, S, Vh = torch.linalg.svd(full.query_grads_t["wide"].T.view(2, 12, 10))
+    best = (U[..., :4] * S[:, None, :4]) @ Vh[:, :4]
+    torch.testing.assert_close(left @ right, best, rtol=1e-4, atol=1e-4)

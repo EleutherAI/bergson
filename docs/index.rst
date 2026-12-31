@@ -1,30 +1,26 @@
 Bergson Documentation
 =====================
 
-Bergson is a library for gradient-based data attribution of transformers. Data attribution methods estimate the effect on a behavior of interest of removing data points from a model's training corpus, and enable data filtering, re-weighting, and interpretability.
+Bergson is a library for gradient-based data attribution of transformers. Data attribution methods estimate the effect on a behavior of interest of removing data points from a model's training corpus, and enable data filtering, re-weighting, and interpretability. There are several common workflows in data attribution of LLM behaviors that suit different data attribution methods:
 
-Naively computing the effect of removing every subset of a corpus of N items requires 2**N retraining runs. Our most costly and powerful method, MAGIC, uses compute equivalent to 3-5 training runs to produce per-token or per-sequence scores that correlate with the effects of leave-k-out retraining at ρ>0.9 in well-behaved settings. More efficient methods like EK-FAC and TrackStar use compute equivalent to ~1-2 training runs (with more modest VRAM usage), but correlate less with leave-k-out retraining.
+* For a model debugging loop over a pretraining dataset, we may want to perform many efficient serial attributions. We can achieve this using a reusable compressed gradient index (see P-SIFT, TrackStar), optionally followed by a step that re-ranks top-scoring documents using a less efficient and more powerful method (see EKFAC-ASTRA-SOURCE and friends).
+* To investigate properties of generalization in tiny models like GPT-2, we may want a highly accurate attribution. We can achieve this using a near-optimal and more computationally expensive method like MAGIC.
+* For medium scale experiments, such as when debugging LLM post-training pipelines, a medium efficiency, medium accuracy method like EKFAC may be appropriate.
+* For analyses covering multiple training stages, MAGIC and SOURCE are principled options.
 
-We provide options for analyzing models and datasets at any scale or level of granularity:
+We provide options for analyzing models and datasets at all these scales and levels of granularity:
 
 * Compressed or uncompressed gradients.
-* Per-token or per-sequence attribution.
-* On-disk gradient stores or on-the-fly queries.
-* HuggingFace Transformers models and Datasets, including on-disk datasets in a variety of formats.
+* Per-token, per-span, and per-sequence attribution.
+* On-disk gradient stores for on-the-fly queries.
+* Support for HuggingFace Transformers models and Datasets, including on-disk datasets in a variety of formats.
 * Query aggregation following `LESS <https://arxiv.org/pdf/2402.04333>`_ and other strategies.
 * On-GPU gradient store queries, or sharded FAISS indexes for fast queries at scale.
-* Collect gradients during or after training.
-* Parallelize Bergson operations across multiple GPUs or nodes.
-* Load gradients with or without their module-wise structure.
-* Split attention module gradients by head.
-* Attribute Mixture-of-Experts models per expert.
-
-.. TODO: Remove above, What data attribution is, cost/fidelity tradeoffs between methods,
-   and a "what do you have?" decision guide:
-
-   * one trained checkpoint → influence functions / TrackStar
-   * several checkpoints from a run → SOURCE
-   * ability to (re)run training → MAGIC
+* Gradient collection during or after training.
+* Parallelized operations across multiple GPUs or nodes.
+* Loading gradient indexes with or without their module-wise structure.
+* Attention module gradients split by head.
+* Support for Mixture-of-Experts models.
 
 Installation
 ------------
@@ -56,7 +52,7 @@ Load the gradients:
    :caption: Methods
 
    methods/influence-functions
-   methods/trackstar
+   methods/gradient-stores
    methods/trak
    methods/magic
    methods/approximate_unrolling

@@ -1,6 +1,8 @@
 """Running an MoE layer's experts in batches must give the sums that hooks on every
 expert's projections do."""
 
+import copy
+import functools
 import os
 import socket
 from pathlib import Path
@@ -23,6 +25,7 @@ from bergson.config import DataConfig, IndexConfig
 from bergson.gradients import GradientProcessor
 from bergson.hessians.eigenvectors import LambdaCollector
 from bergson.hessians.kfac import CovarianceCollector, add_gram
+from bergson.hessians.preconditioner import FactoredPreconditioner
 from bergson.moe import expand_moe, expert_layers
 from bergson.score.score_writer import ScoreWriter
 from bergson.spans import span_gather
@@ -132,7 +135,7 @@ def fit(
         torch.save(gradient.cpu(), os.path.join(out, "gradient.pt"))
 
 
-def assert_same_fits(expected: Path, actual: Path, world_size: int = 1):
+def assert_same_fits(expected: Path, actual: Path, world_size: int = 1, **tolerance):
     for sub in (
         "activation_sharded",
         "gradient_sharded",
@@ -142,10 +145,12 @@ def assert_same_fits(expected: Path, actual: Path, world_size: int = 1):
         got = full_matrices(str(actual / sub), world_size)
         assert want.keys() == got.keys()
         for name in want:
-            torch.testing.assert_close(got[name], want[name], msg=f"{sub} {name}")
+            torch.testing.assert_close(
+                got[name], want[name], msg=f"{sub} {name}", **tolerance
+            )
     for file in ("num_positions.pt", "gradient.pt"):
         torch.testing.assert_close(
-            torch.load(actual / file), torch.load(expected / file)
+            torch.load(actual / file), torch.load(expected / file), **tolerance
         )
 
 
@@ -163,6 +168,33 @@ def test_batched_experts_match_hooks(tmp_path: Path, monkeypatch, family: str):
         monkeypatch.setattr(module, "MAX_ELEMENTS", 64)
     fit(0, 1, 0, str(small), family, local_bytes=float("inf"))
     assert_same_fits(hooks, small)
+
+
+@pytest.mark.parametrize("family", ["gpt_oss", "mixtral"])
+def test_grouped_experts_match_padded_ones(tmp_path: Path, monkeypatch, family: str):
+    """Fused weights are multiplied without padding, except in fp64 and in the
+    backward pass of layers with experts to fit."""
+    model = network(family).float()
+    weights = expert_layers(model)[0].fused_weights("up")
+    if weights is None:
+        pytest.skip("torch._grouped_mm is not available")
+
+    module = "tests.ekfac_tests.test_batched_experts.network"
+    monkeypatch.setattr(module, lambda _: copy.deepcopy(model))
+    padded, grouped, small = (tmp_path / n for n in ("padded", "grouped", "small"))
+    # The second layer's experts aren't fitted
+    names = HookCollectorBase.discover_targets(model)
+    fit_part = functools.partial(
+        fit, 0, 1, 0, target_modules={n for n in names if "layers.1.mlp" not in n}
+    )
+    fit_part(str(grouped), family)
+    # Batches of an expert or two
+    monkeypatch.setattr(batched_experts, "MAX_ELEMENTS", 1000)
+    fit_part(str(small), family)
+    monkeypatch.setattr(batched_experts, "can_group", lambda weights: False)
+    fit_part(str(padded), family)
+    for out in (grouped, small):
+        assert_same_fits(padded, out, rtol=1e-4, atol=1e-4)
 
 
 def test_long_documents_match_hooks(tmp_path: Path, monkeypatch):
@@ -211,6 +243,7 @@ def collect(
     scored: bool = False,
     spans: bool = False,
     target_modules: set[str] | None = None,
+    preconditioned: bool = False,
     **processor_kwargs,
 ) -> dict[str, torch.Tensor]:
     """Every module's gradients of a batch of documents or spans, or their scores
@@ -232,6 +265,14 @@ def collect(
     )
     if not batched:
         collector.batch_experts = set
+    if preconditioned:
+        include_bias = processor_kwargs.get("include_bias", False)
+        vectors = random_eigenvectors(model, include_bias)
+        eigen_a, eigen_g = ({n: v.float() for n, v in side.items()} for side in vectors)
+        lambdas = {n: torch.rand(len(eigen_g[n]), len(eigen_a[n])) for n in eigen_a}
+        collector.projection_preconditioner = FactoredPreconditioner(
+            eigen_a, eigen_g, lambdas, power=-0.5, sharded=False
+        )
 
     gathered = None
     if spans:
@@ -269,6 +310,7 @@ def collect(
         dict(),
         dict(projection_dim=4),
         dict(projection_dim=16, projection_target="global"),
+        dict(projection_dim=16, projection_target="global", preconditioned=True),
         dict(scored=True),
         dict(scored=True, projection_dim=4, spans=True),
     ],
@@ -277,15 +319,28 @@ def collect(
 @pytest.mark.parametrize("family", ["gpt_oss", "list"])
 def test_batched_gradients_match_hooks(monkeypatch, family: str, kwargs: dict):
     kwargs = dict(kwargs, include_bias=family == "gpt_oss")
+    # Gradients are preconditioned in fp32.
+    tolerance = 1e-4 if "preconditioned" in kwargs else None
+    torch.manual_seed(0)
     expected = collect(family, batched=False, **kwargs)
     for max_elements in (batched_experts.MAX_ELEMENTS, 64):
         for module in (batched_experts, expert_sums):
             monkeypatch.setattr(module, "MAX_ELEMENTS", max_elements)
         monkeypatch.setattr(scorer, "STACKED_QUERIES_NUMEL", max_elements)
+        if max_elements == 64:
+            # The other rotation order, which only longer documents would take
+            monkeypatch.setattr(
+                expert_sums,
+                "rows_first",
+                lambda counts, *_: ([False] * len(counts),) * 2,
+            )
+        torch.manual_seed(0)
         actual = collect(family, batched=True, **kwargs)
         assert actual.keys() == expected.keys()
         for name in expected:
-            torch.testing.assert_close(actual[name], expected[name], msg=name)
+            torch.testing.assert_close(
+                actual[name], expected[name], msg=name, rtol=tolerance, atol=tolerance
+            )
     assert any(v.any() for v in expected.values())
 
 

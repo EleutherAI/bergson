@@ -10,104 +10,113 @@ Indicative performance of data attribution methods in the finetuning regime.
    :widths: 50 25 25
 
    * - Method
-     - Proponent QLD [95% CI]
      - LDS [95% CI]
+     - Proponent QLD [95% CI]
    * - MAGIC
-     - 0.100 [0.090, 0.112]
      - 0.931 [0.925, 0.936]
+     - 0.100 [0.090, 0.112]
    * - MAGIC (cross-seed)
-     - 0.098 [0.087, 0.110]
      - 0.829 [0.815, 0.840]
+     - 0.098 [0.087, 0.110]
    * - Unrolled Gauss-Newton
-     - 0.084 [0.072, 0.096]
      - 0.819 [0.806, 0.829]
+     - 0.084 [0.072, 0.096]
+   * - ASTRA-SOURCE (Adam)
+     - 0.702 [0.683, 0.718]
+     - 0.077 [0.066, 0.090]
    * - EKFAC + CG
-     - 0.077 [0.066, 0.089]
      - 0.685 [0.664, 0.702]
-   * - Eigenvalue-corrected Shampoo + ASTRA
-     - 0.072 [0.061, 0.085]
-     - 0.625 [0.604, 0.643]
+     - 0.077 [0.066, 0.089]
    * - EKFAC + ASTRA
-     - 0.071 [0.060, 0.084]
      - 0.629 [0.607, 0.647]
-   * - Eigenvalue-corrected Shampoo
-     - 0.071 [0.060, 0.082]
-     - 0.517 [0.491, 0.539]
-   * - SOURCE (Adam)
      - 0.071 [0.060, 0.084]
-     - 0.473 [0.446, 0.498]
-   * - EKFAC
-     - 0.070 [0.058, 0.082]
-     - 0.454 [0.426, 0.479]
-   * - KFAC
-     - 0.067 [0.056, 0.080]
-     - 0.420 [0.391, 0.446]
+   * - Eigenvalue-corrected Shampoo + ASTRA
+     - 0.625 [0.604, 0.643]
+     - 0.072 [0.061, 0.085]
    * - LiSSA (Gauss-Newton Hessian)
-     - 0.065 [0.054, 0.076]
      - 0.572 [0.549, 0.592]
-   * - BM25
-     - 0.062 [0.048, 0.076]
-     - 0.220 [0.185, 0.252]
-   * - Activation similarity (activation covariance preconditioner)
-     - 0.055 [0.043, 0.069]
-     - 0.157 [0.120, 0.192]
-   * - Activation similarity (activation covariance preconditioner, projection 64)
-     - 0.055 [0.043, 0.069]
-     - 0.152 [0.116, 0.187]
-   * - `Gemma Scope 2 <https://huggingface.co/google/gemma-scope-2-27b-pt>`_ SAE feature similarity
-     - 0.053 [0.040, 0.067]
-     - 0.165 [0.129, 0.200]
-   * - `Qwen3-Embedding-8B <https://huggingface.co/spaces/mteb/leaderboard>`_ semantic search
-     - 0.049 [0.038, 0.061]
-     - 0.132 [0.093, 0.169]
-   * - Activation similarity
-     - 0.049 [0.037, 0.063]
-     - 0.110 [0.070, 0.149]
-   * - Jina v5 semantic search
-     - 0.046 [0.035, 0.059]
-     - 0.124 [0.087, 0.160]
-   * - TrackStar (no optimizer correction, projection 64)
-     - 0.045 [0.036, 0.055]
+     - 0.065 [0.054, 0.076]
+   * - Eigenvalue-corrected Shampoo
+     - 0.517 [0.491, 0.539]
+     - 0.071 [0.060, 0.082]
+   * - SOURCE (Adam)
+     - 0.473 [0.446, 0.498]
+     - 0.071 [0.060, 0.084]
+   * - EKFAC
+     - 0.454 [0.426, 0.479]
+     - 0.070 [0.058, 0.082]
+   * - KFAC
+     - 0.420 [0.391, 0.446]
+     - 0.067 [0.056, 0.080]
+   * - KFAC (P-SIFT, SRHT projection 1048576)
+     - 0.362 [0.333, 0.389]
+     - Not measured
+   * - EKFAC (P-SIFT, SRHT projection 1048576)
+     - 0.353 [0.323, 0.379]
+     - Not measured
+   * - TrackStar (no optimizer correction, projection 196608)
      - 0.276 [0.252, 0.299]
-   * - TrackStar (Adam, projection 64)
-     - 0.043 [0.034, 0.052]
+     - 0.045 [0.036, 0.055]
+   * - TrackStar (Adam, projection 196608)
      - 0.242 [0.216, 0.267]
-   * - `Qwen3-8B <https://huggingface.co/Qwen/Qwen3-8B>`_ LLM judge
-     - 0.042 [0.031, 0.054]
-     - 0.109 [0.073, 0.143]
+     - 0.043 [0.034, 0.052]
+   * - BM25
+     - 0.220 [0.185, 0.252]
+     - 0.062 [0.048, 0.076]
    * - KFAC (P-SIFT, SRHT projection 131072)
-     - 0.041 [0.031, 0.052]
      - 0.195 [0.167, 0.221]
-   * - EKFAC (P-SIFT, SRHT projection 131072)
      - 0.041 [0.031, 0.052]
-     - 0.189 [0.160, 0.216]
-   * - TrackStar (no optimizer correction, projection 32)
-     - 0.035 [0.027, 0.044]
+   * - TrackStar (no optimizer correction, projection 49152)
      - 0.194 [0.171, 0.216]
-   * - TrackStar (Adam, projection 32)
-     - 0.032 [0.025, 0.041]
+     - 0.035 [0.027, 0.044]
+   * - EKFAC (P-SIFT, SRHT projection 131072)
+     - 0.189 [0.160, 0.216]
+     - 0.041 [0.031, 0.052]
+   * - TrackStar (Adam, projection 49152)
      - 0.182 [0.156, 0.209]
-   * - TRAK (8-model ensemble)
-     - 0.032 [0.024, 0.040]
-     - 0.138 [0.111, 0.165]
+     - 0.032 [0.025, 0.041]
+   * - `Gemma Scope 2 <https://huggingface.co/google/gemma-scope-2-27b-pt>`_ SAE feature similarity
+     - 0.165 [0.129, 0.200]
+     - 0.053 [0.040, 0.067]
    * - SOURCE
-     - 0.022 [0.017, 0.027]
      - 0.165 [0.138, 0.191]
-   * - TrackStar (no optimizer correction, projection 16)
-     - 0.022 [0.016, 0.028]
-     - 0.120 [0.090, 0.149]
+     - 0.022 [0.017, 0.027]
+   * - Activation similarity (activation covariance preconditioner)
+     - 0.157 [0.120, 0.192]
+     - 0.055 [0.043, 0.069]
    * - Gradient cosine similarity
-     - 0.021 [0.016, 0.027]
      - 0.156 [0.131, 0.181]
-   * - TrackStar (Adam, projection 16)
-     - 0.020 [0.014, 0.026]
-     - 0.114 [0.084, 0.143]
+     - 0.021 [0.016, 0.027]
    * - Gradient dot product
-     - 0.019 [0.015, 0.024]
      - 0.156 [0.130, 0.180]
+     - 0.019 [0.015, 0.024]
+   * - Activation similarity (activation covariance preconditioner, projection 64)
+     - 0.152 [0.116, 0.187]
+     - 0.055 [0.043, 0.069]
+   * - TRAK (8-model ensemble)
+     - 0.138 [0.111, 0.165]
+     - 0.032 [0.024, 0.040]
+   * - `Qwen3-Embedding-8B <https://huggingface.co/spaces/mteb/leaderboard>`_ semantic search
+     - 0.132 [0.093, 0.169]
+     - 0.049 [0.038, 0.061]
    * - Projected gradient cosine similarity
-     - 0.016 [0.012, 0.020]
      - 0.132 [0.103, 0.159]
+     - 0.016 [0.012, 0.020]
+   * - Jina v5 semantic search
+     - 0.124 [0.087, 0.160]
+     - 0.046 [0.035, 0.059]
+   * - TrackStar (no optimizer correction, projection 12288)
+     - 0.120 [0.090, 0.149]
+     - 0.022 [0.016, 0.028]
+   * - TrackStar (Adam, projection 12288)
+     - 0.114 [0.084, 0.143]
+     - 0.020 [0.014, 0.026]
+   * - Activation similarity
+     - 0.110 [0.070, 0.149]
+     - 0.049 [0.037, 0.063]
+   * - `Qwen3-8B <https://huggingface.co/Qwen/Qwen3-8B>`_ LLM judge
+     - 0.109 [0.073, 0.143]
+     - 0.042 [0.031, 0.054]
 
 Results for GPT-2 finetuned on 4 epochs of the WikiText corpus. Held-out loss dropped from 3.545 to 3.111 over training. Every row scores the same model and query set; per-query statistics, run configs and reproduction steps are in `examples/gpt2_wikitext_leaderboard <https://github.com/EleutherAI/bergson/tree/main/examples/gpt2_wikitext_leaderboard>`_.
 
@@ -142,7 +151,7 @@ Per-token attribution scores, which attribute each training token's loss term, e
      - 0.786 [0.758, 0.815]
    * - BM25
      - 0.677 [0.650, 0.704]
-   * - TrackStar (no optimizer correction, projection 64)
+   * - TrackStar (no optimizer correction, projection 196608)
      - 0.492 [0.467, 0.517]
    * - Gradient cosine similarity
      - 0.217 [0.206, 0.229]
@@ -211,6 +220,9 @@ Eigenvalue-corrected Shampoo
 
 SOURCE
    SOURCE uses a weighted combination of Hessian approximations fit on different segments of the training trajectory, so it may perform relatively better in longer or multi-phase training runs.
+
+ASTRA-SOURCE
+   ASTRA-SOURCE refines each segment's EKFAC solve in SOURCE with ASTRA. Its learning rate was chosen by a small grid search against the ASTRA objective on held-out queries, which was likely suboptimal compared to the logical strategy of optimizing the learning rate against the queries of interest.
 
 TrackStar
    TrackStar is a highly efficient method that can more readily scale to pretraining via a reusable compressed gradient store. Presumably it's designed to be used as the first stage of a data search pipeline that eventually uses a more powerful influence function to re-rank the top-k items.

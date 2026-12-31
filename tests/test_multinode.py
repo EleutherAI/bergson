@@ -18,11 +18,11 @@ import time
 from pathlib import Path
 
 import pytest
-import torch
 
 from bergson.data import load_gradients
 
 from .cli_command import bergson_cmd, bergson_env
+from .multi_gpu import requires_gpus
 
 
 def free_port() -> int:
@@ -31,10 +31,7 @@ def free_port() -> int:
         return s.getsockname()[1]
 
 
-@pytest.mark.skipif(
-    not torch.cuda.is_available() or torch.cuda.device_count() < 2,
-    reason="Multi-node simulation needs >= 2 GPUs",
-)
+@requires_gpus(2)
 def test_multinode_build_two_nodes_one_gpu_each(tmp_path: Path):
     run_path = tmp_path / "mn_run"
     n_examples = 32
@@ -44,7 +41,7 @@ def test_multinode_build_two_nodes_one_gpu_each(tmp_path: Path):
         "build",
         str(run_path),
         "--model",
-        "HuggingFaceTB/SmolLM2-135M",
+        "EleutherAI/pythia-14m",
         "--dataset",
         "NeelNanda/pile-10k",
         "--split",

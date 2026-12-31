@@ -5,15 +5,13 @@ This test verifies the fix for issue #112 where gradients would vary in scale
 depending on whether data was processed separately or together.
 """
 
-import subprocess
-
 import pytest
 import torch
 from datasets import Dataset
 
 from bergson.data import load_gradients
 
-from .cli_command import bergson_cmd, bergson_env
+from .warm_workers import run_bergson
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA not available")
@@ -53,14 +51,14 @@ def test_gradient_scale_invariance(tmp_path):
     index_dir = tmp_path / "indices"
     index_dir.mkdir()
 
-    def start_bergson_build(index_name: str, dataset_path: str):
-        cmd = bergson_cmd(
+    for name in ("a", "b", "combined"):
+        result = run_bergson(
             "build",
-            str(index_dir / index_name),
+            str(index_dir / name),
             "--model",
             "gpt2",  # Use small model for testing
             "--dataset",
-            dataset_path,
+            str(data_dir / f"data_{name}"),
             "--prompt_column",
             "text",
             "--projection_dim",
@@ -69,30 +67,9 @@ def test_gradient_scale_invariance(tmp_path):
             "1000",
             "--nproc_per_node",
             "1",
+            cwd=tmp_path,
         )
-        proc = subprocess.Popen(
-            cmd,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-            env=bergson_env(),
-        )
-        return proc
-
-    def wait(proc: subprocess.Popen):
-        _, stderr = proc.communicate()
-        assert proc.returncode == 0, f"bergson build failed:\n{stderr}"
-
-    # Build the three independent indices concurrently if they fit on the GPU;
-    # together they peak at about 8 GiB
-    names = ("a", "b", "combined")
-    if torch.cuda.mem_get_info()[0] >= 9 * 2**30:
-        procs = [start_bergson_build(n, str(data_dir / f"data_{n}")) for n in names]
-        for proc in procs:
-            wait(proc)
-    else:
-        for n in names:
-            wait(start_bergson_build(n, str(data_dir / f"data_{n}")))
+        assert result.returncode == 0, f"bergson build failed:\n{result.stderr}"
 
     # Load gradients
     grads_a = torch.from_numpy(load_gradients(index_dir / "a").copy()).float()

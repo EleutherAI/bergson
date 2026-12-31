@@ -29,6 +29,9 @@ from bergson.distributed import (
 )
 from bergson.hessians.preconditioner import (
     DensePreconditioner,
+    FactoredPreconditioner,
+    JointDensePreconditioner,
+    Preconditioner,
     is_factored_hessian,
     load_preconditioner,
 )
@@ -39,7 +42,7 @@ from bergson.score.score_writer import (
     MemmapSequenceScoreWriter,
     MemmapTokenScoreWriter,
 )
-from bergson.score.scorer import Scorer
+from bergson.score.scorer import Scorer, low_rank_query
 from bergson.score.token_influence import (
     check_token_influence_supported,
     input_slope,
@@ -145,6 +148,18 @@ def _make_split_hessian(
     return transform
 
 
+def _factored_shapes(
+    score_cfg: ScoreConfig, preconditioner: Preconditioner | None
+) -> dict[str, tuple[int, int]]:
+    """The ``[out, in]`` shapes of the query gradients that ``preconditioner``, or
+    an earlier step, preconditioned with a factored Hessian."""
+    if isinstance(preconditioner, FactoredPreconditioner):
+        eigen_g, eigen_a = preconditioner.eigen_g, preconditioner.eigen_a
+        return {m: (eigen_g[m].shape[1], eigen_a[m].shape[1]) for m in eigen_a}
+    with open(Path(score_cfg.query_path) / "info.json") as f:
+        return json.load(f).get("module_shapes", {})
+
+
 def create_scorer(
     path: Path,
     data: Dataset,
@@ -172,6 +187,9 @@ def create_scorer(
     ``query_range`` scores only that row slice of the query set, writing its
     columns at the matching offset of the full-width (``num_queries_total``)
     score file.
+
+    Queries preconditioned with a factored Hessian, here or upstream, are cut to
+    ``score_cfg.query_rank`` when it is set.
     """
     query_grads, query_preprocess_cfg = get_query_grads(score_cfg, query_range)
 
@@ -183,11 +201,6 @@ def create_scorer(
         ev_correction=preprocess_cfg.ev_correction,
         device=device,
     )
-
-    # Precondition the query once here, unless it was already applied upstream
-    # (e.g. during reduce, recorded in the query's saved preprocess_cfg).
-    if preconditioner is not None and not bool(query_preprocess_cfg.hessian_path):
-        query_grads = preconditioner.apply(query_grads)
 
     # In split (two-sided) mode both sides get H^(-1/2); build a per-batch
     # transform applying it to the index gradients as they stream in. The dense
@@ -217,16 +230,6 @@ def create_scorer(
         False if query_preprocess_cfg.unit_normalize else preprocess_cfg.unit_normalize
     )
 
-    query_grads = normalize_and_aggregate_grads(
-        query_grads,
-        score_cfg.modules,
-        unit_normalize=unit_normalize,
-        device=device,
-        aggregate_grads=aggregation,
-        normalize_aggregated_grad=normalize_aggregated_grad,
-        dtype=dtype,
-    )
-
     if query_range is not None and aggregation != "none":
         raise ValueError(
             "query_batch_size requires aggregation='none': aggregation mixes "
@@ -238,7 +241,42 @@ def create_scorer(
             "over all queries, which per-chunk passes would compute wrongly."
         )
 
-    num_queries = len(query_grads[score_cfg.modules[0]])
+    rank = score_cfg.query_rank
+    shapes = _factored_shapes(score_cfg, preconditioner) if rank else {}
+
+    # Take one module at a time where nothing mixes them, so that the full query
+    # gradients are never all on the device.
+    mixes_modules = (
+        aggregation != "none"
+        or unit_normalize
+        or isinstance(preconditioner, JointDensePreconditioner)
+    )
+    modules = score_cfg.modules
+    num_queries = len(query_grads[modules[0]]) if aggregation == "none" else 1
+    full_queries, query_low_rank = {}, {}
+    for names in [modules] if mixes_modules else [[m] for m in modules]:
+        grads = {name: query_grads.pop(name) for name in names}
+        # Precondition the query once here, unless it was already applied upstream
+        # (e.g. during reduce, recorded in the query's saved preprocess_cfg).
+        if preconditioner is not None and not query_preprocess_cfg.hessian_path:
+            grads = preconditioner.apply(grads)
+        grads = normalize_and_aggregate_grads(
+            grads,
+            names,
+            unit_normalize=unit_normalize,
+            device=device,
+            aggregate_grads=aggregation,
+            normalize_aggregated_grad=normalize_aggregated_grad,
+            dtype=dtype,
+        )
+        for name, grad in grads.items():
+            shape = shapes.get(name)
+            if rank is None or shape is None or min(shape) <= rank:
+                full_queries[name] = grad
+                continue
+            left, right = low_rank_query(grad, shape, rank, score_cfg.query_full_svd)
+            query_low_rank[name] = (left.to(dtype), right.to(dtype))
+
     if score_cfg.score == "nearest":
         # 'nearest' maxes over all queries, producing a single column.
         num_scores = 1
@@ -264,8 +302,8 @@ def create_scorer(
         writer = MemmapSequenceScoreWriter(path, len(data), num_scores, dtype=dtype)
 
     return Scorer(
-        query_grads=query_grads,
-        modules=score_cfg.modules,
+        query_grads=full_queries,
+        modules=modules,
         writer=writer,
         device=device,
         dtype=dtype,
@@ -274,6 +312,7 @@ def create_scorer(
         attribute_tokens=attribute_tokens,
         index_transform=index_transform,
         query_offset=query_range[0] if query_range is not None else 0,
+        query_low_rank=query_low_rank,
     )
 
 
@@ -581,6 +620,8 @@ def score_dataset(
             f"token_influence={score_cfg.token_influence!r}."
         )
     if forward_mode:
+        if score_cfg.query_rank:
+            raise ValueError("query_rank needs score_cfg.token_influence='gradient'.")
         check_token_influence_supported(
             index_cfg, preprocess_cfg, score_cfg.token_influence
         )

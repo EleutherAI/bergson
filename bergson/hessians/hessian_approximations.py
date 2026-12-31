@@ -32,6 +32,7 @@ from bergson.hessians.eigenvectors import (
     LambdaCollector,
     compute_eigendecomposition,
     eigendecompose_owned,
+    save_eigenvectors,
     save_uncorrected_eigenvalues,
 )
 from bergson.hessians.foof import FoofCollector
@@ -424,24 +425,28 @@ def fit_factored_hessians(
     if finished < 2:
         if isinstance(collector, CovarianceCollector):
             # Each rank still holds the covariances it owns, so skip the files.
-            eigenvectors_a, eigenvalues_a = eigendecompose_owned(
-                collector.A_cov_dict,
+            eigenvectors_a, owned_a = eigendecompose_owned(
+                collector.A_cov_dict, total_processed, collector.dtype, num_positions
+            )
+            eigenvectors_g, owned_g = eigendecompose_owned(
+                collector.S_cov_dict, total_processed, collector.dtype, num_positions
+            )
+            eigenvalues_a = save_eigenvectors(
+                eigenvectors_a,
+                owned_a,
                 collector.A_shapes,
                 collector.owners,
-                total_processed,
                 os.path.join(path, "eigen_activation_sharded"),
                 collector.dtype,
-                num_positions=num_positions,
                 saves=eigen_saves,
             )
-            eigenvectors_g, eigenvalues_g = eigendecompose_owned(
-                collector.S_cov_dict,
+            eigenvalues_g = save_eigenvectors(
+                eigenvectors_g,
+                owned_g,
                 collector.S_shapes,
                 collector.owners,
-                total_processed,
                 os.path.join(path, "eigen_gradient_sharded"),
                 collector.dtype,
-                num_positions=num_positions,
                 saves=eigen_saves,
             )
             eigenvectors = (eigenvectors_a, eigenvectors_g)

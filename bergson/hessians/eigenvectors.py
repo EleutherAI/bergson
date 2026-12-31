@@ -12,6 +12,7 @@ from torch import Tensor
 from tqdm import tqdm
 
 from bergson.collector.collector import HookCollectorBase
+from bergson.gradients import OuterProductGradients, rotate_documents
 from bergson.hessians.expert_sums import ExpertCorrections, attach_expert_sums
 from bergson.hessians.sharded_computation import (
     BackgroundSaves,
@@ -80,21 +81,6 @@ def fair_distribute_by_cost(
         result[rank].append(key)
 
     return result
-
-
-def rotate_documents(
-    grads: Tensor, eigen_g: Tensor | None, eigen_a: Tensor | None
-) -> Tensor:
-    """``eigen_g^T @ G @ eigen_a`` for each document's gradient ``G`` in
-    ``grads`` [N, O, I], as matrix products that each read their eigenvectors
-    once for all the documents. A side given as None is left as it is."""
-    n, o, i = grads.shape
-    if eigen_g is not None:
-        left = eigen_g.mT @ grads.transpose(0, 1).reshape(o, n * i)  # [O, N I]
-        grads = left.view(o, n, i).transpose(0, 1)
-    if eigen_a is not None:
-        grads = (grads.reshape(n * o, i) @ eigen_a).view(n, o, i)
-    return grads
 
 
 @dataclass(kw_only=True)
@@ -346,24 +332,9 @@ class LambdaCollector(HookCollectorBase):
 
     def _correction(self, name: str, a: Tensor, g: Tensor) -> Tensor:
         """Every document's rotated gradient, squared and summed [O, I], from its
-        activations ``a`` [N, S, I] and gradients ``g`` [N, S, O].
-
-        Rotating a side's S rows before they are multiplied together costs S D^2,
-        and rotating that side of the [O, I] product instead O I D, so the
-        activations are rotated first when S < O, and the gradients when S < I."""
-        eigen_a, eigen_g = self.eigen_a[name], self.eigen_g[name]
-        rows, out_dim, in_dim = a.shape[1], g.shape[2], a.shape[2]
-        a, g = a.to(self.dtype), g.to(self.dtype)
-        a_first, g_first = rows <= out_dim, rows <= in_dim
-        if a_first:
-            a = a @ eigen_a
-        if g_first:
-            g = g @ eigen_g
-        rotated = rotate_documents(
-            torch.bmm(g.mT, a),
-            None if g_first else eigen_g,
-            None if a_first else eigen_a,
-        )
+        activations ``a`` [N, S, I] and gradients ``g`` [N, S, O]."""
+        grads = OuterProductGradients(g.to(self.dtype), a.to(self.dtype))
+        rotated = grads.rotate(self.eigen_g[name], self.eigen_a[name])
         return rotated.square_().sum(0)
 
     def backward_hook(self, module: nn.Module, g: Tensor) -> None:
@@ -558,31 +529,24 @@ def _module_count(
 
 def eigendecompose_owned(
     covariances: dict[str, Tensor],
-    shapes: dict[str, tuple[int, ...]],
-    owners: dict[str, int] | None,
     total_processed: int | Tensor,
-    output_path: str,
     dtype: torch.dtype,
     num_positions: dict[str, int] | None = None,
-    saves: BackgroundSaves | None = None,
 ) -> tuple[dict[str, Tensor], dict[str, Tensor]]:
-    """Eigendecompose the covariances this rank owns, in full, from memory.
-
-    ``owners`` maps every module in ``shapes`` to its rank, or is ``None`` in a
-    single process. Saves this rank's row shard of every module's eigenvectors
-    to ``output_path`` in ``dtype``, the layout :func:`compute_eigendecomposition`
-    writes, on ``saves``' thread when given.
+    """Eigendecompose the covariances this rank owns, in full, from memory. No
+    rank waits for another, so do this for the activations and the gradients
+    before :func:`save_eigenvectors`: a rank can own mostly modules whose large
+    side is the same one.
 
     Each covariance is divided by its module's entry in ``num_positions``, the
     positions it summed, when given, else by ``total_processed``. The two differ
     for an MoE expert, which only sums the positions routed to it.
 
-    Returns the eigenvectors of the modules this rank owns, in full, on this
-    rank's device, and this rank's row shard of every module's eigenvalues on
-    the CPU. Empties ``covariances`` as it goes, so each covariance is freed once
-    its eigenvectors exist.
+    Returns the eigenvectors and eigenvalues of those modules in ``dtype``, on
+    this rank's device. Empties ``covariances`` as it goes, so each covariance is
+    freed once its eigenvectors exist.
     """
-    rank = dist.get_rank() if owners is not None else 0
+    rank = dist.get_rank() if dist.is_initialized() else 0
     device = get_device(rank)
     total_processed = torch.as_tensor(total_processed, device=device)
 
@@ -598,7 +562,28 @@ def eigendecompose_owned(
         values, vectors = _eigh(key, covariances.pop(key), count, dtype)
         eigenvectors[key] = vectors
         eigenvalues[key] = values
+    return eigenvectors, eigenvalues
 
+
+def save_eigenvectors(
+    eigenvectors: dict[str, Tensor],
+    eigenvalues: dict[str, Tensor],
+    shapes: dict[str, tuple[int, ...]],
+    owners: dict[str, int] | None,
+    output_path: str,
+    dtype: torch.dtype,
+    saves: BackgroundSaves | None = None,
+) -> dict[str, Tensor]:
+    """Save this rank's row shard of every module's eigenvectors to ``output_path``
+    in ``dtype``, the layout :func:`compute_eigendecomposition` writes, on
+    ``saves``' thread when given.
+
+    ``eigenvectors`` and ``eigenvalues`` are those :func:`eigendecompose_owned`
+    returned. ``owners`` maps every module in ``shapes`` to its rank, or is ``None``
+    in a single process. Returns this rank's row shard of every module's
+    eigenvalues on the CPU."""
+    rank = dist.get_rank() if owners is not None else 0
+    device = get_device(rank)
     shards = eigenvectors
     value_shards = {key: values.cpu() for key, values in eigenvalues.items()}
     if owners is not None:
@@ -614,7 +599,7 @@ def eigendecompose_owned(
     os.makedirs(output_path, exist_ok=True)
     save_shards(shards, os.path.join(output_path, f"shard_{rank}.safetensors"), saves)
     get_logger().info(f"Saved eigenvectors to {output_path}")
-    return eigenvectors, value_shards
+    return value_shards
 
 
 def compute_eigendecomposition(

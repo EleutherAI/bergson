@@ -9,6 +9,33 @@ from bergson.score.score_writer import ScoreWriter
 STACKED_QUERIES_NUMEL = 1 << 24
 """Most query gradient entries to stack for scoring several modules at once."""
 
+MAX_DIRECT_LOW_RANK_BATCH_SIZE = 1
+"""Maximum dense gradient rows per worker to score directly against query factors."""
+
+
+def low_rank_query(
+    grads: Tensor, shape: tuple[int, int], rank: int, full_svd: bool = False
+) -> tuple[Tensor, Tensor]:
+    """Rank-``rank`` factors of a module's query gradients, as Kronfluence's
+    ``query_gradient_low_rank``.
+
+    ``grads`` is ``[Q, out * in]``; returns ``left`` ``[Q, out, rank]`` and
+    ``right`` ``[Q, rank, in]`` with ``left @ right`` the truncated SVD of each
+    ``[out, in]`` gradient, singular values folded into ``left``. The SVD runs
+    in fp32, whatever the gradients' dtype.
+    """
+    mats = grads.reshape(len(grads), *shape).float()
+    if full_svd:
+        U, S, Vh = torch.linalg.svd(mats, full_matrices=False)
+        U, S, Vh = U[..., :rank], S[..., :rank], Vh[..., :rank, :]
+    else:
+        U, S, V = torch.svd_lowrank(mats, q=rank)
+        Vh = V.mT
+    # Keep each singular vector contiguous so scoring can flatten Q and rank
+    # together without copying the factors for every document.
+    left = (U.mT * S.unsqueeze(-1)).contiguous().mT
+    return left, Vh.contiguous()
+
 
 class Scorer:
     """
@@ -35,6 +62,7 @@ class Scorer:
         attribute_tokens: bool = False,
         index_transform: Callable[[dict[str, Tensor]], dict[str, Tensor]] | None = None,
         query_offset: int = 0,
+        query_low_rank: dict[str, tuple[Tensor, Tensor]] | None = None,
     ):
         """
         Initialize the scorer.
@@ -64,6 +92,10 @@ class Scorer:
             index gradients are used as-is.
         query_offset : int
             Position of this scorer's first query in the full query set.
+        query_low_rank : dict[str, tuple[Tensor, Tensor]] | None
+            Rank-``r`` factors ``(left [Q, out, r], right [Q, r, in])`` from
+            ``low_rank_query``, used in place of ``query_grads`` for the modules
+            they name.
         """
         self.device = device
         self.dtype = dtype
@@ -80,10 +112,15 @@ class Scorer:
         self._scores: Tensor | None = None
         self._sq_norm: Tensor | None = None
 
+        self.query_low_rank = {
+            m: (left.to(self.device, self.dtype), right.to(self.device, self.dtype))
+            for m, (left, right) in (query_low_rank or {}).items()
+        }
         # Pre-transposed for scoring: per-module [dim_m, n_queries]
         self.query_grads_t = {
             m: query_grads[m].to(device=self.device, dtype=self.dtype).T
             for m in modules
+            if m not in self.query_low_rank
         }
 
     def __call__(
@@ -108,7 +145,7 @@ class Scorer:
     def accumulate(self, name: str, g: Tensor | OuterProductGradients) -> None:
         """Add one module's gradients to the current batch; ``__call__`` finishes it."""
         assert self.streaming, "accumulate needs a scorer without index_transform"
-        if name not in self.query_grads_t:
+        if name not in self.query_grads_t and name not in self.query_low_rank:
             return
         self._scores, self._sq_norm = self._add_module(
             name, g, self._scores, self._sq_norm
@@ -123,6 +160,10 @@ class Scorer:
     def accumulate_modules(self, names: list[str], grads: Tensor) -> None:
         """:meth:`accumulate` for several modules' gradients [names, rows, dim]."""
         assert self.streaming, "accumulate needs a scorer without index_transform"
+        for i, name in enumerate(names):
+            if name in self.query_low_rank:
+                self.accumulate(name, grads[i])
+
         scored = [i for i, name in enumerate(names) if name in self.query_grads_t]
         if not scored:
             return
@@ -154,10 +195,14 @@ class Scorer:
         """Add module ``name``'s GEMM against the queries to the running sums,
         accumulating in fp32 so a bf16 scoring dtype keeps small contributions."""
         g = g.to(self.device, self.dtype, non_blocking=True)
+        low_rank = self.query_low_rank.get(name)
         if isinstance(g, OuterProductGradients) and g.per_example:
-            g = _materialized(g)
+            if low_rank is None or self.unit_normalize:
+                g = _materialized(g)
 
-        if isinstance(g, OuterProductGradients):
+        if low_rank is not None:
+            part = _low_rank_dot(g, *low_rank).float()
+        elif isinstance(g, OuterProductGradients):
             part = g.dot(self.query_grads_t[name].T).float()
         else:
             part = (g @ self.query_grads_t[name]).float()
@@ -200,6 +245,58 @@ class Scorer:
             return scores.max(dim=-1, keepdim=True).values
 
         return scores
+
+
+def _low_rank_dot(
+    g: Tensor | OuterProductGradients, left: Tensor, right: Tensor
+) -> Tensor:
+    """Dot products ``[rows, Q]`` of gradients with rank-``r`` queries
+    ``left [Q, out, r] @ right [Q, r, in]``.
+
+    Outer-product gradients ``g ⊗ a`` (without an Adam divisor) are contracted
+    with the factors directly, ``sum_k (g . left_k)(right_k . a)`` per token,
+    which never forms an ``[out, in]`` matrix. Small batches of dense gradients
+    can also be scored directly. Larger batches reuse the rebuilt queries.
+    """
+    if isinstance(g, OuterProductGradients) and g.divisor is None:
+        # Contract a few rows at a time so the [rows, Q, r] products stay small.
+        positions = g.g.shape[1] if g.per_example else 1
+        n = max(1, 2**28 // (positions * left.shape[0] * left.shape[2]))
+        parts = []
+        for i in range(0, len(g.g), n):
+            gl = torch.einsum("...o,qor->...qr", g.g[i : i + n], left)
+            ar = torch.einsum("...w,qrw->...qr", g.a[i : i + n], right)
+            part = (gl.float() * ar).sum(-1)
+            parts.append(part.sum(1) if g.per_example else part)
+        out = torch.cat(parts)
+        if g.bias is not None:
+            assert g.bias_col is not None
+            col = torch.einsum("w,qrw->qr", g.bias_col.to(right.dtype), right)
+            out = out + (torch.einsum("no,qor->nqr", g.bias, left) * col).sum(-1)
+        return out
+    if isinstance(g, Tensor) and 0 < len(g) <= MAX_DIRECT_LOW_RANK_BATCH_SIZE:
+        # Contract the wider dimension first in <G, LR> = <L.T @ G, R>.
+        # The intermediate has Q * rank * min(out, in) entries per document.
+        grad = g.reshape(len(g), left.shape[1], right.shape[2])
+        if grad.shape[1] < grad.shape[2]:
+            grad, left, right = grad.mT, right.mT, left.mT
+        vectors = left.mT.flatten(0, 1)
+        if len(g) == 1:
+            grad = grad[0]
+            multiply = torch.mm
+        else:
+            vectors = vectors.expand(len(g), -1, -1)
+            multiply = torch.bmm
+        if grad.is_cuda and grad.dtype in (torch.float16, torch.bfloat16):
+            projected = multiply(vectors, grad, out_dtype=torch.float32)
+        else:
+            projected = multiply(vectors, grad)
+        return projected.view(len(g), *right.shape).mul_(right).sum((2, 3))
+
+    full = torch.bmm(left, right).flatten(1)
+    if isinstance(g, OuterProductGradients):
+        return g.dot(full)
+    return g @ full.T
 
 
 def _materialized(grads: Tensor | OuterProductGradients) -> Tensor:
