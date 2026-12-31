@@ -905,9 +905,9 @@ class ScoreConfig(Serializable):
 
     query_rank: int | None = None
     """Set for an influence function using a factored Hessian such as
-    EKFAC, or LiSSA, to truncate each module's preconditioned query
-    gradient to the specified rank. This reduces the number of elements
-    in each module's query from ``out * in`` to ``(out + in) * query_rank``."""
+    EKFAC to truncate each module's preconditioned query gradient to
+    the specified rank. This reduces the number of elements in each
+    module's query from ``out * in`` to ``(out + in) * query_rank``."""
 
     query_full_svd: bool = False
     """Truncate query gradients with a full SVD (``torch.linalg.svd``)
