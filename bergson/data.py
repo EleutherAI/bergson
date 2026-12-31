@@ -522,12 +522,20 @@ class SignGradients:
 
     def scores(self, queries: torch.Tensor, chunk_numel: int = 1 << 28) -> torch.Tensor:
         """The ``[queries, rows]`` products, over ``chunk_numel`` entries at once."""
-        shifts = torch.arange(7, -1, -1, dtype=torch.uint8, device=self.bits.device)
-        out = []
-        for bits in self.bits.split(max(1, chunk_numel // self.dim)):
-            signs = (bits[..., None] >> shifts & 1).flatten(1)[:, : self.dim]
-            out.append(queries @ signs.to(queries.dtype).mul_(2).sub_(1).mT)
-        return torch.cat(out, 1) * self.scale.to(queries.dtype).mT
+        # Each byte's eight signs
+        table = torch.from_numpy(
+            np.unpackbits(np.arange(256, dtype=np.uint8)[:, None], axis=1)
+        ).to(queries)
+        table = table * 2 - 1
+        out = queries.new_zeros(len(queries), len(self))
+        step = max(1, chunk_numel // (8 * len(self)))
+        # Splitting columns reads each query once, where splitting rows would read
+        # every query again for each chunk
+        for i in range(0, self.bits.shape[1], step):
+            q = queries[:, 8 * i : 8 * (i + step)]
+            signs = table[self.bits[:, i : i + step].int()].flatten(1)
+            out += q @ signs[:, : q.shape[1]].mT
+        return out * self.scale.to(out)[:, 0]
 
 
 def load_data_string(
