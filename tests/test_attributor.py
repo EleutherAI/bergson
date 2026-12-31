@@ -6,6 +6,7 @@ import torch
 
 from bergson import Attributor, FaissConfig, GradientProcessor, collect_gradients
 from bergson.config import IndexConfig
+from bergson.data import load_gradients
 
 
 def _has_faiss_gpu() -> bool:
@@ -216,3 +217,35 @@ def test_faiss_reverse(tmp_path: Path, model, dataset):
     # The same item (index 0) should be first in normal mode but not in reverse
     assert normal_result.indices[0, 0].item() == 0  # Same item is top match
     assert reverse_result.indices[0, 0].item() != 0  # Same item is NOT lowest match
+
+
+def test_sign_index(tmp_path: Path, model, dataset):
+    # Scores are the full-precision queries' products with each example's signs,
+    # scaled to keep its product with itself
+    m = 4099
+    processor = GradientProcessor(
+        projection_dim=m, projection_type="hadamard", projection_target="global"
+    )
+    paths = {}
+    for signs in (False, True):
+        cfg = IndexConfig(
+            run_path=str(tmp_path / str(signs)),
+            projection_dim=m,
+            projection_type="hadamard",
+            projection_target="global",
+            store_signs=signs,
+        )
+        collect_gradients(model=model, data=dataset, processor=processor, cfg=cfg)
+        paths[signs] = cfg.partial_run_path
+
+    size = (paths[True] / "gradients.bin").stat().st_size
+    assert size == len(dataset) * (-(-m // 8) + 4)
+    with pytest.raises(ValueError, match="store_signs"):
+        load_gradients(paths[True])
+
+    x = torch.from_numpy(load_gradients(paths[False]).copy()).float()
+    signs = torch.where(x > 0, 1.0, -1.0)
+    expected = x @ (signs * x.square().sum(1, keepdim=True) / x.abs().sum(1, True)).T
+    scores, indices = Attributor(paths[True]).search({"gradients": x}, None)
+    torch.testing.assert_close(scores, expected.gather(1, indices))
+    torch.testing.assert_close(expected.diagonal(), x.square().sum(1))
