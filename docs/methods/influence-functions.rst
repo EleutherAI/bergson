@@ -138,7 +138,7 @@ The cost of span attribution is the same as token attribution when ``score_cfg.t
 Low-rank query gradients
 ------------------------
 
-To fit a large batch of unprojected queries into GPU memory with a factored Hessian (such as EKFAC), set ``score_cfg.query_rank`` to truncate each module's preconditioned query gradient via SVD:
+To fit a large batch of unprojected queries into GPU memory when attributing using an influence function with a factored Hessian (like EKFAC), set ``score_cfg.query_rank`` to truncate each module's preconditioned query gradient via SVD:
 
 .. code-block:: yaml
 
