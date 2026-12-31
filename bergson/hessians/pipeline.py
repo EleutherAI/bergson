@@ -70,13 +70,18 @@ def hessian_pipeline(
     3. Apply the inverse Hessian to the mean query gradient, refining it with
        ASTRA when ``hessian_pipeline_cfg.astra.num_steps > 0``.
     4. Score each training example against the transformed query gradient.
+
+    With ``preprocess_cfg.unit_normalize``, step 4 instead applies ``H^-1/2`` to the
+    query and training gradients and scores them by cosine similarity, which is the
+    influence ``E(z, q) = g_z^T H^-1 g_q`` over ``sqrt(E(z, z) E(q, q))``.
     """
-    if preprocess_cfg.unit_normalize:
+    unit_normalize = preprocess_cfg.unit_normalize
+    if unit_normalize and index_cfg.projection_dim > 0:
+        raise ValueError("preprocess_cfg.unit_normalize needs projection_dim=0.")
+    if unit_normalize and hessian_pipeline_cfg.astra.num_steps > 0:
         raise ValueError(
-            "preprocess_cfg.unit_normalize (cosine similarity) is not "
-            "supported with Kronecker-factored Hessians; hessian_pipeline "
-            "only ever fits and applies a factored (kfac/tkfac/shampoo) "
-            "Hessian."
+            "preprocess_cfg.unit_normalize doesn't support ASTRA, which only solves "
+            "for the query's side."
         )
     # With a global projection the factors and query stay unprojected, keyed per
     # module, and only the transformed query is projected.
@@ -136,8 +141,12 @@ def hessian_pipeline(
             approximate_hessians(hessian_index_cfg, hessian_cfg)
 
     # ── Step 3: Apply inverse Hessian to the mean query gradient ──────────
-    print(f"Step 3/4: Applying {method} inverse Hessian to mean query gradient...")
-    if not _step_complete(transformed_query_path, resume):
+    if unit_normalize:
+        print("Step 3/4: Skipped, the scorer preconditions the query gradient...")
+        transformed_query_path = query_path
+    else:
+        print(f"Step 3/4: Applying {method} inverse Hessian to mean query gradient...")
+    if not unit_normalize and not _step_complete(transformed_query_path, resume):
         hessian_method_path = f"{hessian_path}/{method}"
         # Written to .part and promoted below, so an interrupted apply reruns.
         ekfac_cfg = EkfacConfig(
@@ -189,7 +198,7 @@ def hessian_pipeline(
         score_index_cfg.run_path = scores_path
         score_cfg.query_path = transformed_query_path
         score_cfg.higher_is_better = True
-        if precondition_index:
+        if precondition_index or unit_normalize:
             preprocess_cfg = replace(
                 preprocess_cfg,
                 hessian_path=f"{hessian_path}/{method}",
