@@ -22,7 +22,7 @@ from ..config.config import (
     ScoreConfig,
 )
 from ..config.config_io import save_run_config
-from ..data import create_index, load_gradients
+from ..data import create_index, load_gradients, record_module_shapes
 from ..distributed import launch_distributed_run
 from ..score.score import score_dataset
 from ..utils.step_state import partial_path, prepare_step, promote_step
@@ -262,9 +262,11 @@ def run_astra(
         assert init_path is not None
         dtype = load_gradients(init_path).dtype
         with open(f"{init_path}/info.json") as f:
-            grad_sizes = json.load(f)["grad_sizes"]
+            info = json.load(f)
+        grad_sizes, shapes = info["grad_sizes"], info.get("module_shapes", {})
     part = partial_path(out_path)
     create_index(part, load_gradients(query_path).shape[0], grad_sizes, dtype)
+    record_module_shapes(part, shapes)
     shutil.copy(f"{init_path or query_path}/processor_config.yaml", part)
 
     checkpoints = Path(f"{out_path}.checkpoints")

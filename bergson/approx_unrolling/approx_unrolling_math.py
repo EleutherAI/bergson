@@ -413,14 +413,15 @@ def score_per_segment_and_aggregate(
     index_cfg: IndexConfig,
     query_grad_segment_paths: list[Path],
     segment_checkpoints: list[list[str]],
-    query_batch_size: int | None = None,
+    score_cfg: ScoreConfig,
 ) -> Path:
     """Phase 3: per-segment ``query_grad_segment_l . g_bar_l(z_m)`` scores, summed.
 
     ``g_bar_l`` is the segment's expected training gradient, estimated over the
     segment's checkpoints (Bae et al. 2024, Eq. 20). Scores are linear in the
     training gradient, so the per-checkpoint scores are averaged; they land at
-    ``<run>/segment_{l}/scores_ckpt_{c}/``.
+    ``<run>/segment_{l}/scores_ckpt_{c}/``. ``score_cfg`` sets how each is
+    scored; its ``query_path`` is filled in here.
     """
     base_run = Path(index_cfg.run_path)
     score_dirs: list[Path] = []
@@ -446,17 +447,15 @@ def score_per_segment_and_aggregate(
             seg_index_cfg.model = ckpt
             seg_index_cfg.run_path = str(scores_dir)
             seg_index_cfg.projection_dim = 0
-            score_cfg = ScoreConfig(
-                query_path=str(query_grad_segment_paths[l]),
-                higher_is_better=True,
-                query_batch_size=query_batch_size,
+            seg_score_cfg = replace(
+                score_cfg, query_path=str(query_grad_segment_paths[l])
             )
             seg_preprocess_cfg = PreprocessConfig()
             save_run_config(
-                Score(score_cfg, seg_index_cfg, seg_preprocess_cfg),
+                Score(seg_score_cfg, seg_index_cfg, seg_preprocess_cfg),
                 seg_index_cfg.partial_run_path,
             )
-            score_dataset(seg_index_cfg, score_cfg, seg_preprocess_cfg)
+            score_dataset(seg_index_cfg, seg_score_cfg, seg_preprocess_cfg)
             score_dirs.append(scores_dir)
 
             ckpt_scores = _oriented(scores_dir)
@@ -477,7 +476,11 @@ def score_per_segment_and_aggregate(
     out_index_cfg = deepcopy(index_cfg)
     out_index_cfg.run_path = str(out_path)
     save_run_config(
-        Score(ScoreConfig(higher_is_better=False), out_index_cfg, PreprocessConfig()),
+        Score(
+            replace(score_cfg, higher_is_better=False),
+            out_index_cfg,
+            PreprocessConfig(),
+        ),
         out_path,
     )
     return out_path
