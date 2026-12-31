@@ -11,6 +11,11 @@ Fitting Hessian approximations
 
 Hessian fitting can be batched over modules as well as documents. Set ``hessian_cfg.module_partitions`` to fit the factors in that many groups of modules, one pass over the data per group, when they don't all fit in memory at once.
 
+Scoring
+-------
+
+To fit more unprojected queries in GPU memory when attributing using an influence function with a factored Hessian, set ``score_cfg.query_rank`` (see :ref:`methods/influence-functions:Low-rank query gradients`), or set ``score_cfg.query_batch_size`` to score queries in batches over multiple passes.
+
 CPU memory
 ----------
 

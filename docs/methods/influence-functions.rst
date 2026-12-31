@@ -135,6 +135,22 @@ The column must be generated outside Bergson. You can generate fixed windows wit
 
 The cost of span attribution is the same as token attribution when ``score_cfg.token_influence`` is ``output``, and between per-token and per-document attribution when ``score_cfg.token_influence`` is ``gradient``. Unevenly chunked spans cost a little more than even ones because each batch of spans is padded. A span's attribution score is the sum of its per-token scores.
 
+Low-rank query gradients
+------------------------
+
+To fit a large batch of unprojected queries into GPU memory when attributing using an influence function with a factored Hessian (like EKFAC), set ``score_cfg.query_rank`` to truncate each module's preconditioned query gradient via SVD:
+
+.. code-block:: yaml
+
+   steps:
+     - influence:
+         hessian_cfg: {method: kfac, ev_correction: true}
+         score_cfg: {query_rank: 32}
+
+This shrinks each module's query from ``out * in`` to ``(out + in) * query_rank`` entries on GPU. Rank 32 is usually sufficient. Set ``score_cfg.query_full_svd: true`` to use an exact SVD instead of the default randomized one.
+
+Not supported with ASTRA or projected gradients. With token or span attribution, ``query_rank`` is only supported with ``score_cfg.token_influence: gradient``.
+
 Method details
 --------------
 
