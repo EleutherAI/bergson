@@ -199,7 +199,7 @@ def moe_forward(
     top_k_weights: Tensor,
 ) -> Tensor:
     """Run each fused expert over the tokens routed to it, one ExpertLinear at
-    a time."""
+    a time. Returns the shape it was given, [N*S, hidden] or [N, S, hidden]."""
     up_name, down_name = projection_names(self)
     gated = up_name == "gate_up_proj"
 
@@ -212,8 +212,8 @@ def moe_forward(
         h = self._apply_gate(h) if gated else self.act_fn(h)  # type: ignore[attr-defined]
         return getattr(expert, down_name)(h)
 
-    return route_experts(
-        hidden_states,
+    out = route_experts(
+        hidden_states.reshape(-1, hidden_states.shape[-1]),
         top_k_index,
         top_k_weights,
         getattr(self, NUM_EXAMPLES_ATTR),
@@ -221,6 +221,7 @@ def moe_forward(
         run_expert,
         getattr(self, EXPERT_SUMS_ATTR, None),
     )
+    return out.view(*hidden_states.shape[:-1], out.shape[-1])
 
 
 def module_list_moe_forward(
@@ -369,6 +370,10 @@ def expand_moe(model: nn.Module, patterns: str) -> list[str]:
         experts.forward = types.MethodType(moe_forward, experts)
         parent = model.get_submodule(name.rpartition(".")[0])
         parent.register_forward_pre_hook(_record_num_examples(experts))
+        # Nemotron-H flattens the hidden states before its latent projections
+        for child_name, child in parent.named_children():
+            if child_name.endswith("latent_proj") and isinstance(child, nn.Linear):
+                child.register_forward_pre_hook(_unflatten(experts))
 
     if not matched:
         raise ValueError(
