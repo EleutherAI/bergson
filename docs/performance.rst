@@ -13,6 +13,8 @@ Fitting Hessian approximations
 
 Hessian fitting can be batched over modules as well as documents. Set ``hessian_cfg.module_partitions`` to fit the factors in that many groups of modules, one pass over the data per group, when they don't all fit in memory at once.
 
+For full-sequence fits with the Nemotron-H remote model and PyTorch SDPA, Bergson uses a causal bias to avoid allocating the square attention mask (16 GiB in FP32 at 65,536 tokens). Explicit attention masks still use the model's implementation.
+
 Scoring
 -------
 

@@ -37,6 +37,7 @@ from bergson.hessians.eigenvectors import (
 )
 from bergson.hessians.foof import FoofCollector
 from bergson.hessians.kfac import CovarianceCollector
+from bergson.hessians.nemotron import nemotron_causal_mask
 from bergson.hessians.shampoo import ShampooCollector
 from bergson.hessians.sharded_computation import BackgroundSaves
 from bergson.hessians.tkfac import TraceCovarianceCollector
@@ -666,5 +667,6 @@ def collect_hessians(
 
     computer.forward_backward = fwd_bwd_hessian_factory(index_cfg, hessian_cfg)
 
-    computer.run_with_collector_hooks(desc=desc)
+    with nemotron_causal_mask(collector.model):
+        computer.run_with_collector_hooks(desc=desc)
     return collector
