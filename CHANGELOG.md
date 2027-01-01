@@ -1,6 +1,17 @@
 # CHANGELOG
 
 
+## v2.21.2 (2027-01-01)
+
+### Bug Fixes
+
+- Normalize input_window's attention by each row's largest logit
+  ([`23e535f`](https://github.com/EleutherAI/bergson/commit/23e535f83a5624ad1661de306902bc5cacf8a961))
+
+- Sum the attention outside input_window's window in logarithms
+  ([`789f54d`](https://github.com/EleutherAI/bergson/commit/789f54dd9b7a76559405394fbe64728a46ce1457))
+
+
 ## v2.21.1 (2027-01-01)
 
 ### Bug Fixes
