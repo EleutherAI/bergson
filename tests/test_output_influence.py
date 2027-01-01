@@ -13,9 +13,11 @@ from transformers import AutoModelForCausalLM, GPTNeoXConfig, GPTNeoXForCausalLM
 from bergson.collector.gradient_collectors import GradientCollector
 from bergson.config import IndexConfig, PreprocessConfig, ScoreConfig
 from bergson.data import load_scores
+from bergson.score.input_influence import ATTENTION, input_token_influence
 from bergson.score.score import score_dataset
 from bergson.score.token_influence import (
     check_on_gpus,
+    input_slope,
     output_token_influence,
     query_directions,
 )
@@ -235,7 +237,8 @@ def test_output_influence_half_precision_cuda(dtype):
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA not available")
-def test_device_map_auto_scores_as_one_gpu_does(tmp_path: Path):
+@pytest.mark.parametrize("token_influence", ["output", "input_slope", "input"])
+def test_device_map_auto_scores_as_one_gpu_does(tmp_path: Path, token_influence):
     """device_map_auto runs in one process over every GPU and scores as the
     default path does. On one GPU this checks the path, not the split."""
     model = AutoModelForCausalLM.from_pretrained(MODEL, dtype=torch.float32)
@@ -247,7 +250,7 @@ def test_device_map_auto_scores_as_one_gpu_does(tmp_path: Path):
         "one",
         dataset,
         query_path,
-        "output",
+        token_influence,
         attribute_tokens=True,
     )
     split = _score(
@@ -255,7 +258,7 @@ def test_device_map_auto_scores_as_one_gpu_does(tmp_path: Path):
         "auto",
         dataset,
         query_path,
-        "output",
+        token_influence,
         device_map_auto=True,
         nproc_per_node=torch.cuda.device_count(),
         attribute_tokens=True,
@@ -263,12 +266,12 @@ def test_device_map_auto_scores_as_one_gpu_does(tmp_path: Path):
     np.testing.assert_allclose(split[:], expected[:], rtol=1e-5, atol=1e-6)
 
 
-def _split_across_two_gpus(model_name: str):
+def _split_across_two_gpus(model_name: str, attention: str, head: str = "cuda:1"):
     load = partial(
         AutoModelForCausalLM.from_pretrained,
         model_name,
         dtype=torch.float32,
-        attn_implementation="eager",
+        attn_implementation=attention,
         # Hub kernels have no forward-mode derivatives; bergson loads without them.
         use_kernels=False,
     )
@@ -285,15 +288,26 @@ def _split_across_two_gpus(model_name: str):
                 "cuda:0" if name == "embed_tokens" else "cuda:1"
             )
     for name in names[1:]:
-        device_map[name] = "cuda:1"
+        device_map[name] = head
     return one_gpu, load(device_map=device_map)
 
 
 @pytest.mark.skipif(torch.cuda.device_count() < 2, reason="Needs two GPUs")
-def test_split_model_matches_one_gpu(tmp_path: Path):
-    """Moving each query direction to its weight's GPU gives the same rates and
-    losses as running the whole model on one GPU."""
-    one_gpu, split = _split_across_two_gpus(MODEL)
+@pytest.mark.parametrize(
+    "influence_fn, attention",
+    [
+        (output_token_influence, "eager"),
+        (input_slope, "eager"),
+        (input_token_influence, ATTENTION),
+        (partial(input_token_influence, window=3), ATTENTION),
+    ],
+    ids=["output", "input_slope", "input", "input_window"],
+)
+def test_split_model_matches_one_gpu(tmp_path: Path, influence_fn, attention):
+    """Split across two GPUs, the model gives the same scores and losses as on
+    one: each query direction moves to its weight's GPU, and no backward pass
+    crosses GPUs, which torch.func.grad can't differentiate."""
+    one_gpu, split = _split_across_two_gpus(MODEL, attention)
     assert {p.device for p in split.parameters()} == {
         torch.device("cuda:0"),
         torch.device("cuda:1"),
@@ -313,9 +327,7 @@ def test_split_model_matches_one_gpu(tmp_path: Path):
     cfg = IndexConfig(run_path=str(tmp_path))
 
     results = [
-        output_token_influence(
-            model, x, y, query_directions(model, query, targets), cfg, [2.0]
-        )
+        influence_fn(model, x, y, query_directions(model, query, targets), cfg, [2.0])
         for model in (one_gpu, split)
     ]
     for expected, actual in zip(*results):
@@ -324,18 +336,32 @@ def test_split_model_matches_one_gpu(tmp_path: Path):
         )
 
 
-@pytest.mark.parametrize("token_influence", ["gradient", "input_slope", "input"])
-def test_device_map_auto_needs_output(tmp_path: Path, token_influence):
-    with pytest.raises(ValueError, match="token_influence='output'"):
+def test_device_map_auto_rejects_gradient(tmp_path: Path):
+    with pytest.raises(ValueError, match="forward-mode"):
         score_dataset(
             IndexConfig(run_path=str(tmp_path / "scores"), attribute_tokens=True),
             ScoreConfig(
                 query_path="unused",
                 device_map_auto=True,
-                token_influence=token_influence,
+                token_influence="gradient",
             ),
             PreprocessConfig(),
         )
+
+
+@pytest.mark.skipif(torch.cuda.device_count() < 2, reason="Needs two GPUs")
+def test_input_slope_rejects_output_layer_off_last_gpu(tmp_path: Path):
+    """As with an output layer tied to the input embeddings on the first GPU."""
+    _, split = _split_across_two_gpus(MODEL, "eager", head="cuda:0")
+    targets = GradientCollector.discover_targets(split.base_model)
+    query = {
+        name: torch.randn(math.prod(shape), 1).cuda()
+        for name, (_, shape, _) in targets.items()
+    }
+    x = torch.randint(0, 100, (1, 8), device="cuda:0")
+    cfg = IndexConfig(run_path=str(tmp_path))
+    with pytest.raises(ValueError, match="after the last transformer block"):
+        input_slope(split, x, x, query_directions(split, query, targets), cfg)
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA not available")
@@ -343,6 +369,7 @@ def test_check_on_gpus_rejects_offload():
     model = AutoModelForCausalLM.from_pretrained(
         MODEL,
         device_map={"model": "cuda:0", "lm_head": "cpu"},
+        use_kernels=False,
     )
     with pytest.raises(ValueError, match="offloaded to cpu"):
         check_on_gpus(model)

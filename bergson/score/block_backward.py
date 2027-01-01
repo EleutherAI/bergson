@@ -34,12 +34,45 @@ def _output(out: Any) -> Tensor:
     return out[0] if isinstance(out, tuple) else out
 
 
+def _device(module: nn.Module) -> torch.device:
+    return next(module.parameters()).device
+
+
+def dot_with_gradient(x: Tensor, grad_x: Tensor) -> Tensor:
+    """``x`` dotted with a gradient that may be on another GPU."""
+    return (x * grad_x.to(x.device)).sum()
+
+
 def _block_params(params: dict[str, Tensor], name: str) -> dict[str, Tensor]:
     return {
         key[len(name) + 1 :]: value
         for key, value in params.items()
         if key.startswith(name + ".")
     }
+
+
+def _check_head_on_device(
+    model: PreTrainedModel | PeftModel,
+    blocks: list[tuple[str, nn.Module]],
+    device: torch.device,
+):
+    """Raise unless the layers after the last block, such as the final norm and
+    the output layer, are on its ``device``, as the backward pass from the loss
+    to the last block can't cross GPUs."""
+    in_blocks = {id(p) for _, block in blocks for p in block.parameters()}
+    embedding = {id(p) for p in model.get_input_embeddings().parameters()}
+    output = model.get_output_embeddings()
+    head = [p for p in model.parameters() if id(p) not in in_blocks | embedding]
+    head += list(output.parameters()) if output is not None else []
+    elsewhere = {p.device for p in head} - {device}
+    if elsewhere:
+        raise ValueError(
+            f"The layers after the last transformer block are on "
+            f"{sorted(map(str, elsewhere))}, not on its {device}, as when "
+            "device_map_auto keeps an output layer tied to the input embeddings "
+            "on the first GPU. input_slope and input_window need them on the "
+            "last block's GPU; exact input and output don't."
+        )
 
 
 def last_block_gradient(
@@ -56,8 +89,19 @@ def last_block_gradient(
 
     ``losses`` maps the logits at a slice of the positions ``keep`` to their
     loss terms. It runs on a few positions at a time, like
-    ``backward_in_chunks``."""
+    ``backward_in_chunks``.
+
+    ``torch.func.grad`` can't differentiate across GPUs, so when the model is
+    split across several, the logits and loss are on the last block's GPU and
+    each block's input is on its own."""
     blocks = decoder_blocks(model)
+    last_device = _device(blocks[-1][1])
+    _check_head_on_device(model, blocks, last_device)
+    # A split model returns its logits on its inputs' device.
+    inputs = {
+        key: value.to(last_device) if isinstance(value, Tensor) else value
+        for key, value in inputs.items()
+    }
     block_inputs = []
     block_outputs = []
 
@@ -106,7 +150,7 @@ def last_block_gradient(
         input_ids = inputs["input_ids"]
         width = model.config.get_text_config().hidden_size
         probe = torch.zeros(
-            *input_ids.shape, width, device=input_ids.device, dtype=model.dtype
+            *input_ids.shape, width, device=last_device, dtype=model.dtype
         )
         logits, pullback, *_ = vjp(logits_from_last_block, probe)
         terms = []
@@ -139,7 +183,7 @@ def last_block_gradient(
         return lambda h: _output(functional_call(block, own, (h, *args[1:]), kwargs))
 
     steps = [
-        (args[0], rerun(name, block, args, kwargs))
+        (args[0].to(_device(block)), rerun(name, block, args, kwargs))
         for (name, block), (args, kwargs) in zip(blocks, block_inputs)
     ]
     return grad_h, torch.cat(terms, dim=1), steps[::-1]
@@ -162,7 +206,7 @@ def embedding_gradient(
     finds them."""
     grad_h, terms, steps = last_block_gradient(model, params, inputs, keep, losses)
     for h, run in steps:
-        grad_h = grad(lambda h: (run(h) * grad_h).sum())(h)
+        grad_h = grad(lambda h: dot_with_gradient(run(h), grad_h))(h)
 
     def first_block_input(
         embeddings: Tensor | None = None,
@@ -193,5 +237,7 @@ def embedding_gradient(
         raise RuntimeError("The model didn't run its first transformer block.")
 
     embeddings, _ = first_block_input()
-    grad_e = grad(lambda e: (first_block_input(e)[1] * grad_h).sum())(embeddings)
+    grad_e = grad(lambda e: dot_with_gradient(first_block_input(e)[1], grad_h))(
+        embeddings
+    )
     return embeddings, grad_e, terms
