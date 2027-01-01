@@ -279,44 +279,53 @@ class _LogCumSumExp(torch.autograd.Function):
         return torch.where(out == float("-inf"), 0, rate)
 
 
-def _log_outside(x: Tensor, first: Tensor, end: Tensor) -> tuple[Tensor, Tensor]:
-    """Logarithms of the sums of ``exp(x)``, ``x`` ``[H, T, T]``, over its last
-    dimension before each row's position ``first`` and from its ``end`` on,
-    each ``[n, H, T]``.
+@dataclass
+class Batch:
+    """One candidates' pass of a window estimate."""
 
-    The positions before and after are summed separately rather than
-    subtracted from the total, which cancels when the positions between hold
-    almost all of it. Summing logarithms keeps sums that are tiny next to the
-    positions between from rounding to zero.
+    first: Tensor
+    """Each row's zeroed position, ``[n]``."""
+
+    positions: Tensor
+    """Each row's recomputed positions, ``[n, m]``, clamped to the document."""
+
+    valid: Tensor
+    """Which of ``positions`` are in the document."""
+
+    new_kv: list[tuple[Tensor, Tensor]]
+    """Each layer's recomputed keys and values, ``[n, KV, m, D]``."""
+
+
+def _log_before_after(x: Tensor) -> tuple[Tensor, Tensor]:
+    """Logarithms of the sums of ``exp(x)``, ``x`` ``[H, T, T]``, over its last
+    dimension before each position and from each position on, each
+    ``[H, T, T + 1]``.
+
+    The positions before and after a window are summed separately rather than
+    subtracted from the total, which cancels when the window holds almost all
+    of it. Summing logarithms keeps sums that are tiny next to the window from
+    rounding to zero.
     """
     none = x.new_full((*x.shape[:-1], 1), float("-inf"))
     before = torch.cat([none, _LogCumSumExp.apply(x)], dim=-1)
     after = torch.cat([_LogCumSumExp.apply(x.flip(-1)).flip(-1), none], dim=-1)
-    return before[..., first].movedim(-1, 0), after[..., end].movedim(-1, 0)
+    return before, after
 
 
-def _later_changes(
-    layers: list[Layer],
-    new_kv: list[tuple[Tensor, Tensor]],
-    first: Tensor,
-    positions: Tensor,
-    valid: Tensor,
-) -> Tensor:
-    """Each row's change in the loss from the positions after its window,
-    ``[n]``, linear in each layer's change of attention output.
+def _later_changes(layers: list[Layer], batches: list[Batch]) -> Tensor:
+    """Each candidate's change in the loss from the positions after its
+    window, ``[T - 1]``, linear in each layer's change of attention output.
 
     A later position's attention output, dotted with the gradient, is the
     sum of the gradient's dot products with the values weighted by attention,
     over the total attention. Only the window's terms change, so the old and
-    new outputs share the sums over the rest of the document.
+    new outputs share the sums over the rest of the document, which each
+    layer finds once for every batch.
     """
     T = layers[0].k.shape[1]
-    end = (first + positions.shape[1]).clamp(max=T)
-    later = torch.arange(T, device=first.device) > positions[:, -1:]
-    # [n, 1, T, m]: a window position j that a later position s sees.
-    pairs = (later[:, :, None] & valid[:, None, :])[:, None]
-    total = first.new_zeros(len(first), dtype=torch.float32)
-    for layer, (k, v) in zip(layers, new_kv):
+    device = layers[0].k.device
+    totals = [torch.zeros(len(b.first), device=device) for b in batches]
+    for i, layer in enumerate(layers):
         assert layer.q is not None and layer.grad_o is not None
         q, g = _wide(layer.q), _wide(layer.grad_o)
         groups = q.shape[0] // layer.k.shape[0]
@@ -326,32 +335,43 @@ def _later_changes(
         g_dot_v = g @ all_v.transpose(-1, -2)
         # The dot products' weighted sums go in logarithms one sign at a time.
         weighted = logits + g_dot_v.abs().log()
-        weights = _log_outside(logits, first, end)
-        positive = _log_outside(
-            torch.where(g_dot_v > 0, weighted, float("-inf")), first, end
-        )
-        negative = _log_outside(
-            torch.where(g_dot_v < 0, weighted, float("-inf")), first, end
-        )
+        sums = [
+            _log_before_after(logits),
+            _log_before_after(torch.where(g_dot_v > 0, weighted, float("-inf"))),
+            _log_before_after(torch.where(g_dot_v < 0, weighted, float("-inf"))),
+        ]
+        del logits, g_dot_v, weighted
 
-        def output_dot(keys: Tensor, values: Tensor) -> Tensor:
-            window = _per_head(q, _wide(keys)).masked_fill(~pairs, float("-inf"))
-            top = torch.stack([*weights, window.amax(-1)]).amax(0)
+        for b, batch in enumerate(batches):
+            first, positions = batch.first, batch.positions
+            end = (first + positions.shape[1]).clamp(max=T)
+            later = torch.arange(T, device=device) > positions[:, -1:]
+            # [n, 1, T, m]: a window position j that a later position s sees.
+            pairs = (later[:, :, None] & batch.valid[:, None, :])[:, None]
+            weights, positive, negative = [
+                (before[..., first].movedim(-1, 0), after[..., end].movedim(-1, 0))
+                for before, after in sums
+            ]
 
-            def total(parts: tuple[Tensor, Tensor]) -> Tensor:
-                return (parts[0] - top).exp() + (parts[1] - top).exp()
+            def output_dot(keys: Tensor, values: Tensor) -> Tensor:
+                window = _per_head(q, _wide(keys)).masked_fill(~pairs, float("-inf"))
+                top = torch.stack([*weights, window.amax(-1)]).amax(0)
 
-            p = (window - top[..., None]).exp()
-            dot = total(positive) - total(negative)
-            dot = dot + (p * _per_head(g, _wide(values))).sum(-1)
-            return dot / (total(weights) + p.sum(-1))
+                def total(parts: tuple[Tensor, Tensor]) -> Tensor:
+                    return (parts[0] - top).exp() + (parts[1] - top).exp()
 
-        old_k = layer.k[:, positions].transpose(0, 1)
-        old_v = layer.v[:, positions].transpose(0, 1)
-        change = output_dot(k, v) - output_dot(old_k, old_v)
-        change = torch.where(later[:, None], change, 0)
-        total = total + change.sum(dim=(1, 2))
-    return total
+                p = (window - top[..., None]).exp()
+                dot = total(positive) - total(negative)
+                dot = dot + (p * _per_head(g, _wide(values))).sum(-1)
+                return dot / (total(weights) + p.sum(-1))
+
+            k, v = batch.new_kv[i]
+            old_k = layer.k[:, positions].transpose(0, 1)
+            old_v = layer.v[:, positions].transpose(0, 1)
+            change = output_dot(k, v) - output_dot(old_k, old_v)
+            change = torch.where(later[:, None], change, 0)
+            totals[b] = totals[b] + change.sum(dim=(1, 2))
+    return torch.cat(totals)
 
 
 def zeroing_changes(
@@ -408,6 +428,7 @@ def zeroing_changes(
         )
 
     changes = []
+    batches = []
     start = 0
     while start < T - 1:
         # The chunk's first candidate has the most positions to recompute.
@@ -439,14 +460,14 @@ def zeroing_changes(
             logits = functional_call(model, params, (), inputs).logits
         finally:
             hook.remove()
-        change = (losses(logits, positions) - base[positions]).sum(dim=1)
+        changes.append((losses(logits, positions) - base[positions]).sum(dim=1))
         if estimate:
-            change = change + _later_changes(
-                state.layers, chunk.new_kv, first, positions, valid
-            )
-        changes.append(change)
+            batches.append(Batch(first, positions, valid, chunk.new_kv))
         start = stop
-    return torch.cat(changes), base.sum()
+    change = torch.cat(changes)
+    if estimate:
+        change = change + _later_changes(state.layers, batches)
+    return change, base.sum()
 
 
 def input_token_influence(

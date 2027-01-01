@@ -16,6 +16,7 @@ from bergson.config import IndexConfig, PreprocessConfig, ScoreConfig
 from bergson.gradients import LayerAdapter
 from bergson.score.input_influence import (
     ATTENTION,
+    Batch,
     Layer,
     _causal,
     _CausalAttention,
@@ -553,7 +554,7 @@ def test_input_window_handles_attention_sinks(gap):
             layer = Layer(k.to(dtype), v.to(dtype), q=q, grad_o=g.to(dtype))
             new_kv = [(new_k.to(dtype), new_v.to(dtype))]
             valid = torch.ones_like(positions, dtype=torch.bool)
-            return _later_changes([layer], new_kv, first, positions, valid)
+            return _later_changes([layer], [Batch(first, positions, valid, new_kv)])
 
         return jvp(changes, (q.to(dtype),), (dq.to(dtype),))
 
