@@ -8,11 +8,6 @@ If `nvidia-smi topo -m` shows SYS between GPUs, setting NCCL_P2P_LEVEL=SYS might
 
 Set ``bergson.score.scorer.MAX_DIRECT_LOW_RANK_BATCH_SIZE`` in each worker to the largest local batch size for scoring dense gradients directly against low-rank query factors (default ``1``, ``0`` disables this optimization).
 
-Long sequences
---------------
-
-With the Nemotron-H remote model and PyTorch SDPA, Hessian fits, index builds and gradient scoring use a causal bias to avoid allocating the square attention mask (16 GiB in FP32 at 65,536 tokens). Scoring with ``score_cfg.token_influence`` set to ``output``, ``input`` or ``input_slope`` still allocates it.
-
 Fitting Hessian approximations
 ------------------------------
 
