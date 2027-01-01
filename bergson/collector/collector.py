@@ -30,6 +30,7 @@ from transformers import PreTrainedModel
 
 from bergson.collector.grad_checkpointing import grad_checkpointing
 from bergson.collector.hadamard import hadamard_project
+from bergson.collector.nemotron import nemotron_causal_mask
 from bergson.collector.projection_matrix import random_matrix
 from bergson.config import AttentionConfig, HessianConfig, IndexConfig
 from bergson.data import compute_num_token_grads, get_span_rows, pad_and_tensor
@@ -954,7 +955,7 @@ class CollectorComputer:
             self.model, self.collector, self.cfg.grad_checkpointing
         )
         step = 0
-        with prof, checkpointing:
+        with prof, checkpointing, nemotron_causal_mask(self.collector.model):
             for batches_done, indices in enumerate(
                 tqdm(
                     self.batches[start:],
