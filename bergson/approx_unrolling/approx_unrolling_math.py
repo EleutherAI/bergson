@@ -68,7 +68,8 @@ def compute_lr_times_steps_per_segment(
     cfg: ApproxUnrollingConfig,
 ) -> list[float]:
     """Per-segment lr * K. Use ``lr_list * step_size_list`` if set on config;
-    else equal-partition log_history.json into segments and sum per-step LRs.
+    else equal-partition log_history.json into segments and sum per-step LRs,
+    interpolating between the steps that were logged.
 
     With SGD heavy-ball ``momentum`` beta, scale by the terminal velocity
     1/(1-beta) (Bae et al. 2024, App. D.2).
@@ -99,13 +100,21 @@ def compute_lr_times_steps_per_segment(
         ts_path = Path(str(cfg.checkpoints[-1])) / "trainer_state.json"
         with open(ts_path) as f:
             log_history = json.load(f)["log_history"]
-    step_to_lr = {e["step"]: e["learning_rate"] for e in log_history}
-    return [
-        momentum_scale
-        * sum(
-            step_to_lr.get(s, 0.0)
-            for s in range(boundaries[l] + 1, boundaries[l + 1] + 1)
+    # HF Trainer logs the LR every `logging_steps` steps, and logs evals without one.
+    step_to_lr = {
+        e["step"]: e["learning_rate"] for e in log_history if "learning_rate" in e
+    }
+    if not step_to_lr:
+        raise ValueError(
+            "The training log has no learning rates. Set `lr_list` and "
+            "`step_size_list` on ApproxUnrollingConfig."
         )
+    steps = sorted(step_to_lr)
+    lrs = np.interp(
+        np.arange(1, boundaries[-1] + 1), steps, [step_to_lr[s] for s in steps]
+    )
+    return [
+        momentum_scale * float(lrs[boundaries[l] : boundaries[l + 1]].sum())
         for l in range(L)
     ]
 

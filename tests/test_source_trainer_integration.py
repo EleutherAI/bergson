@@ -214,6 +214,29 @@ def test_lr_times_steps_reads_bergson_history(tmp_path):
     ]
 
 
+def test_lr_times_steps_fills_in_the_steps_hf_did_not_log(tmp_path):
+    """HF Trainer logs every ``logging_steps`` steps; the others trained too."""
+    log_history = [
+        {"step": 5, "learning_rate": 6e-3},
+        {"step": 10, "learning_rate": 1e-3},
+    ]
+    for step in (5, 10):
+        (tmp_path / f"checkpoint-{step}").mkdir()
+    (tmp_path / "checkpoint-10" / "trainer_state.json").write_text(
+        json.dumps({"log_history": log_history})
+    )
+
+    cfg = ApproxUnrollingConfig(
+        checkpoints=[str(tmp_path / f"checkpoint-{step}") for step in (5, 10)],
+        segments=2,
+    )
+    # Steps 1-5 at the first logged LR, then 5e-3, 4e-3, 3e-3, 2e-3, 1e-3.
+    assert compute_lr_times_steps_per_segment(cfg) == [
+        pytest.approx(30e-3),
+        pytest.approx(15e-3),
+    ]
+
+
 def test_unset_momentum_defaults_to_no_scaling():
     """Without a trainer_run, behaviour is exactly as before this change."""
     cfg = ApproxUnrollingConfig(
