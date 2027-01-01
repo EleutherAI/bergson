@@ -1,6 +1,14 @@
 # CHANGELOG
 
 
+## v2.21.3 (2027-01-01)
+
+### Performance Improvements
+
+- Run input_slope's backward pass a transformer block at a time
+  ([`ec96e26`](https://github.com/EleutherAI/bergson/commit/ec96e265de1bf984afa930725eb38faaf3d6f487))
+
+
 ## v2.21.2 (2027-01-01)
 
 ### Bug Fixes
