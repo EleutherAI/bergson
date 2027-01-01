@@ -92,6 +92,8 @@ The paper estimates output token influence by moving the weights a small step al
 
 ``output`` and the input modes need an unprojected query (``projection_dim: 0``) and dot-product scoring, and don't support ``loss_fn: kl``, ``optimizer_state``, ``split_attention_modules``, quantized models, FSDP, or fused MoE experts. The fused attention kernels don't implement forward-mode derivatives, so ``output`` and ``input_slope`` load the model with eager attention. The run saves ``data.hf`` with each example's loss, as the gradient path does, but not ``total_processed.pt``, which only Hessian fitting reads.
 
+For a model too large for one GPU, ``output`` can set ``score_cfg.device_map_auto``, which splits its layers across every visible GPU in a single process, since FSDP can't run the forward-mode passes. Only one GPU computes at a time, so this makes the model fit without making it faster. The query is prepared on the first GPU before each block moves to its layer's GPU, so the first GPU must hold the whole query beside its share of the model. Offloading to the CPU or disk isn't supported.
+
 Input token influence
 ~~~~~~~~~~~~~~~~~~~~~
 

@@ -939,6 +939,12 @@ class ScoreConfig(Serializable):
     ``input_slope`` adds a backward pass, and ``input`` reruns each document
     from every token on, about ``T / 2`` passes for a ``T``-token document."""
 
+    device_map_auto: bool = False
+    """Split the model's layers across every visible GPU in one process, for a
+    model too large for one GPU's forward-mode passes, which FSDP can't run.
+    Only one GPU computes at a time, so this makes the model fit without making
+    it faster. Requires ``token_influence='output'``."""
+
     input_window: int | None = None
     """With ``token_influence='input'``, recompute only this many positions
     from each zeroed token on, and estimate the change in the loss after them.

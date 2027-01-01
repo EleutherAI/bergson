@@ -1,4 +1,5 @@
 import math
+from functools import partial
 from pathlib import Path
 from typing import Literal
 
@@ -13,7 +14,11 @@ from bergson.collector.gradient_collectors import GradientCollector
 from bergson.config import IndexConfig, PreprocessConfig, ScoreConfig
 from bergson.data import load_scores
 from bergson.score.score import score_dataset
-from bergson.score.token_influence import output_token_influence, query_directions
+from bergson.score.token_influence import (
+    check_on_gpus,
+    output_token_influence,
+    query_directions,
+)
 
 from .test_score import _write_query_index
 
@@ -61,17 +66,20 @@ def _score(
     token_influence: Literal["gradient", "output", "input", "input_slope"],
     model=MODEL,
     input_window: int | None = None,
+    device_map_auto: bool = False,
+    nproc_per_node: int = 1,
     **kwargs,
 ):
     cfg = IndexConfig(run_path=str(tmp_path / name), model=model, **kwargs)
     cfg.data.dataset = dataset
-    cfg.distributed.nproc_per_node = 1
+    cfg.distributed.nproc_per_node = nproc_per_node
     # Keep the advantage column.
     cfg.drop_columns = False
     score_cfg = ScoreConfig(
         query_path=str(query_path),
         token_influence=token_influence,
         input_window=input_window,
+        device_map_auto=device_map_auto,
     )
     score_dataset(cfg, score_cfg, PreprocessConfig())
     return load_scores(tmp_path / name)
@@ -224,3 +232,117 @@ def test_output_influence_half_precision_cuda(dtype):
     assert torch.isfinite(scores).all() and torch.isfinite(losses).all()
     corr = torch.corrcoef(torch.stack([scores.flatten(), expected.flatten()]))[0, 1]
     assert corr > 0.99
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA not available")
+def test_device_map_auto_scores_as_one_gpu_does(tmp_path: Path):
+    """device_map_auto runs in one process over every GPU and scores as the
+    default path does. On one GPU this checks the path, not the split."""
+    model = AutoModelForCausalLM.from_pretrained(MODEL, dtype=torch.float32)
+    dataset = _dataset(tmp_path)
+    query_path = _query(tmp_path, model, dataset, num_queries=2)
+
+    expected = _score(
+        tmp_path,
+        "one",
+        dataset,
+        query_path,
+        "output",
+        attribute_tokens=True,
+    )
+    split = _score(
+        tmp_path,
+        "auto",
+        dataset,
+        query_path,
+        "output",
+        device_map_auto=True,
+        nproc_per_node=torch.cuda.device_count(),
+        attribute_tokens=True,
+    )
+    np.testing.assert_allclose(split[:], expected[:], rtol=1e-5, atol=1e-6)
+
+
+def _split_across_two_gpus(model_name: str):
+    load = partial(
+        AutoModelForCausalLM.from_pretrained,
+        model_name,
+        dtype=torch.float32,
+        attn_implementation="eager",
+        # Hub kernels have no forward-mode derivatives; bergson loads without them.
+        use_kernels=False,
+    )
+    one_gpu = load(device_map={"": "cuda:0"})
+    names = [name for name, _ in one_gpu.named_children()]
+    inner = getattr(one_gpu, names[0])
+    layers = [f"{names[0]}.layers.{i}" for i in range(len(inner.layers))]
+    half = len(layers) // 2
+    device_map = {name: "cuda:0" for name in layers[:half]}
+    device_map.update({name: "cuda:1" for name in layers[half:]})
+    for name, _ in inner.named_children():
+        if name != "layers":
+            device_map[f"{names[0]}.{name}"] = (
+                "cuda:0" if name == "embed_tokens" else "cuda:1"
+            )
+    for name in names[1:]:
+        device_map[name] = "cuda:1"
+    return one_gpu, load(device_map=device_map)
+
+
+@pytest.mark.skipif(torch.cuda.device_count() < 2, reason="Needs two GPUs")
+def test_split_model_matches_one_gpu(tmp_path: Path):
+    """Moving each query direction to its weight's GPU gives the same rates and
+    losses as running the whole model on one GPU."""
+    one_gpu, split = _split_across_two_gpus(MODEL)
+    assert {p.device for p in split.parameters()} == {
+        torch.device("cuda:0"),
+        torch.device("cuda:1"),
+    }
+
+    targets = GradientCollector.discover_targets(one_gpu.base_model)
+    rng = torch.Generator().manual_seed(0)
+    # Forward mode copies a non-contiguous direction onto its weight's device,
+    # so a single query column is the case that needs the direction moved.
+    query = {
+        name: torch.randn(math.prod(shape), 1, generator=rng).cuda()
+        for name, (_, shape, _) in targets.items()
+    }
+    data = Dataset.load_from_disk(_dataset(tmp_path))
+    x = torch.tensor(data["input_ids"][2:3], device="cuda:0")
+    y = torch.tensor(data["labels"][2:3], device="cuda:0")
+    cfg = IndexConfig(run_path=str(tmp_path))
+
+    results = [
+        output_token_influence(
+            model, x, y, query_directions(model, query, targets), cfg, [2.0]
+        )
+        for model in (one_gpu, split)
+    ]
+    for expected, actual in zip(*results):
+        torch.testing.assert_close(
+            actual.to(expected.device), expected, rtol=1e-5, atol=1e-6
+        )
+
+
+@pytest.mark.parametrize("token_influence", ["gradient", "input_slope", "input"])
+def test_device_map_auto_needs_output(tmp_path: Path, token_influence):
+    with pytest.raises(ValueError, match="token_influence='output'"):
+        score_dataset(
+            IndexConfig(run_path=str(tmp_path / "scores"), attribute_tokens=True),
+            ScoreConfig(
+                query_path="unused",
+                device_map_auto=True,
+                token_influence=token_influence,
+            ),
+            PreprocessConfig(),
+        )
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA not available")
+def test_check_on_gpus_rejects_offload():
+    model = AutoModelForCausalLM.from_pretrained(
+        MODEL,
+        device_map={"model": "cuda:0", "lm_head": "cpu"},
+    )
+    with pytest.raises(ValueError, match="offloaded to cpu"):
+        check_on_gpus(model)
