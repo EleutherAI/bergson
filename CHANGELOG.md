@@ -1,6 +1,20 @@
 # CHANGELOG
 
 
+## v2.21.1 (2027-01-01)
+
+### Bug Fixes
+
+- Collect the latent projections of transformers' built-in Nemotron-H
+  ([#692](https://github.com/EleutherAI/bergson/pull/692),
+  [`9122ffe`](https://github.com/EleutherAI/bergson/commit/9122ffed89465c8e615ec2ac53a54b4a30578749))
+
+### Performance Improvements
+
+- Avoid dense causal masks ([#690](https://github.com/EleutherAI/bergson/pull/690),
+  [`be66c92`](https://github.com/EleutherAI/bergson/commit/be66c92df0e34be892f123a35680b87d4b1a430f))
+
+
 ## v2.21.0 (2026-12-31)
 
 ### Features
