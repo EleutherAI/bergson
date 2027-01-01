@@ -3,12 +3,13 @@ from collections.abc import Iterator, Mapping
 import torch
 from peft import PeftModel
 from torch import Tensor
-from torch.func import functional_call, grad, jvp
+from torch.func import functional_call, jvp
 from transformers import PreTrainedModel
 
 from bergson.collector.collector import token_losses
 from bergson.config.config import IndexConfig, PreprocessConfig
 from bergson.gradients import LayerAdapter
+from bergson.score.block_backward import embedding_gradient
 from bergson.utils.forward_ad import NormTangentDtype
 
 Direction = tuple[Tensor | tuple[Tensor, Tensor], str, str | None, bool]
@@ -215,21 +216,19 @@ def input_slope(
     differences.
     """
     weights = loss_weights(y, cfg, advantage)
-    # In the model's dtype, every row would be rounded to it.
-    scale = torch.zeros(x.shape, device=x.device)
 
-    def loss(scale: Tensor, moved: dict[str, Tensor]) -> tuple[Tensor, Tensor]:
-        def scale_embeddings(module, args, output):
-            return (output * (1 + scale).unsqueeze(-1)).to(output.dtype)
+    def loss(logits: Tensor) -> tuple[Tensor, Tensor]:
+        terms = token_losses(
+            cfg.loss_fn, logits[:, :-1].float(), y[:, 1:], cfg.label_smoothing
+        )
+        terms = terms.float() * weights
+        return terms.sum(), terms.sum(dim=1)
 
-        hook = model.get_input_embeddings().register_forward_hook(scale_embeddings)
-        try:
-            logits = functional_call(model, moved, (x,)).logits[:, :-1].float()
-        finally:
-            hook.remove()
-        losses = token_losses(cfg.loss_fn, logits, y[:, 1:], cfg.label_smoothing)
-        losses = losses.float() * weights
-        return losses.sum(), losses.sum(dim=1).detach()
+    def embedding_scale_gradient(moved: dict[str, Tensor]) -> tuple[Tensor, Tensor]:
+        embeddings, grad_e, doc_losses = embedding_gradient(
+            model, moved, dict(input_ids=x), loss
+        )
+        return (grad_e.float() * embeddings.float()).sum(-1), doc_losses
 
     scores = []
     doc_losses = weights.new_zeros(len(weights))
@@ -238,9 +237,7 @@ def input_slope(
     # the scores off the autograd graph of the unmoved parameters.
     with torch.no_grad(), NormTangentDtype():
         for moved, direction in query_moves(model, directions):
-            result = jvp(
-                lambda m: grad(loss, has_aux=True)(scale, m), (moved,), (direction,)
-            )
+            result = jvp(embedding_scale_gradient, (moved,), (direction,))
             # Each side is the scale gradient and the per-document losses.
             doc_losses = result[0][1]
             scores.append(result[1][0])

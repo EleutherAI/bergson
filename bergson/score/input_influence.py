@@ -20,13 +20,14 @@ from dataclasses import dataclass, field
 
 import torch
 from peft import PeftModel
-from torch import Tensor, nn
+from torch import Tensor
 from torch.func import functional_call, grad, jvp
 from transformers import PreTrainedModel
 from transformers.modeling_utils import ALL_ATTENTION_FUNCTIONS
 
 from bergson.collector.collector import token_losses
 from bergson.config.config import IndexConfig
+from bergson.score.block_backward import last_block_gradient
 from bergson.score.token_influence import (
     Direction,
     count_queries,
@@ -202,21 +203,6 @@ def zeroing_attention(
 ALL_ATTENTION_FUNCTIONS.register(ATTENTION, zeroing_attention)
 
 
-def _decoder_layers(model: PreTrainedModel | PeftModel) -> list[tuple[str, nn.Module]]:
-    """The model's transformer blocks, named as in ``model.named_modules()``."""
-    base = model.get_base_model() if isinstance(model, PeftModel) else model
-    kinds = set(getattr(base, "_no_split_modules", None) or [])
-    layers: list[tuple[str, nn.Module]] = [
-        (n, m) for n, m in model.named_modules() if type(m).__name__ in kinds
-    ]
-    if not layers:
-        raise ValueError(
-            f"Can't find {type(base).__name__}'s transformer blocks for "
-            "score_cfg.input_window."
-        )
-    return layers
-
-
 def _record_gradients(
     model: PreTrainedModel | PeftModel,
     params: dict[str, Tensor],
@@ -225,70 +211,29 @@ def _record_gradients(
     state: ZeroingPass,
 ) -> Tensor:
     """Run the first pass over the document, fill in each layer's
-    ``grad_o``, and return the document's loss terms.
+    ``grad_o``, and return the document's loss terms."""
 
-    The backward goes one block at a time from each block's saved input, so
-    only one block's activations are held at once.
-    """
-    blocks = _decoder_layers(model)
-    block_inputs = []
-
-    def save_input(module, args, kwargs):
-        block_inputs.append((args, kwargs))
-
-    def loss_from_last_block(probe: Tensor) -> tuple[Tensor, Tensor]:
-        def add_probe(module, args, output):
-            if isinstance(output, tuple):
-                return (output[0] + probe, *output[1:])
-            return output + probe
-
-        hook = blocks[-1][1].register_forward_hook(add_probe)
-        try:
-            inputs = dict(input_ids=x[None], use_cache=False, zeroing=state)
-            logits = functional_call(model, params, (), inputs).logits[0]
-        finally:
-            hook.remove()
-        terms = losses(logits, torch.arange(len(x), device=x.device))
+    def loss(logits: Tensor) -> tuple[Tensor, Tensor]:
+        terms = losses(logits[0], torch.arange(len(x), device=x.device))
         return terms.sum(), terms
 
-    hooks = [
-        block.register_forward_pre_hook(save_input, with_kwargs=True)
-        for _, block in blocks
-    ]
-    try:
-        width = model.config.get_text_config().hidden_size
-        grad_h, terms = grad(loss_from_last_block, has_aux=True)(
-            torch.zeros(1, len(x), width, device=x.device, dtype=model.dtype)
-        )
-    finally:
-        for hook in hooks:
-            hook.remove()
-
-    if not len(blocks) == len(block_inputs) == len(state.layers):
+    inputs = dict(input_ids=x[None], zeroing=state)
+    grad_h, terms, steps = last_block_gradient(model, params, inputs, loss)
+    if len(steps) != len(state.layers):
         raise ValueError(
             f"score_cfg.input_window needs one attention call in each of the "
-            f"{len(blocks)} transformer blocks, but {len(block_inputs)} blocks "
-            f"ran {len(state.layers)} attention calls."
+            f"{len(steps)} transformer blocks, but they ran {len(state.layers)}."
         )
-    for (name, block), (args, kwargs), layer in reversed(
-        list(zip(blocks, block_inputs, state.layers))
-    ):
-        own = {
-            key[len(name) + 1 :]: value
-            for key, value in params.items()
-            if key.startswith(name + ".")
-        }
+    for (h, run), layer in zip(steps, reversed(state.layers)):
 
         def block_loss(h: Tensor, probe: Tensor) -> Tensor:
             state.grad_probe = probe
-            out = functional_call(block, own, (h, *args[1:]), kwargs)
-            out = out[0] if isinstance(out, tuple) else out
-            return (out * grad_h).sum()
+            return (run(h) * grad_h).sum()
 
         assert layer.q is not None
         try:
             grad_h, grad_o = grad(block_loss, argnums=(0, 1))(
-                args[0], torch.zeros_like(layer.q)[None]
+                h, torch.zeros_like(layer.q)[None]
             )
         finally:
             state.grad_probe = None

@@ -109,7 +109,7 @@ With ``input_window``, how the rerun positions change each later position's atte
 
 Attention sinks are tokens, often the document's first, that most later positions attend to whatever the document says. Zeroing one moves much of the document's attention elsewhere, so ``input_window`` scores sinks unreliably: on small models, its score for the first token was often the document's highest, and off by up to 2.4 times the largest exact score. With any input mode, a sink's score mostly measures how the model handles losing the sink rather than what the token says, so leave sinks out of rankings or look at them separately.
 
-``input_slope`` needs about three times the memory of a gradient pass. Its rows are second derivatives, so rounding matters more than for the other modes; score in fp32 or wider.
+``input_slope``'s backward pass reruns the model a transformer block at a time, so besides the logits it holds only one block's activations. It needs each block to take the previous block's output, so it doesn't support multimodal models or models that pass the embeddings to every block, such as Gemma 3n. Its rows are second derivatives, so rounding matters more than for the other modes; score in fp32 or wider.
 
 Span attribution
 ----------------
