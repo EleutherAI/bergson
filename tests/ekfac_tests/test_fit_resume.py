@@ -27,9 +27,11 @@ from tests.ekfac_tests.test_utils import load_sharded_covariances
 DOCS = [[1, 2, 3, 4, 5], [6, 7, 8], [9, 10, 11, 12], [13, 14, 15, 16, 17, 18]]
 
 
-def _fit(model, run_path, hessian_cfg, seed=0):
+def _fit(model, run_path, hessian_cfg, seed=0, max_batch_size=None):
     ds = Dataset.from_dict({"input_ids": DOCS, "length": [len(d) for d in DOCS]})
-    index_cfg = IndexConfig(run_path=str(run_path), include_bias=False)
+    index_cfg = IndexConfig(
+        run_path=str(run_path), include_bias=False, max_batch_size=max_batch_size
+    )
     index_cfg.partial_run_path.mkdir(parents=True, exist_ok=True)
     target_modules = {
         name
@@ -113,6 +115,13 @@ def test_resume_with_other_settings_is_an_error(tmp_path, model, monkeypatch):
     other = HessianConfig(method="kfac", checkpoint_interval=1, hessian_dtype="fp64")
     with pytest.raises(ValueError, match="hessian_dtype changed"):
         _fit(model, tmp_path, other)
+
+    cfg = HessianConfig(method="kfac", checkpoint_interval=1)
+    with pytest.raises(ValueError, match="max_batch_size changed"):
+        _fit(model, tmp_path, cfg, max_batch_size=2)
+    # The gather budget changes only how a fixed batch is transferred.
+    cfg.max_gather_bytes = 1024
+    _fit(model, tmp_path, cfg)
 
 
 def _count_batches(monkeypatch, fit=FACTORED) -> list[int]:

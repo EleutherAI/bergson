@@ -1,7 +1,7 @@
 import math
 import threading
 from collections import deque
-from typing import Callable, Hashable, TypeVar
+from typing import Callable, Hashable, Iterator, TypeVar
 
 import safetensors.torch
 import torch
@@ -78,18 +78,48 @@ class OwnerGathers:
     for them to arrive, so ranks don't stop for each other at every module.
 
     Each gather's ``then`` runs on the owner with the stacked rows, in the
-    order the gathers were sent. At most ``max_bytes`` of rows wait at once."""
+    order the gathers were sent. ``max_bytes`` limits the queue, whereas
+    ``max_gather_bytes`` splits a single dense gather before allocating it."""
 
-    def __init__(self, max_bytes: int = 1 << 30):
+    def __init__(self, max_bytes: int = 1 << 30, *, max_gather_bytes: int = 0):
         self.max_bytes = max_bytes
+        self.max_gather_bytes = max_gather_bytes
         self.pending: deque = deque()
         self.bytes = 0
+
+    def rows_per_rank(self, rows: int, row_bytes: int) -> int:
+        """Rows from each rank that fit together in one receive buffer."""
+        if not self.max_gather_bytes:
+            return rows
+        per_rank = self.max_gather_bytes // dist.get_world_size()
+        return min(rows, max(1, per_rank // row_bytes))
+
+    def chunks(self, rows: int, row_bytes: int) -> Iterator[slice]:
+        """Split the padded row count identically on all ranks, even those
+        with no rows left. Drain large transfers before starting the next."""
+        if not rows:
+            return
+        block = self.rows_per_rank(rows, row_bytes)
+        if rows <= block:
+            yield slice(0, rows)
+            return
+
+        self.flush()
+        for start in range(0, rows, block):
+            yield slice(start, min(start + block, rows))
+            self.flush()
 
     def send(
         self, x: Tensor, rows: int, owner: int, then: Callable[[Tensor], None]
     ) -> None:
         """Send ``x`` padded with zero rows to ``rows``, so the ranks send the
         same shape."""
+        if self.max_gather_bytes:
+            # Make room before allocating, including for unchunked gathers.
+            copies = 1 + (dist.get_world_size() if dist.get_rank() == owner else 0)
+            incoming = copies * rows * math.prod(x.shape[1:]) * x.element_size()
+            while self.pending and self.bytes + incoming > self.max_gather_bytes:
+                self._finish()
         padded = x.new_zeros(rows, *x.shape[1:])
         padded[: x.shape[0]] = x
         stacked = None

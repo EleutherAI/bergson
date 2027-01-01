@@ -1190,6 +1190,15 @@ class HessianConfig(Serializable):
     module's factors on-device. Using a larger fraction improves speed but increases
     memory usage."""
 
+    max_gather_bytes: int = 0
+    """Target maximum size in bytes of a dense KFAC or EKFAC gather on its
+    owning rank. Zero keeps the original unchunked gathers. At least one
+    row or one document gradient per rank must fit."""
+
+    def __post_init__(self):
+        if self.max_gather_bytes < 0:
+            raise ValueError("max_gather_bytes must be nonnegative.")
+
 
 @dataclass
 class LissaConfig(Serializable):

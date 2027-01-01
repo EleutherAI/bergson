@@ -5,6 +5,7 @@ import torch
 
 from bergson import GradientProcessor
 from bergson.config import HessianConfig, IndexConfig
+from bergson.hessians import hessian_approximations as ha
 from bergson.hessians.hessian_approximations import approximate_hessians
 
 from .warm_workers import run_bergson
@@ -54,3 +55,22 @@ def test_autocorrelation_hessian_e2e(tmp_path: Path):
 
     assert len(processor.hessians) > 0
     assert len(processor.hessians_eigen) > 0
+
+
+def test_fit_respects_document_cap(tmp_path, monkeypatch):
+    cfg = IndexConfig(run_path=str(tmp_path), token_batch_size=128, max_batch_size=2)
+    hessian = HessianConfig(method="kfac")
+    monkeypatch.setattr(ha, "init_dist", lambda *args: None)
+    monkeypatch.setattr(ha, "setup_model_and_peft", lambda *args, **kw: (None, None))
+    batches = []
+    monkeypatch.setattr(
+        ha, "fit_factored_hessians", lambda **kw: batches.extend(kw["batches"])
+    )
+    ha.hessian_worker(0, 0, 1, cfg, hessian, {"length": [4, 6, 5, 2, 3]})
+    assert sorted(map(len, batches)) == [1, 2, 2]
+    assert sorted(i for batch in batches for i in batch) == list(range(5))
+
+
+def test_negative_gather_budget():
+    with pytest.raises(ValueError, match="max_gather_bytes"):
+        HessianConfig(method="kfac", max_gather_bytes=-1)

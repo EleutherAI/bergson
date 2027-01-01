@@ -183,7 +183,14 @@ def write_eigenvectors(root: Path, world_size: int):
             save_file(shard, str(root / sub / f"shard_{rank}.safetensors"))
 
 
-def fit_small(rank: int, world_size: int, port: int, root: str, local_bytes: float):
+def fit_small(
+    rank: int,
+    world_size: int,
+    port: int,
+    root: str,
+    local_bytes: float,
+    max_gather_bytes: int = 0,
+):
     """Covariances and eigenvalue corrections over ``world_size`` gloo ranks,
     each keeping ``local_bytes`` of factors, or over every rank's batches in
     one process when ``world_size`` is 1."""
@@ -211,6 +218,7 @@ def fit_small(rank: int, world_size: int, port: int, root: str, local_bytes: flo
                 processor=processor,
                 eigen_path=eigen_path,
                 local_bytes=local_bytes,
+                max_gather_bytes=max_gather_bytes,
             )
             if ev_correction
             else CovarianceCollector(
@@ -219,9 +227,21 @@ def fit_small(rank: int, world_size: int, port: int, root: str, local_bytes: flo
                 dtype=torch.float64,
                 processor=processor,
                 local_bytes=local_bytes,
+                max_gather_bytes=max_gather_bytes,
             )
         )
-        if collector.owners is not None:
+        if max_gather_bytes:
+            # Check the shape of the actual transfers, including padding on ranks
+            # with fewer rows. A document gradient cannot be split across gathers.
+            send = collector.gathers.send
+
+            def checked_send(x, rows, owner, then):
+                size = world_size * x.shape[1:].numel() * x.element_size()
+                assert rows <= max(1, max_gather_bytes // size)
+                send(x, rows, owner, then)
+
+            collector.gathers.send = checked_send
+        elif collector.owners is not None:
             # Rows arrive while a later batch runs, not all at teardown.
             collector.gathers.max_bytes = 0
         run_batches(collector, batches)
@@ -234,9 +254,12 @@ def fit_small(rank: int, world_size: int, port: int, root: str, local_bytes: flo
 
 # Every module gathered to its owner, the smallest kept on every rank (four
 # covariances and one module's corrections), and every module kept
-@pytest.mark.parametrize("local_bytes", [0, 1000, float("inf")])
+@pytest.mark.parametrize(
+    "local_bytes, max_gather_bytes",
+    [(0, 0), (1000, 0), (float("inf"), 0), (0, 384)],
+)
 def test_gloo_ranks_match_one_process_on_cpu(
-    tmp_path: Path, monkeypatch, local_bytes: float
+    tmp_path: Path, monkeypatch, local_bytes: float, max_gather_bytes: int
 ):
     # Collectors place their factors on the GPU when one is visible, and gloo
     # can't gather CUDA tensors.
@@ -249,7 +272,7 @@ def test_gloo_ranks_match_one_process_on_cpu(
     mp.spawn(fit_small, args=(1, port, str(tmp_path), local_bytes), nprocs=1)
     mp.spawn(
         fit_small,
-        args=(CPU_RANKS, port, str(tmp_path), local_bytes),
+        args=(CPU_RANKS, port, str(tmp_path), local_bytes, max_gather_bytes),
         nprocs=CPU_RANKS,
     )
 

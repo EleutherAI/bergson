@@ -89,6 +89,9 @@ class CovarianceCollector(HookCollectorBase):
     """Bytes of covariances each rank may keep, smallest first. Each is chosen
     on its own, so a module's small factor can stay local while its large one
     goes to its owner."""
+
+    max_gather_bytes: int = 0
+
     saves: BackgroundSaves | None = None
     """Thread the shards are saved on; without one, teardown saves them
     before it returns."""
@@ -123,7 +126,7 @@ class CovarianceCollector(HookCollectorBase):
 
         self.owners = assign_module_owners(self.target_info, self.world_size)
         self._rows = 0  # set per batch by with_batch
-        self.gathers = OwnerGathers()
+        self.gathers = OwnerGathers(max_gather_bytes=self.max_gather_bytes)
         itemsize = torch.empty((), dtype=self.dtype).element_size()
         self.local = local_modules(
             {
@@ -250,7 +253,8 @@ class CovarianceCollector(HookCollectorBase):
             add_gram(covariances[name], stacked)
 
         # Sent in the model's dtype and cast on the owner, which moves less data.
-        self.gathers.send(x, self._rows, self.owners[name], add)
+        for part in self.gathers.chunks(self._rows, x.size(1) * x.element_size()):
+            self.gathers.send(x[part], part.stop - part.start, self.owners[name], add)
 
     def state_dict(self) -> dict:
         """The running sums this rank holds, so an interrupted fit can resume."""
