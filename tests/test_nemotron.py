@@ -5,7 +5,12 @@ import torch
 from torch.nn.attention.bias import CausalBias
 from transformers.integrations.sdpa_attention import sdpa_attention_forward
 
-from bergson.hessians.nemotron import nemotron_causal_mask
+from bergson.collection import collect_gradients
+from bergson.collector.gradient_collectors import GradientCollector
+from bergson.collector.nemotron import nemotron_causal_mask
+from bergson.config import IndexConfig
+from bergson.gradients import GradientProcessor
+from bergson.utils.batch_size import _fits
 
 
 class NemotronHModel:
@@ -100,3 +105,35 @@ def test_restore_after_interruption():
         with nemotron_causal_mask(model):
             raise RuntimeError("interrupted")
     assert "_update_causal_mask" not in vars(model)
+
+
+def test_collection_and_batch_size_probe_use_causal_bias(tmp_path, model, dataset):
+    masks = []
+    base = model.base_model
+
+    class NemotronHModel(type(base)):
+        def _update_causal_mask(self, attention_mask, input_tensor, cache_position):
+            return None
+
+        def forward(self, input_ids, **kwargs):
+            positions = torch.arange(input_ids.shape[1], device=input_ids.device)
+            x = self.embed_tokens(input_ids)
+            masks.append(self._update_causal_mask(None, x, positions))
+            return super().forward(input_ids, **kwargs)
+
+    base.__class__ = NemotronHModel
+    base.config.model_type = "nemotron_h"
+    base.config.sliding_window = None
+    base.config._attn_implementation = "sdpa"
+
+    cfg = IndexConfig(run_path=str(tmp_path), token_batch_size=1024)
+    processor = GradientProcessor(projection_dim=4)
+    collect_gradients(model=model, data=dataset, processor=processor, cfg=cfg)
+    assert masks and all(isinstance(m, CausalBias) for m in masks)
+
+    masks.clear()
+    collector = GradientCollector(
+        model=base, cfg=cfg, processor=processor, data=dataset
+    )
+    assert _fits(cfg, model, dataset, collector, [[0, 1]])
+    assert masks and all(isinstance(m, CausalBias) for m in masks)

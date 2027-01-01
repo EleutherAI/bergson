@@ -1,4 +1,4 @@
-"""Causal attention for the Nemotron-H remote model during Hessian fits."""
+"""Causal attention for the Nemotron-H remote model while collecting gradients."""
 
 from contextlib import contextmanager
 from inspect import signature
