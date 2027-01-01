@@ -1,6 +1,8 @@
 """The loss is computed only at the positions with a label, a few at a time, and
 must backpropagate the same gradients as a loss over every position's logits."""
 
+from types import SimpleNamespace
+
 import pytest
 import torch
 import torch.nn.functional as F
@@ -116,3 +118,110 @@ def test_batch_without_labels_has_no_loss(model, use_dataset_labels, length):
         losses, grad = embedding_gradient(model, lambda: fwd_bwd(model, x, y, {}))
         assert losses.tolist() == [0.0, 0.0]
         assert not grad.any()
+
+
+@pytest.mark.parametrize("method", ["gradient", "empirical", "sampled"])
+@pytest.mark.parametrize("reduction", ["mean", "sum"])
+def test_frozen_head_projects_in_chunks(model, monkeypatch, method, reduction):
+    model = model.double().eval()
+    head = model.get_output_embeddings().requires_grad_(False)
+    cfg = IndexConfig(run_path="unused", loss_reduction=reduction, label_smoothing=0.1)
+    if method == "gradient":
+        run = fwd_bwd_factory(cfg)
+    else:
+        run = fwd_bwd_hessian_factory(
+            cfg, HessianConfig(method="kfac", use_dataset_labels=method == "empirical")
+        )
+    monkeypatch.setattr(
+        torch, "multinomial", lambda probs, **_: probs.argmax(-1, keepdim=True)
+    )
+
+    def step():
+        return run(model, X, Y, {"advantage": [0.25, -2.0]})
+
+    expected = embedding_gradient(model, step)
+    sizes = []
+    linear = F.linear
+
+    def track(input, weight, bias=None):
+        if weight is head.weight:
+            sizes.append(input.size(1))
+        return linear(input, weight, bias)
+
+    monkeypatch.setattr(F, "linear", track)
+    monkeypatch.setattr(collector, "LOSS_CHUNK_NUMEL", 1)
+    actual = embedding_gradient(model, step)
+    assert sizes == [1] * LABELED_POSITIONS
+    torch.testing.assert_close(actual, expected)
+    assert "forward" not in vars(head)
+
+
+def test_frozen_head_hook_keeps_normal_forward(model, monkeypatch):
+    head = model.get_output_embeddings().requires_grad_(False)
+    monkeypatch.setattr(collector, "LOSS_CHUNK_NUMEL", 1)
+    sizes = []
+
+    def scale(_module, args, output):
+        sizes.append(args[0].size(1))
+        return output * 2
+
+    head.register_forward_hook(scale)
+    cfg = IndexConfig(run_path="unused")
+    actual = fwd_bwd_factory(cfg)(model, X, Y, {})
+    assert sizes == [LABELED_POSITIONS]
+    expected = token_losses("ce", model(X).logits[:, :-1], Y[:, 1:]).sum(1)
+    torch.testing.assert_close(actual, expected)
+
+
+def test_chunked_head_restored_on_error(model, monkeypatch):
+    head = model.get_output_embeddings().requires_grad_(False)
+    monkeypatch.setattr(collector, "LOSS_CHUNK_NUMEL", 1)
+
+    def fail(*args):
+        raise RuntimeError("loss failed")
+
+    with pytest.raises(RuntimeError, match="loss failed"):
+        collector.backward_labeled(model, X, Y, 1.0, fail)
+    assert "forward" not in vars(head)
+    assert model(X).logits.size(-1) == head.out_features
+
+
+class NemotronHForCausalLM(torch.nn.Module):
+    """A frozen head that projects every position and upcasts the result."""
+
+    def __init__(self):
+        super().__init__()
+        self.lm_head = torch.nn.Linear(8, 16).double().requires_grad_(False)
+        self.dtype = torch.float64
+
+    def get_output_embeddings(self):
+        return self.lm_head
+
+    def forward(self, input_ids):
+        return SimpleNamespace(logits=self.lm_head(input_ids).float())
+
+
+def test_chunked_head_upcasts_and_skips_the_last_position(monkeypatch):
+    model = NemotronHForCausalLM()
+    cfg = IndexConfig(run_path="unused", loss_reduction="mean")
+    run = fwd_bwd_hessian_factory(
+        cfg, HessianConfig(method="kfac", use_dataset_labels=True)
+    )
+    x = torch.randn(*X.shape, 8, dtype=torch.float64, requires_grad=True)
+    expected = run(model, x, Y, {}), x.grad
+    x.grad = None
+    monkeypatch.setattr(collector, "LOSS_CHUNK_NUMEL", 2 * 16 * 3)
+    assert collector._chunkable_head(model, Y[:, 1:]) is model.lm_head
+    actual = run(model, x, Y, {}), x.grad
+    torch.testing.assert_close(actual, expected)
+    assert not x.grad[:, -1].any()
+
+
+def test_unknown_logit_transform_keeps_normal_forward(monkeypatch):
+    class SoftCap(NemotronHForCausalLM):
+        def forward(self, input_ids):
+            return SimpleNamespace(logits=super().forward(input_ids).logits.tanh())
+
+    model = SoftCap()
+    monkeypatch.setattr(collector, "LOSS_CHUNK_NUMEL", 1)
+    assert collector._chunkable_head(model, Y[:, 1:]) is None

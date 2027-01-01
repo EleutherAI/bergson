@@ -1115,48 +1115,131 @@ LOSS_CHUNK_NUMEL = 1 << 27
 """Logits the loss and its gradient are computed on at once (512 MB in fp32)."""
 
 
-def labeled_logits(model, x: Tensor, y: Tensor) -> tuple[Tensor, Tensor]:
-    """Logits ``[batch, positions, vocab]`` and next-token labels ``[batch,
-    positions]`` at the positions where any document of the batch has a label.
-
-    The other positions have no loss, so models that take ``logits_to_keep`` skip
-    their output layer there."""
+def _labeled_inputs(model, y: Tensor) -> tuple[Tensor, dict]:
+    """Select positions that predict a label in at least one document."""
     labels = y[:, 1:]
     base: Any = model.get_base_model() if isinstance(model, PeftModel) else model
     # A collector hooks an output layer with an adapter, and needs every position
     adapted = isinstance(base.get_output_embeddings(), BaseTunerLayer)
     if adapted or "logits_to_keep" not in inspect.signature(base.forward).parameters:
-        return model(x).logits[:, :-1], labels
+        return labels, {}
 
     keep = (labels != -100).any(0).nonzero().squeeze(-1)
-    return model(x, logits_to_keep=keep).logits, labels[:, keep]
+    return labels[:, keep], {"logits_to_keep": keep}
 
 
-def backward_in_chunks(
-    logits: Tensor,
+def labeled_logits(model, x: Tensor, y: Tensor) -> tuple[Tensor, Tensor]:
+    """Return logits and next-token labels at the selected positions."""
+    labels, kwargs = _labeled_inputs(model, y)
+    logits = model(x, **kwargs).logits
+    return (logits if kwargs else logits[:, :-1]), labels
+
+
+def _loss_and_gradient(
+    inputs: Tensor,
     labels: Tensor,
     weights: Tensor | float,
     loss_fn: Callable[[Tensor, Tensor], Tensor],
-) -> Tensor:
-    """Backpropagate the sum of every document's loss times its weight, and return
-    the unweighted losses ``[batch]``.
+    vocab_size: int,
+    project: Callable[[Tensor], Tensor] | None = None,
+) -> tuple[Tensor, Tensor]:
+    """Compute unweighted document losses and the gradient of their weighted sum.
 
-    ``loss_fn`` maps logits and labels to per-token losses. It runs on a few
-    positions at a time, as its softmax and gradient each take as much memory as
-    the logits it is given."""
-    step = max(1, LOSS_CHUNK_NUMEL // (logits.size(0) * logits.size(-1)))
-    gradient = torch.empty_like(logits)
+    Chunk the output projection too when its input is available. Otherwise
+    ``inputs`` already holds the logits.
+    """
+    step = max(1, LOSS_CHUNK_NUMEL // (inputs.size(0) * vocab_size))
+    gradient = torch.empty_like(inputs)
     losses = []
     # A batch without labels takes one empty chunk, for a zero loss and gradient
-    for start in range(0, max(1, logits.size(1)), step):
+    for start in range(0, max(1, inputs.size(1)), step):
         chunk = slice(start, start + step)
-        part = logits[:, chunk].detach().requires_grad_(True)
-        part_losses = loss_fn(part, labels[:, chunk])
+        part = inputs[:, chunk].detach().requires_grad_(True)
+        part_losses = loss_fn(project(part) if project else part, labels[:, chunk])
         loss = (part_losses.sum(1) * weights).sum()
         (gradient[:, chunk],) = torch.autograd.grad(loss, part)
         losses.append(part_losses.detach())
-    logits.backward(gradient)
-    return torch.cat(losses, dim=1).sum(1)
+    return torch.cat(losses, dim=1).sum(1), gradient
+
+
+def _chunkable_head(model, labels: Tensor) -> nn.Linear | None:
+    """Only replace a frozen linear projection whose output goes straight
+    to logits. Other models may transform the logits before returning them."""
+    base: Any = model.get_base_model() if isinstance(model, PeftModel) else model
+    head = base.get_output_embeddings()
+    if (
+        type(head) is not nn.Linear
+        or labels.numel() * head.out_features <= LOSS_CHUNK_NUMEL
+        or any(p.requires_grad for p in head.parameters())
+        or "forward" in vars(head)
+        or head._forward_hooks
+        or head._forward_pre_hooks
+        or head._backward_hooks
+        or head._backward_pre_hooks
+    ):
+        return None
+
+    # Check the forward implementation, since FSDP changes the class name.
+    if getattr(base.forward, "__qualname__", "") in {
+        "LlamaForCausalLM.forward",
+        "MistralForCausalLM.forward",
+        "Phi3ForCausalLM.forward",
+        "Qwen2ForCausalLM.forward",
+        "Qwen3ForCausalLM.forward",
+        "NemotronHForCausalLM.forward",
+    }:
+        return head
+    return None
+
+
+def backward_labeled(
+    model,
+    x: Tensor,
+    y: Tensor,
+    weights: Tensor | float,
+    loss_fn: Callable[[Tensor, Tensor], Tensor],
+) -> Tensor:
+    """Backpropagate once through the full sequence and return document losses."""
+    labels, kwargs = _labeled_inputs(model, y)
+    head = _chunkable_head(model, labels)
+    if head is None:
+        logits = model(x, **kwargs).logits
+        if not kwargs:
+            logits = logits[:, :-1]
+        losses, grad = _loss_and_gradient(
+            logits, labels, weights, loss_fn, logits.size(-1)
+        )
+        logits.backward(grad)
+        return losses
+
+    # Finish using the head inside the forward while FSDP has its full weight.
+    # Pass the hidden states back through the model's normal output so the
+    # backward still runs FSDP's hooks.
+    linear = head.forward
+    vocab_size = head.out_features
+    base = model.get_base_model() if isinstance(model, PeftModel) else model
+    cast = base.forward.__qualname__ == "NemotronHForCausalLM.forward"
+    result = []
+
+    def project(part: Tensor) -> Tensor:
+        logits = linear(part)
+        return logits.float() if cast else logits
+
+    def forward(input: Tensor) -> Tensor:
+        hidden = input if kwargs else input[:, :-1]
+        result.append(
+            _loss_and_gradient(hidden, labels, weights, loss_fn, vocab_size, project)
+        )
+        return hidden
+
+    head.forward = forward
+    try:
+        hidden = model(x, **kwargs).logits
+    finally:
+        del head.forward
+    ((losses, grad),) = result
+    hidden.backward(grad)
+    return losses
 
 
 def fwd_bwd_factory(cfg: IndexConfig) -> Callable:
@@ -1182,16 +1265,17 @@ def fwd_bwd_factory(cfg: IndexConfig) -> Callable:
     """
 
     def fwd_bwd(model, x: Tensor, y: Tensor, batch: dict):
-        logits, labels = labeled_logits(model, x, y)
-        masks = labels != -100
+        masks = y[:, 1:] != -100
         denoms = (
             masks.sum(dim=1, dtype=model.dtype) if cfg.loss_reduction == "mean" else 1.0
         )
         advantage = 1.0
         if "advantage" in batch:
-            advantage = torch.tensor(batch["advantage"], device=logits.device)
+            advantage = torch.tensor(batch["advantage"], device=x.device)
 
         if cfg.loss_fn == "kl":
+            logits, labels = labeled_logits(model, x, y)
+            masks = labels != -100
             with torch.inference_mode():
                 set_peft_enabled(model, False)
                 ref_lps = torch.log_softmax(labeled_logits(model, x, y)[0], dim=-1)
@@ -1205,9 +1289,10 @@ def fwd_bwd_factory(cfg: IndexConfig) -> Callable:
             losses.sum().backward()
         else:
             weights = advantage / denoms
-            losses = weights * backward_in_chunks(
-                logits,
-                labels,
+            losses = weights * backward_labeled(
+                model,
+                x,
+                y,
                 weights,
                 lambda logits, labels: token_losses(
                     cfg.loss_fn, logits, labels, cfg.label_smoothing
@@ -1248,16 +1333,15 @@ def fwd_bwd_hessian_factory(
                 sampled_tokens = sampled_tokens.masked_fill(labels == -100, -100)
             return token_losses("ce", logits, sampled_tokens)
 
-        logits, labels = labeled_logits(model, x, y)
         denoms = (
-            (labels != -100).sum(dim=1, dtype=model.dtype)
+            (y[:, 1:] != -100).sum(dim=1, dtype=model.dtype)
             if index_cfg.loss_reduction == "mean"
             else 1.0
         )
         # A document's gradient outer product estimates the Hessian of its
         # summed loss; dividing the gradient by sqrt(denoms) rather than denoms
         # gives the Hessian of its mean loss, which is 1/denoms times smaller.
-        losses = backward_in_chunks(logits, labels, denoms**-0.5, loss_fn)
+        losses = backward_labeled(model, x, y, denoms**-0.5, loss_fn)
         model.zero_grad()
 
         return losses / denoms

@@ -8,6 +8,8 @@ If `nvidia-smi topo -m` shows SYS between GPUs, setting NCCL_P2P_LEVEL=SYS might
 
 Set ``bergson.score.scorer.MAX_DIRECT_LOW_RANK_BATCH_SIZE`` in each worker to the largest local batch size for scoring dense gradients directly against low-rank query factors (default ``1``, ``0`` disables this optimization).
 
+For large batches on supported causal language models, Bergson projects the hidden states through a frozen linear output layer a few positions at a time during gradient collection and Hessian fitting. This keeps the full input context. Adapted, trainable or hooked output layers, models with other logit transformations and KL divergence use the usual forward pass.
+
 Fitting Hessian approximations
 ------------------------------
 
