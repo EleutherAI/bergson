@@ -21,9 +21,8 @@ from tests.test_moe import PATTERN, build_model
 
 FAMILIES = ["gpt_oss", "mixtral", "nemotron_h"]
 BATCHES = [[0, 1], [2]]
-# Nemotron-H modules that can't be collected: a grouped convolution, and
-# projections that take every document's positions in one dimension
-FILTER = "*.conv1d,*_latent_proj"
+# Nemotron-H's grouped convolution can't be collected
+FILTER = "*.conv1d"
 
 
 def nemotron_h_config() -> NemotronHConfig:
@@ -82,7 +81,14 @@ def test_ekfac_fit(tmp_path: Path, data, family: str):
             network(family),
             data,
             cfg,
-            HessianConfig(method="kfac", ev_correction=True, hessian_dtype="fp64"),
+            # Sampled labels would put the corrections partly along eigenvectors of
+            # zero eigenvalues, which rounding alone changes
+            HessianConfig(
+                method="kfac",
+                ev_correction=True,
+                hessian_dtype="fp64",
+                use_dataset_labels=True,
+            ),
             target_modules=None,
             attention_cfgs={},
             batches=BATCHES,
