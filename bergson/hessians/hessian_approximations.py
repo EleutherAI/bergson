@@ -1,10 +1,14 @@
 import gc
+import hashlib
 import json
 import os
 import shutil
 import warnings
 from contextlib import ExitStack
+from dataclasses import asdict
+from typing import cast
 
+import pyarrow as pa
 import torch
 import torch.distributed as dist
 from datasets import Dataset
@@ -336,7 +340,9 @@ def fit_autocorrelation_hessian(
     )
 
     # The Gram is over the projected gradients, so it depends on the projection.
-    settings = _checkpoint_settings(index_cfg, hessian_cfg, len(data))
+    settings = _checkpoint_settings(
+        index_cfg, hessian_cfg, data, target_modules, attention_cfgs
+    )
     for key in PROJECTION_SETTINGS:
         settings[key] = getattr(index_cfg, key)
 
@@ -394,7 +400,10 @@ def fit_factored_hessians(
     # A resumed fit only reruns the phases its marker does not record.
     settings = None
     if hessian_cfg.checkpoint_interval > 0:
-        settings = _checkpoint_settings(index_cfg, hessian_cfg, len(data))
+        settings = _checkpoint_settings(
+            index_cfg, hessian_cfg, data, target_modules, attention_cfgs
+        )
+        kwargs["checkpoint_settings"] = settings
     device = torch.device(model.device)  # type: ignore[attr-defined]
     done = _load_phase(path, settings, device) if settings else None
     finished = FIT_PHASES.index(done["phase"]) + 1 if done else 0
@@ -569,13 +578,53 @@ def _load_phase(path: str, settings: dict, device: torch.device) -> dict | None:
     return done
 
 
+def _fit_data_digest(data: Dataset) -> str:
+    """Hash the ordered inputs, including row boundaries and masked labels.
+
+    Different datasets can share a cache fingerprint (e.g. after adding the
+    advantage column). Read bounded Arrow batches in logical dataset order.
+    """
+    digest = hashlib.sha256()
+    columns = [
+        k for k in ("input_ids", "labels", "advantage") if k in data.column_names
+    ]
+    for batch in data.with_format("arrow", columns=columns).iter(batch_size=128):
+        for name in columns:
+            values = cast(pa.Table, batch)[name].combine_chunks()
+            digest.update(f"{name}:{values.type}".encode())
+            if name != "advantage":
+                digest.update(values.value_lengths().to_numpy())
+                values = values.flatten()
+            digest.update(values.to_numpy(zero_copy_only=False))
+    return digest.hexdigest()
+
+
 def _checkpoint_settings(
-    index_cfg: IndexConfig, hessian_cfg: HessianConfig, num_documents: int
+    index_cfg: IndexConfig,
+    hessian_cfg: HessianConfig,
+    data: Dataset,
+    target_modules: set[str] | None,
+    attention_cfgs: dict[str, AttentionConfig] | None,
 ) -> dict:
     """The settings a fit's saved sums depend on."""
+    if not hessian_cfg.checkpoint_interval:
+        return {}
     return {
         "model": index_cfg.model,
-        "num_documents": num_documents,
+        "revision": index_cfg.revision,
+        "precision": index_cfg.precision,
+        "num_documents": len(data),
+        "dataset": _fit_data_digest(data),
+        "loss_fn": index_cfg.loss_fn,
+        "loss_reduction": index_cfg.loss_reduction,
+        "label_smoothing": index_cfg.label_smoothing,
+        "logit_scale": index_cfg.logit_scale,
+        "include_bias": index_cfg.include_bias,
+        "target_modules": (
+            sorted(target_modules) if target_modules is not None else None
+        ),
+        "filter_modules": index_cfg.filter_modules,
+        "attention": {k: asdict(v) for k, v in (attention_cfgs or {}).items()},
         "method": hessian_cfg.method,
         "hessian_dtype": hessian_cfg.hessian_dtype,
         "use_dataset_labels": hessian_cfg.use_dataset_labels,
@@ -606,6 +655,7 @@ def collect_hessians(
     num_documents: int = 1,
     eigenvectors: tuple[dict[str, Tensor], dict[str, Tensor]] | None = None,
     saves: BackgroundSaves | None = None,
+    checkpoint_settings: dict | None = None,
 ) -> HookCollectorBase:
     """
     Compute Hessian approximations using the hooks specified in the collector.
@@ -661,7 +711,10 @@ def collect_hessians(
             "ev_correction" if ev_correction else "covariance",
         ),
         checkpoint_interval=hessian_cfg.checkpoint_interval,
-        checkpoint_settings=_checkpoint_settings(index_cfg, hessian_cfg, len(data)),
+        checkpoint_settings=checkpoint_settings
+        or _checkpoint_settings(
+            index_cfg, hessian_cfg, data, target_modules, attention_cfgs
+        ),
     )
 
     computer.forward_backward = fwd_bwd_hessian_factory(index_cfg, hessian_cfg)

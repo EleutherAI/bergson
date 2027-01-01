@@ -143,9 +143,13 @@ def _fit_ekfac(
     batches=None,
     hessian_dtype="fp32",
     local_factor_memory=0.0,
+    labels=None,
+    **index_kwargs,
 ):
     ds = Dataset.from_dict({"input_ids": docs, "length": [len(d) for d in docs]})
-    index_cfg = IndexConfig(run_path=str(run_path), include_bias=False)
+    if labels is not None:
+        ds = ds.add_column("labels", labels)
+    index_cfg = IndexConfig(run_path=str(run_path), **index_kwargs)
     index_cfg.partial_run_path.mkdir(parents=True, exist_ok=True)
     target_modules = {
         name
@@ -200,6 +204,44 @@ def test_resume_after_a_phase_with_other_settings_is_an_error(
 
     with pytest.raises(ValueError, match="hessian_dtype changed"):
         _fit_ekfac(model, tmp_path, hessian_dtype="fp64")
+
+
+def test_fit_digest_follows_logical_rows():
+    data = Dataset.from_dict({"input_ids": [[1, 2], [3, 4]]})
+    digest = approximations._fit_data_digest
+    reordered = data.select([1, 0])
+    assert digest(reordered) != digest(data)
+    assert digest(reordered) == digest(reordered.flatten_indices())
+    assert digest(data) != digest(Dataset.from_dict({"input_ids": [[1], [2, 3, 4]]}))
+    assert digest(data.add_column("advantage", [1.0, 1.0])) != digest(
+        data.add_column("advantage", [1.0, -1.0])
+    )
+
+
+@pytest.mark.parametrize("after_covariance", [False, True])
+def test_resume_checks_fit_inputs(tmp_path, model, monkeypatch, after_covariance):
+    model = model.to(get_device(0))
+    docs = [d[:3] for d in DOCS]
+    with monkeypatch.context() as m:
+        if after_covariance:
+            _crash_in_eigendecomposition(m)
+        else:
+            _crash_after(m, 2)
+        with pytest.raises(RuntimeError, match="interrupted"):
+            _fit_ekfac(model, tmp_path, docs=docs, labels=docs)
+
+    # Same row indices, batch shapes and token counts, different documents.
+    with pytest.raises(ValueError, match="dataset changed"):
+        _fit_ekfac(model, tmp_path, docs=docs[::-1], labels=docs[::-1])
+    with pytest.raises(ValueError, match="dataset changed"):
+        _fit_ekfac(model, tmp_path, docs=docs, labels=[[1, -100, 3], *docs[1:]])
+    for key, value in (
+        ("loss_reduction", "mean"),
+        ("revision", "other"),
+        ("include_bias", True),
+    ):
+        with pytest.raises(ValueError, match=f"{key} changed"):
+            _fit_ekfac(model, tmp_path, docs=docs, labels=docs, **{key: value})
 
 
 # With a GPU, 0.2 keeps every correction of this model on the device. Without
