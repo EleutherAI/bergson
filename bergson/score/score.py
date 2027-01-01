@@ -45,6 +45,7 @@ from bergson.score.score_writer import (
 )
 from bergson.score.scorer import Scorer, low_rank_query
 from bergson.score.token_influence import (
+    check_on_gpus,
     check_token_influence_supported,
     input_slope,
     output_token_influence,
@@ -490,12 +491,14 @@ def token_influence_worker(
     # The fused attention kernels don't implement forward-mode derivatives.
     model, target_modules = setup_model_and_peft(
         index_cfg,
+        device_map_auto=score_cfg.device_map_auto,
         attn_implementation=(
             ATTENTION if score_cfg.token_influence == "input" else "eager"
         ),
     )
     # Dropout would give each query column its own random model.
     model.eval()
+    check_on_gpus(model)
     # Saves the processor config beside the scores, as score_worker does.
     create_processor(model, index_cfg, target_modules)
     device = torch.device(get_device(local_rank))
@@ -524,6 +527,9 @@ def token_influence_worker(
             index_cfg.filter_modules,
         ),
     )
+    # The directions hold the query blocks they need, each on its weight's GPU.
+    scorer.query_grads_t.clear()
+    scorer.query_low_rank.clear()
 
     per_doc_losses = torch.zeros(len(ds), device=device, dtype=torch.float32)
     batches = allocate_batches(
@@ -660,6 +666,15 @@ def score_dataset(
         raise ValueError("score_cfg.candidates does not support attribute_tokens.")
 
     forward_mode = uses_forward_mode(index_cfg, score_cfg, preprocess_cfg)
+    if score_cfg.device_map_auto and index_cfg.distributed.nnode > 1:
+        raise ValueError("device_map_auto runs on a single node.")
+    if score_cfg.device_map_auto and not (
+        forward_mode and score_cfg.token_influence == "output"
+    ):
+        raise ValueError(
+            "device_map_auto needs token_influence='output' with attribute_tokens "
+            "or a span_column."
+        )
 
     processor = processor_for(index_cfg)
     processor.check_saved_projection(score_cfg.query_path, "The query")
@@ -684,6 +699,10 @@ def score_dataset(
         print(
             f"reducing to nnode=1 and nproc_per_node={dist_cfg.nproc_per_node} for step"
         )
+    # launch_distributed_run gives each process one GPU, so one process sees them all.
+    if score_cfg.device_map_auto and dist_cfg.world_size > 1:
+        dist_cfg = cap_world_size_to_dataset(dist_cfg, 1)
+        print("reducing to one process to split the model across every GPU")
 
     launch_distributed_run(
         "score",
