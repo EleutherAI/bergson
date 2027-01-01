@@ -18,6 +18,8 @@ Scoring
 
 To fit more unprojected queries in GPU memory when attributing using an influence function with a factored Hessian, set ``score_cfg.query_rank`` (see :ref:`methods/influence-functions:Low-rank query gradients`), or set ``score_cfg.query_batch_size`` to score queries in batches over multiple passes.
 
+When saving low-rank queries, Bergson batches randomized SVD across up to eight routed experts. Set ``bergson.collector.low_rank.MAX_EXPERT_SVD_ELEMENTS`` per worker to limit the number of solved FP32 gradient elements in each group (default ``2**25``, or 128 MiB). Set it to ``0`` to process one expert at a time.
+
 CPU memory
 ----------
 

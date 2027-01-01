@@ -3,8 +3,9 @@
 import pytest
 import torch
 
+from bergson.collector import low_rank
 from bergson.collector.low_rank import LowRankQueryCollector
-from bergson.config import PreprocessConfig, ScoreConfig
+from bergson.config import IndexConfig, PreprocessConfig, ScoreConfig
 from bergson.hessians.preconditioner import FactoredPreconditioner
 from bergson.moe import expand_moe
 from bergson.score.low_rank_index import LowRankQueryIndex
@@ -118,3 +119,88 @@ def test_load_query_slice_and_dense_exceptions(tmp_path, dataset):
     (path / "query_factors.bin").write_bytes(b"")
     with pytest.raises(ValueError, match="Wrong size"):
         load()
+
+
+@pytest.mark.parametrize("o,i", [(24, 12), (12, 24), (16, 16)])
+def test_expert_svd_matches_individual_solves(tmp_path, dataset, o, i, monkeypatch):
+    """Preserve each expert's random sketch across batches and a scalar tail."""
+    # The same two queries are collected for each expert. Include a zero
+    # gradient for a document that wasn't routed to one of them.
+    torch.manual_seed(13)
+    names = ["2", "1", "3", "0", "4"]
+    model = torch.nn.ModuleList(torch.nn.Linear(i, o, bias=False) for _ in names)
+    model.device = torch.device("cpu")
+    fit = tmp_path / "fit"
+    _write_factored_hessian(fit, dict.fromkeys(names, (o, i)), num_shards=2)
+    c = LowRankQueryCollector(
+        model=model,
+        data=dataset,
+        cfg=IndexConfig(run_path=str(tmp_path / "out")),
+        preprocess_cfg=PreprocessConfig(hessian_path=str(fit), ev_correction=True),
+        query_rank=4,
+        full_svd=False,
+        query_dtype=torch.float32,
+    )
+    c.lo, c.hi = -1.0, 1.0
+    grads = torch.randn(len(names), 2, o, i)
+    grads[1, 0].zero_()
+    rng = torch.get_rng_state()
+    for k, g in zip(names, grads.clone().unbind()):
+        c.collect(k, g)
+    after = torch.get_rng_state()
+    expected = c.mod_grads
+    c.mod_grads = {}
+
+    calls = []
+    original = low_rank._expert_svd
+
+    def observe(x, rank):
+        calls.append(len(x))
+        return original(x, rank)
+
+    monkeypatch.setattr(low_rank, "_expert_svd", observe)
+    monkeypatch.setattr(low_rank, "MAX_EXPERT_SVD_ELEMENTS", 2 * 2 * o * i)
+    torch.set_rng_state(rng)
+    c.collect_experts(names, grads)
+    assert calls == [2, 2]
+    assert torch.equal(torch.get_rng_state(), after)
+    c.index.write([1, 0], c.mod_grads)
+    _, saved, _ = c.index.directions(names, (0, 2))
+    for name, (a, b) in saved.items():
+        l, r = expected[name]
+        target = (l.mT @ r).flip(0)
+        torch.testing.assert_close(
+            a @ b, target, rtol=1e-4, atol=1e-5 * target.norm().item()
+        )
+    assert not saved[names[1]][0][1].count_nonzero()
+    with pytest.raises(ValueError, match="Repeated"):
+        c.collect_experts(names, grads)
+
+
+@pytest.mark.parametrize(
+    "rank,full,limit", [(3, True, 65536), (3, False, 0), (12, False, 65536)]
+)
+def test_expert_svd_fallbacks(tmp_path, dataset, monkeypatch, rank, full, limit):
+    model = torch.nn.ModuleList([torch.nn.Linear(12, 16, bias=False) for _ in range(2)])
+    model.device = torch.device("cpu")
+    fit = tmp_path / "fit"
+    names = ["0", "1"]
+    _write_factored_hessian(fit, dict.fromkeys(names, (16, 12)))
+    c = LowRankQueryCollector(
+        model=model,
+        data=dataset,
+        cfg=IndexConfig(run_path=str(tmp_path / "out")),
+        preprocess_cfg=PreprocessConfig(hessian_path=str(fit), ev_correction=True),
+        query_rank=rank,
+        full_svd=full,
+        query_dtype=torch.float32,
+    )
+
+    def fail(*args):
+        pytest.fail("Unexpected batched SVD")
+
+    monkeypatch.setattr(low_rank, "_expert_svd", fail)
+    monkeypatch.setattr(low_rank, "MAX_EXPERT_SVD_ELEMENTS", limit)
+    grads = torch.randn(2, 1, 16, 12)
+    c.collect_experts(names, grads)
+    assert all(len(c.mod_grads[k]) == (1 if rank == 12 else 2) for k in names)
