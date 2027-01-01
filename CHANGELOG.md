@@ -1,6 +1,19 @@
 # CHANGELOG
 
 
+## v2.22.0 (2027-01-01)
+
+### Features
+
+- Split the model across GPUs for output token influence
+  ([`a1b1bc4`](https://github.com/EleutherAI/bergson/commit/a1b1bc4f9ecb96c5102429f08cabbd6d97e415b8))
+
+### Performance Improvements
+
+- Add each module's gradients to an aggregated index as they arrive
+  ([`b5761e4`](https://github.com/EleutherAI/bergson/commit/b5761e47b56aab310dc92b400473ba02da9ad822))
+
+
 ## v2.21.3 (2027-01-01)
 
 ### Performance Improvements
