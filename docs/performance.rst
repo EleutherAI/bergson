@@ -16,7 +16,7 @@ Hessian fitting can be batched over modules as well as documents. Set ``hessian_
 Nemotron-H
 ----------
 
-In FP32, load Nemotron-H with ``--model_kwargs trust_remote_code=True``. Without it, attention memory grows with the square of the document length, e.g. 19 GiB instead of 0.4 GiB at 8,192 tokens.
+In FP32, load Nemotron-H with ``--model_kwargs trust_remote_code=True``. As of 1 Jan 2027, without it attention memory grows with the square of the document length.
 
 Scoring
 -------
