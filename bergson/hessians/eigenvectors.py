@@ -1,6 +1,7 @@
 import gc
 import os
 from dataclasses import dataclass
+from functools import partial
 from typing import Callable
 
 import torch
@@ -128,6 +129,8 @@ class LambdaCollector(HookCollectorBase):
     """Bytes of eigenvectors and corrections each rank may keep, smallest
     modules first; in one process, bytes of corrections kept on the device."""
 
+    max_gather_bytes: int = 0
+
     saves: BackgroundSaves | None = None
     """Thread the shards are saved on; without one, teardown saves them
     before it returns."""
@@ -193,7 +196,7 @@ class LambdaCollector(HookCollectorBase):
         row shards every rank wrote unless they were passed in."""
         self.owners = assign_module_owners(self.target_info, self.world_size)
         owned = [name for name, owner in self.owners.items() if owner == self.rank]
-        self.gathers = OwnerGathers()
+        self.gathers = OwnerGathers(max_gather_bytes=self.max_gather_bytes)
         self._batch_shapes: list[list[int]] | None = None
 
         def load(subdir: str) -> dict[str, Tensor]:
@@ -285,16 +288,40 @@ class LambdaCollector(HookCollectorBase):
             shapes = gather_batch_shapes(*x.shape[:2], device=x.device)
         rows = max(n * s for n, s in shapes)
 
-        def rotate(stacked: Tensor):
-            rotated = stacked.to(self.dtype) @ eigenvectors[name]
-            then(
-                [
-                    rotated[r * rows : r * rows + n * s].view(n, s, -1)
-                    for r, (n, s) in enumerate(shapes)
-                ]
-            )
+        # Rows of one document may span transfers. Put them back in order
+        # before taking the outer product and squaring the document gradient.
+        parts: list[Tensor] = []
 
-        self.gathers.send(x.flatten(0, 1), rows, self.owners[name], rotate)
+        def rotate(stacked: Tensor, part: slice):
+            rotated = stacked.to(self.dtype) @ eigenvectors[name]
+            count = part.stop - part.start
+            if count == rows:
+                then(
+                    [
+                        rotated[r * rows : r * rows + n * s].view(n, s, -1)
+                        for r, (n, s) in enumerate(shapes)
+                    ]
+                )
+                return
+
+            if not parts:
+                parts.extend(
+                    rotated.new_empty(n * s, rotated.size(1)) for n, s in shapes
+                )
+            for dest, src in zip(parts, rotated.split(count)):
+                target = dest[part]
+                target.copy_(src[: len(target)])
+            if part.stop == rows:
+                then([t.unflatten(0, (n, s)) for t, (n, s) in zip(parts, shapes)])
+
+        flat = x.flatten(0, 1)
+        for part in self.gathers.chunks(rows, flat.size(1) * x.element_size()):
+            self.gathers.send(
+                flat[part],
+                part.stop - part.start,
+                self.owners[name],
+                partial(rotate, part=part),
+            )
 
     def _sends_gradients(self, module: nn.Module) -> bool:
         """Whether ``module``'s owner gets each document's gradient instead of
@@ -349,20 +376,31 @@ class LambdaCollector(HookCollectorBase):
             return
         if self.owners is not None and self._sends_gradients(module):
             a = self.a_cache.pop(name)
-            # Each document's gradient, [N, O, I], summed in fp32
-            grads = torch.einsum(
-                "N S O, N S I -> N O I", g.to(self.dtype), a.to(self.dtype)
-            )
             docs = max(n for n, _ in assert_type(list, self._batch_shapes))
+            row_bytes = g.size(-1) * a.size(-1) * self.dtype.itemsize
 
             def rotate_and_correct(stacked: Tensor):
-                # Padding documents are zero, so they add nothing.
-                rotated = rotate_documents(
-                    stacked, self.eigen_g[name], self.eigen_a[name]
-                )
-                self.eigenvalue_corrections[name].add_((rotated**2).sum(dim=0))
+                # A rotation also needs temporary matrices the size of its input.
+                # Use one rank's budget, leaving small rotations in one call.
+                block = self.gathers.rows_per_rank(len(stacked), row_bytes)
+                for chunk in stacked.split(block):
+                    rotated = rotate_documents(
+                        chunk, self.eigen_g[name], self.eigen_a[name]
+                    )
+                    self.eigenvalue_corrections[name].add_(rotated.square_().sum(0))
+                    del rotated
 
-            self.gathers.send(grads, docs, self.owners[name], rotate_and_correct)
+            for part in self.gathers.chunks(docs, row_bytes):
+                # Form only the current documents' gradients on the sender.
+                grads = torch.einsum(
+                    "N S O, N S I -> N O I",
+                    g[part].to(self.dtype),
+                    a[part].to(self.dtype),
+                )
+                self.gathers.send(
+                    grads, part.stop - part.start, self.owners[name], rotate_and_correct
+                )
+                del grads
             return
         if self.owners is not None:
 
@@ -371,11 +409,14 @@ class LambdaCollector(HookCollectorBase):
                 rotated_a = self.transformed_a_cache.pop(name)
                 # Square each document's rotated gradient and sum, as below.
                 for a_r, g_r in zip(rotated_a, rotated_g):
-                    self.eigenvalue_corrections[name].add_(
-                        (torch.einsum("N S I, N S O -> N O I", a_r, g_r) ** 2).sum(
-                            dim=0
-                        )
-                    )
+                    block = len(a_r)
+                    if self.max_gather_bytes:
+                        row_bytes = a_r.size(-1) * g_r.size(-1) * self.dtype.itemsize
+                        block = max(1, self.max_gather_bytes // row_bytes)
+                    for a, grad in zip(a_r.split(block), g_r.split(block)):
+                        rotated = torch.einsum("N S I, N S O -> N O I", a, grad)
+                        self.eigenvalue_corrections[name].add_(rotated.square_().sum(0))
+                        del rotated
 
             self._send_rotated(module, g, self.eigen_g, correct)
             return

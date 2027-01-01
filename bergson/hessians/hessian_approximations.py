@@ -252,7 +252,11 @@ def hessian_worker(
     attention_cfgs = {
         module: index_cfg.attention for module in index_cfg.split_attention_modules
     }
-    batches = allocate_batches(ds["length"][:], index_cfg.token_batch_size)
+    batches = allocate_batches(
+        ds["length"][:],
+        index_cfg.token_batch_size,
+        max_batch_size=index_cfg.max_batch_size,
+    )
 
     # The autocorrelation Hessian is a dense gradient Gram, one per module or
     # one over the global projection, so it computes in one pass and skips the
@@ -576,6 +580,7 @@ def _checkpoint_settings(
     return {
         "model": index_cfg.model,
         "num_documents": num_documents,
+        "max_batch_size": index_cfg.max_batch_size,
         "method": hessian_cfg.method,
         "hessian_dtype": hessian_cfg.hessian_dtype,
         "use_dataset_labels": hessian_cfg.use_dataset_labels,
@@ -635,6 +640,7 @@ def collect_hessians(
         collector = LambdaCollector(
             **collector_args,
             local_bytes=local_bytes,
+            max_gather_bytes=hessian_cfg.max_gather_bytes,
             eigen_path=eigen_path,
             output_subdir=output_subdir,
             num_documents=num_documents,
@@ -644,7 +650,10 @@ def collect_hessians(
         desc += " (eigenvalue correction)"
     elif hessian_cfg.method == "kfac":
         collector = CovarianceCollector(
-            **collector_args, local_bytes=local_bytes, saves=saves
+            **collector_args,
+            local_bytes=local_bytes,
+            max_gather_bytes=hessian_cfg.max_gather_bytes,
+            saves=saves,
         )
     else:
         collector = HESSIAN_APPROXIMATIONS[hessian_cfg.method](**collector_args)

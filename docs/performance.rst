@@ -13,6 +13,13 @@ Fitting Hessian approximations
 
 Hessian fitting can be batched over modules as well as documents. Set ``hessian_cfg.module_partitions`` to fit the factors in that many groups of modules, one pass over the data per group, when they don't all fit in memory at once.
 
+To fit more tokens per batch, raise ``--token_batch_size`` and use ``--max_batch_size`` to cap the number of documents per worker.
+For distributed KFAC and EKFAC fits, ``--max_gather_bytes`` sets a target for each dense receive buffer across all workers.
+For example, ``--max_gather_bytes 1073741824`` targets 1 GiB. The default (``0``) leaves gathers unsplit.
+
+Chunking trades extra transfers for smaller temporary buffers. Each transfer must hold at least one row or one document gradient per worker.
+The model still sees complete documents. The target excludes model activations, stored factors, cached rotations and routed expert exchanges.
+
 Scoring
 -------
 
