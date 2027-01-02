@@ -1,6 +1,14 @@
 # CHANGELOG
 
 
+## v2.22.1 (2027-01-02)
+
+### Performance Improvements
+
+- Compute token influence logits only at labeled positions, in chunks
+  ([`783a8dc`](https://github.com/EleutherAI/bergson/commit/783a8dcee80a63152c31574695b0a8e20b598f10))
+
+
 ## v2.22.0 (2027-01-01)
 
 ### Features
