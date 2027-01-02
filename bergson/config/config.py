@@ -178,6 +178,19 @@ class DistributedConfig(Serializable):
     """The rank of the current node. If not set Bergson will attempt to infer
     it from environment variables."""
 
+    device_map_auto: bool = False
+    """Split the model's layers across every visible GPU in a single process,
+    for a model too large for one GPU, since FSDP can't run forward-mode token
+    influence and moves every layer's weights between GPUs on every batch.
+    Only one GPU computes at a time, so this makes the model fit without making
+    it faster. Sets ``nproc_per_node`` to 1."""
+
+    def __post_init__(self):
+        if self.device_map_auto:
+            if self.nnode > 1:
+                raise ValueError("device_map_auto runs on a single node.")
+            self.nproc_per_node = 1
+
     @property
     def _node_rank(self) -> int:
         """Get the rank of the node from config or environment variables."""
@@ -938,12 +951,6 @@ class ScoreConfig(Serializable):
     query and dot-product scoring. ``output`` costs one such pass per batch,
     ``input_slope`` adds a backward pass, and ``input`` reruns each document
     from every token on, about ``T / 2`` passes for a ``T``-token document."""
-
-    device_map_auto: bool = False
-    """Split the model's layers across every visible GPU in one process, for a
-    model too large for one GPU's forward-mode passes, which FSDP can't run.
-    Only one GPU computes at a time, so this makes the model fit without making
-    it faster. Requires a ``token_influence`` other than ``gradient``."""
 
     input_window: int | None = None
     """With ``token_influence='input'``, recompute only this many positions

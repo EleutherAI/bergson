@@ -185,6 +185,19 @@ def store_experts_as_in_checkpoint(model: nn.Module, reader: ShardReader) -> Non
             param.data = param.data.to(stored)
 
 
+def check_on_gpus(model: PreTrainedModel | PeftModel):
+    """Raise if part of the model is offloaded to the CPU or disk."""
+    offloaded = {"cpu", "disk"} & set(getattr(model, "hf_device_map", {}).values())
+    # Offloading reloads each weight before its module runs, which would replace
+    # the weight that carries a forward-mode query direction, and would move
+    # every offloaded weight to a GPU on every batch.
+    if offloaded and torch.cuda.is_available():
+        raise ValueError(
+            f"device_map_auto offloaded part of the model to "
+            f"{', '.join(sorted(offloaded))}. Use more GPUs or a lower precision."
+        )
+
+
 def setup_model_and_peft(
     cfg: ModelConfig,
     device_map_auto: bool = False,
@@ -220,7 +233,9 @@ def setup_model_and_peft(
             raise ValueError(f"Unsupported precision: {other}")
 
     # Common configuration
-    if device_map_auto:
+    if device_map_auto or cfg.distributed.device_map_auto:
+        if cfg.fsdp:
+            raise ValueError("device_map_auto and fsdp are mutually exclusive.")
         device_map = "auto"
     elif cfg.fsdp or not torch.cuda.is_available():
         device_map = "cpu"
@@ -391,6 +406,8 @@ def setup_model_and_peft(
             reader.fill(model, device)
             reader.close()
 
+    if cfg.distributed.device_map_auto:
+        check_on_gpus(model)
     return model, target_modules  # type: ignore
 
 

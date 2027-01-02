@@ -71,6 +71,13 @@ def hessian_pipeline(
        ASTRA when ``hessian_pipeline_cfg.astra.num_steps > 0``.
     4. Score each training example against the transformed query gradient.
     """
+    if (
+        hessian_pipeline_cfg.astra.num_steps > 0
+        and index_cfg.distributed.device_map_auto
+    ):
+        raise ValueError(
+            "ASTRA doesn't support device_map_auto; set astra.gpus_per_process."
+        )
     if preprocess_cfg.unit_normalize:
         raise ValueError(
             "preprocess_cfg.unit_normalize (cosine similarity) is not "

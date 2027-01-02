@@ -422,7 +422,7 @@ def run_experts(
         hidden_states = start_gradient(hidden_states)
     seq_len = hidden_states.shape[0] // num_examples
     collected = sums.collected()
-    summed = None if collected is None else collected[token]
+    summed = None if collected is None else collected.to(token.device)[token]
     counts = sums.begin(token // seq_len, token, expert, summed)
     if summed is not None:
         order = (expert * 2 + ~summed).argsort(stable=True)

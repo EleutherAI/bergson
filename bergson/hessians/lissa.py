@@ -168,6 +168,8 @@ def lissa_pipeline(
     against them."""
     if preprocess_cfg.unit_normalize:
         raise ValueError("LiSSA does not support preprocess_cfg.unit_normalize.")
+    if index_cfg.distributed.device_map_auto:
+        raise ValueError("LiSSA doesn't support device_map_auto.")
     if index_cfg.projection_dim > 0:
         raise ValueError("LiSSA needs projection_dim=0.")
     if index_cfg.distributed.nnode > 1:
