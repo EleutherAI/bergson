@@ -1,6 +1,17 @@
 # CHANGELOG
 
 
+## v2.23.0 (2027-01-02)
+
+### Features
+
+- Split the model across GPUs for every forward-mode token influence
+  ([`d193e4d`](https://github.com/EleutherAI/bergson/commit/d193e4d3a68a4a2737a1304912436aa43430c21c))
+
+- Split the model across GPUs for every step
+  ([`1799b0a`](https://github.com/EleutherAI/bergson/commit/1799b0a582a3a5c2353f23b459cd3ca78c7dd4bf))
+
+
 ## v2.22.1 (2027-01-02)
 
 ### Performance Improvements
