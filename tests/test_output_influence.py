@@ -137,7 +137,7 @@ def test_output_influence_matches_gradient_scores(
     np.testing.assert_allclose(data["loss"], grad_data["loss"], rtol=1e-4, atol=1e-5)
 
 
-def test_output_influence_token_rows_are_single_loss_terms(tmp_path: Path):
+def test_output_influence_token_rows_are_single_loss_terms(tmp_path: Path, chunk_numel):
     """Row t is the query's dot product with the gradient of the loss on token
     t + 1 alone, times the document's advantage, and rows without a label are
     zero."""

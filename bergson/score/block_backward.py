@@ -12,8 +12,10 @@ from typing import Any
 import torch
 from peft import PeftModel
 from torch import Tensor, nn
-from torch.func import functional_call, grad
+from torch.func import functional_call, grad, vjp
 from transformers import PreTrainedModel
+
+from bergson.collector.collector import logits_at, position_chunks
 
 
 def decoder_blocks(model: PreTrainedModel | PeftModel) -> list[tuple[str, nn.Module]]:
@@ -44,12 +46,17 @@ def last_block_gradient(
     model: PreTrainedModel | PeftModel,
     params: dict[str, Tensor],
     inputs: dict[str, Any],
-    loss: Callable[[Tensor], tuple[Tensor, Any]],
-) -> tuple[Tensor, Any, list[tuple[Tensor, Callable[[Tensor], Tensor]]]]:
-    """Run the model on ``inputs`` and return the gradient of ``loss`` of its
-    logits with respect to the last block's output, ``loss``'s second output,
-    and, last block first, each block's input with a function that reruns the
-    block from it."""
+    keep: Tensor,
+    losses: Callable[[Tensor, slice], Tensor],
+) -> tuple[Tensor, Tensor, list[tuple[Tensor, Callable[[Tensor], Tensor]]]]:
+    """Run the model on ``inputs`` and return the gradient of the sum of its
+    loss terms with respect to the last block's output, the terms ``[batch,
+    len(keep)]``, and, last block first, each block's input with a function that
+    reruns the block from it.
+
+    ``losses`` maps the logits at a slice of the positions ``keep`` to their
+    loss terms. It runs on a few positions at a time, like
+    ``backward_in_chunks``."""
     blocks = decoder_blocks(model)
     block_inputs = []
     block_outputs = []
@@ -60,7 +67,7 @@ def last_block_gradient(
     def save_output(module, args, output):
         block_outputs.append(_output(output))
 
-    def loss_from_last_block(probe: Tensor) -> tuple[Tensor, Any]:
+    def logits_from_last_block(probe: Tensor) -> Tensor:
         def add_probe(module, args, output):
             if _output(output).shape != probe.shape:
                 raise ValueError(
@@ -72,14 +79,20 @@ def last_block_gradient(
                 return (output[0] + probe, *output[1:])
             return output + probe
 
+        def run(**kwargs) -> Tensor:
+            # A cache would grow each time a block reruns.
+            run_inputs = dict(inputs, use_cache=False, **kwargs)
+            return functional_call(model, params, (), run_inputs).logits
+
         hook = blocks[-1][1].register_forward_hook(add_probe)
         try:
-            # A cache would grow each time a block reruns.
-            run_inputs = dict(inputs, use_cache=False)
-            logits = functional_call(model, params, (), run_inputs).logits
+            return logits_at(model, run, keep)
         finally:
             hook.remove()
-        return loss(logits)
+
+    def chunk_loss(part: Tensor, chunk: slice) -> tuple[Tensor, Tensor]:
+        terms = losses(part, chunk)
+        return terms.sum(), terms
 
     hooks = [
         hook
@@ -95,7 +108,15 @@ def last_block_gradient(
         probe = torch.zeros(
             *input_ids.shape, width, device=input_ids.device, dtype=model.dtype
         )
-        grad_h, aux = grad(loss_from_last_block, has_aux=True)(probe)
+        logits, pullback, *_ = vjp(logits_from_last_block, probe)
+        terms = []
+        # Each chunk's gradient replaces its logits, whose values the vjp didn't save.
+        for chunk in position_chunks(logits):
+            logits[:, chunk], part_terms = grad(chunk_loss, has_aux=True)(
+                logits[:, chunk], chunk
+            )
+            terms.append(part_terms)
+        (grad_h,) = pullback(logits)
     finally:
         for hook in hooks:
             hook.remove()
@@ -121,7 +142,7 @@ def last_block_gradient(
         (args[0], rerun(name, block, args, kwargs))
         for (name, block), (args, kwargs) in zip(blocks, block_inputs)
     ]
-    return grad_h, aux, steps[::-1]
+    return grad_h, torch.cat(terms, dim=1), steps[::-1]
 
 
 class _FirstBlockReached(BaseException):
@@ -133,11 +154,13 @@ def embedding_gradient(
     model: PreTrainedModel | PeftModel,
     params: dict[str, Tensor],
     inputs: dict[str, Any],
-    loss: Callable[[Tensor], tuple[Tensor, Any]],
-) -> tuple[Tensor, Tensor, Any]:
-    """The output of the model's input embeddings, the gradient of ``loss`` of
-    the logits with respect to it, and ``loss``'s second output."""
-    grad_h, aux, steps = last_block_gradient(model, params, inputs, loss)
+    keep: Tensor,
+    losses: Callable[[Tensor, slice], Tensor],
+) -> tuple[Tensor, Tensor, Tensor]:
+    """The output of the model's input embeddings, the gradient of the sum of
+    the loss terms with respect to it, and the terms, as ``last_block_gradient``
+    finds them."""
+    grad_h, terms, steps = last_block_gradient(model, params, inputs, keep, losses)
     for h, run in steps:
         grad_h = grad(lambda h: (run(h) * grad_h).sum())(h)
 
@@ -171,4 +194,4 @@ def embedding_gradient(
 
     embeddings, _ = first_block_input()
     grad_e = grad(lambda e: (first_block_input(e)[1] * grad_h).sum())(embeddings)
-    return embeddings, grad_e, aux
+    return embeddings, grad_e, terms

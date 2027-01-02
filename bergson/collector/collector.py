@@ -1115,21 +1115,39 @@ LOSS_CHUNK_NUMEL = 1 << 27
 """Logits the loss and its gradient are computed on at once (512 MB in fp32)."""
 
 
-def labeled_logits(model, x: Tensor, y: Tensor) -> tuple[Tensor, Tensor]:
-    """Logits ``[batch, positions, vocab]`` and next-token labels ``[batch,
-    positions]`` at the positions where any document of the batch has a label.
+def labeled_positions(labels: Tensor) -> Tensor:
+    """The positions ``labels [batch, positions]`` has a label at in any row."""
+    return (labels != -100).any(0).nonzero().squeeze(-1)
 
-    The other positions have no loss, so models that take ``logits_to_keep`` skip
-    their output layer there."""
-    labels = y[:, 1:]
+
+def logits_at(model, run: Callable[..., Tensor], keep: Tensor) -> Tensor:
+    """Logits ``[batch, len(keep), vocab]`` at positions ``keep``, where ``run``
+    runs ``model`` with extra keyword arguments and returns its logits.
+
+    Models that take ``logits_to_keep`` skip their output layer elsewhere."""
     base: Any = model.get_base_model() if isinstance(model, PeftModel) else model
     # A collector hooks an output layer with an adapter, and needs every position
     adapted = isinstance(base.get_output_embeddings(), BaseTunerLayer)
     if adapted or "logits_to_keep" not in inspect.signature(base.forward).parameters:
-        return model(x).logits[:, :-1], labels
+        return run()[:, keep]
+    return run(logits_to_keep=keep)
 
-    keep = (labels != -100).any(0).nonzero().squeeze(-1)
-    return model(x, logits_to_keep=keep).logits, labels[:, keep]
+
+def labeled_logits(model, x: Tensor, y: Tensor) -> tuple[Tensor, Tensor]:
+    """Logits ``[batch, positions, vocab]`` and next-token labels ``[batch,
+    positions]`` at the positions where any document of the batch has a label."""
+    labels = y[:, 1:]
+    keep = labeled_positions(labels)
+    return logits_at(model, lambda **kw: model(x, **kw).logits, keep), labels[:, keep]
+
+
+def position_chunks(logits: Tensor) -> list[slice]:
+    """Slices of the positions of ``logits [..., positions, vocab]`` small enough
+    to compute a loss on at once. There is always at least one."""
+    step = max(1, LOSS_CHUNK_NUMEL // (logits.shape[:-2].numel() * logits.size(-1)))
+    return [
+        slice(start, start + step) for start in range(0, max(1, logits.size(-2)), step)
+    ]
 
 
 def backward_in_chunks(
@@ -1144,12 +1162,9 @@ def backward_in_chunks(
     ``loss_fn`` maps logits and labels to per-token losses. It runs on a few
     positions at a time, as its softmax and gradient each take as much memory as
     the logits it is given."""
-    step = max(1, LOSS_CHUNK_NUMEL // (logits.size(0) * logits.size(-1)))
     gradient = torch.empty_like(logits)
     losses = []
-    # A batch without labels takes one empty chunk, for a zero loss and gradient
-    for start in range(0, max(1, logits.size(1)), step):
-        chunk = slice(start, start + step)
+    for chunk in position_chunks(logits):
         part = logits[:, chunk].detach().requires_grad_(True)
         part_losses = loss_fn(part, labels[:, chunk])
         loss = (part_losses.sum(1) * weights).sum()

@@ -6,7 +6,6 @@ import torch
 import torch.nn.functional as F
 from peft import LoraConfig, get_peft_model
 
-import bergson.collector.collector as collector
 from bergson.collector.collector import (
     fwd_bwd_factory,
     fwd_bwd_hessian_factory,
@@ -20,13 +19,6 @@ Y = torch.tensor(
     [[-100, -100, -100, 4, 5, 6, -100, 8]] + [[-100] * 4 + [3] + [-100] * 3]
 )
 LABELED_POSITIONS = 4
-
-
-@pytest.fixture(params=[None, 1])
-def chunk_numel(request, monkeypatch):
-    """All the positions at once, and one at a time."""
-    if request.param is not None:
-        monkeypatch.setattr(collector, "LOSS_CHUNK_NUMEL", request.param)
 
 
 def embedding_gradient(model, run):

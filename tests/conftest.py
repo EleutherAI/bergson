@@ -5,6 +5,8 @@ import torch
 from datasets import Dataset
 from transformers import AutoConfig, AutoModelForCausalLM, TrainingArguments
 
+import bergson.collector.collector as collector
+
 from .warm_workers import use_warm_workers
 
 
@@ -90,6 +92,13 @@ def single_gpu_hf_trainer(monkeypatch):
         TrainingArguments, "n_gpu", property(lambda args: min(n_gpu(args), 1))
     )
     monkeypatch.setenv("WANDB_MODE", "disabled")
+
+
+@pytest.fixture(params=[None, 1])
+def chunk_numel(request, monkeypatch):
+    """Take the loss on all the positions at once, and one at a time."""
+    if request.param is not None:
+        monkeypatch.setattr(collector, "LOSS_CHUNK_NUMEL", request.param)
 
 
 @pytest.fixture

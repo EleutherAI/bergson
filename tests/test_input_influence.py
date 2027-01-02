@@ -43,7 +43,7 @@ GQA_MODEL = "EleutherAI/tiny-LlamaForCausalLM-3.2"
     [("sum", MODEL), ("mean", CONV1D_MODEL)],
 )
 def test_input_slope_rows_are_embedding_scale_derivatives(
-    tmp_path: Path, loss_reduction, model_name
+    tmp_path: Path, chunk_numel, loss_reduction, model_name
 ):
     """Row t is the derivative of the query's dot product with the document's
     gradient with respect to scaling token t's embedding, found here by
@@ -263,7 +263,7 @@ def _attention_records(model, x, probes=None):
 
 
 @pytest.mark.parametrize("model_name", [MODEL, CONV1D_MODEL, GQA_MODEL])
-def test_input_window_matches_its_definition(model_name):
+def test_input_window_matches_its_definition(chunk_numel, model_name):
     """With a window w, a token's change in the loss is the change in the
     loss terms of positions t to t + w - 1, plus, for each later position
     s and layer, the gradient of the loss with respect to s's attention
@@ -326,7 +326,7 @@ def test_input_window_matches_its_definition(model_name):
 
 
 @pytest.mark.parametrize("window", [1, 4, None])
-def test_input_influence_rows_are_derivatives_of_loss_changes(window):
+def test_input_influence_rows_are_derivatives_of_loss_changes(chunk_numel, window):
     """Each row is the rate at which minus its loss change moves as the
     weights move along the query, checked by finite differences. GPT-2's
     learned positions keep the model in fp64 throughout, where rotary
