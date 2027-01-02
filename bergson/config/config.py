@@ -943,7 +943,7 @@ class ScoreConfig(Serializable):
     """Split the model's layers across every visible GPU in one process, for a
     model too large for one GPU's forward-mode passes, which FSDP can't run.
     Only one GPU computes at a time, so this makes the model fit without making
-    it faster. Requires ``token_influence='output'``."""
+    it faster. Requires a ``token_influence`` other than ``gradient``."""
 
     input_window: int | None = None
     """With ``token_influence='input'``, recompute only this many positions

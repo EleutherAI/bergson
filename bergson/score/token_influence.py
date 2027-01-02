@@ -194,10 +194,14 @@ def labeled_losses(
     ``labels`` and ``weights``, both ``[N, positions]``."""
 
     def losses(logits: Tensor, chunk: slice) -> Tensor:
+        # On the last block's GPU when the model is split across several.
         terms = token_losses(
-            cfg.loss_fn, logits.float(), labels[:, chunk], cfg.label_smoothing
+            cfg.loss_fn,
+            logits.float(),
+            labels[:, chunk].to(logits.device),
+            cfg.label_smoothing,
         )
-        return terms.float() * weights[:, chunk]
+        return terms.float() * weights[:, chunk].to(logits.device)
 
     return losses
 
@@ -272,7 +276,8 @@ def input_slope(
         embeddings, grad_e, terms = embedding_gradient(
             model, moved, dict(input_ids=x), keep, losses
         )
-        return (grad_e.float() * embeddings.float()).sum(-1), terms.sum(dim=1)
+        scores = (grad_e.float() * embeddings.float()).sum(-1)
+        return scores.to(x.device), terms.sum(dim=1).to(x.device)
 
     scores = []
     doc_losses = weights.new_zeros(len(weights))

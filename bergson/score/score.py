@@ -668,12 +668,10 @@ def score_dataset(
     forward_mode = uses_forward_mode(index_cfg, score_cfg, preprocess_cfg)
     if score_cfg.device_map_auto and index_cfg.distributed.nnode > 1:
         raise ValueError("device_map_auto runs on a single node.")
-    if score_cfg.device_map_auto and not (
-        forward_mode and score_cfg.token_influence == "output"
-    ):
+    if score_cfg.device_map_auto and not forward_mode:
         raise ValueError(
-            "device_map_auto needs token_influence='output' with attribute_tokens "
-            "or a span_column."
+            "device_map_auto needs forward-mode scoring: attribute_tokens or a "
+            "span_column with a token_influence other than 'gradient'."
         )
 
     processor = processor_for(index_cfg)

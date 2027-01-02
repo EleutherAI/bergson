@@ -32,7 +32,7 @@ from bergson.collector.collector import (
     token_losses,
 )
 from bergson.config.config import IndexConfig
-from bergson.score.block_backward import last_block_gradient
+from bergson.score.block_backward import dot_with_gradient, last_block_gradient
 from bergson.score.token_influence import (
     Direction,
     count_queries,
@@ -188,7 +188,7 @@ def zeroing_attention(
     q = q.unflatten(1, (key.shape[1], -1))
     # Each row's positions see the unchanged document before its zeroed token,
     # then each other causally.
-    prefix = torch.arange(P, device=q.device) < state.first[:, None]
+    prefix = torch.arange(P, device=q.device) < state.first.to(q.device)[:, None]
     own = torch.ones(m, m, dtype=torch.bool, device=q.device).tril()
     logits = torch.cat(
         [
@@ -235,7 +235,7 @@ def _record_gradients(
 
         def block_loss(h: Tensor, probe: Tensor) -> Tensor:
             state.grad_probe = probe
-            return (run(h) * grad_h).sum()
+            return dot_with_gradient(run(h), grad_h)
 
         assert layer.q is not None
         try:
@@ -245,7 +245,7 @@ def _record_gradients(
         finally:
             state.grad_probe = None
         layer.grad_o = grad_o[0]
-    return terms[0]
+    return terms[0].to(x.device)
 
 
 def _per_head(x: Tensor, y: Tensor) -> Tensor:
@@ -318,13 +318,16 @@ def _later_changes(
     new outputs share the sums over the rest of the document.
     """
     T = layers[0].k.shape[1]
-    end = (first + positions.shape[1]).clamp(max=T)
-    later = torch.arange(T, device=first.device) > positions[:, -1:]
-    # [n, 1, T, m]: a window position j that a later position s sees.
-    pairs = (later[:, :, None] & valid[:, None, :])[:, None]
     total = first.new_zeros(len(first), dtype=torch.float32)
     for layer, (k, v) in zip(layers, new_kv):
         assert layer.q is not None and layer.grad_o is not None
+        # Each layer's on its own GPU when the model is split across several.
+        device = layer.k.device
+        first, positions, valid = (t.to(device) for t in (first, positions, valid))
+        end = (first + positions.shape[1]).clamp(max=T)
+        later = torch.arange(T, device=device) > positions[:, -1:]
+        # [n, 1, T, m]: a window position j that a later position s sees.
+        pairs = (later[:, :, None] & valid[:, None, :])[:, None]
         q, g = _wide(layer.q), _wide(layer.grad_o)
         groups = q.shape[0] // layer.k.shape[0]
         all_k = _wide(layer.k).repeat_interleave(groups, 0)
@@ -357,7 +360,7 @@ def _later_changes(
         old_v = layer.v[:, positions].transpose(0, 1)
         change = output_dot(k, v) - output_dot(old_k, old_v)
         change = torch.where(later[:, None], change, 0)
-        total = total + change.sum(dim=(1, 2))
+        total = total + change.sum(dim=(1, 2)).to(total.device)
     return total
 
 
@@ -387,10 +390,14 @@ def zeroing_changes(
     cpu_labels = labels.cpu()
 
     def losses(logits: Tensor, positions: Tensor) -> Tensor:
+        positions = positions.to(logits.device)
         terms = token_losses(
-            cfg.loss_fn, _wide(logits), labels[positions], cfg.label_smoothing
+            cfg.loss_fn,
+            _wide(logits),
+            labels.to(logits.device)[positions],
+            cfg.label_smoothing,
         )
-        return _wide(terms) * weights[positions]
+        return _wide(terms) * weights.to(logits.device)[positions]
 
     def labeled_losses(inputs: dict, positions: Tensor, keep: Tensor) -> Tensor:
         """The loss terms of a pass over ``positions`` with ``inputs``, at its

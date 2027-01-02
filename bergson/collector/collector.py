@@ -1126,11 +1126,26 @@ def logits_at(model, run: Callable[..., Tensor], keep: Tensor) -> Tensor:
 
     Models that take ``logits_to_keep`` skip their output layer elsewhere."""
     base: Any = model.get_base_model() if isinstance(model, PeftModel) else model
+    output_layer = base.get_output_embeddings()
     # A collector hooks an output layer with an adapter, and needs every position
-    adapted = isinstance(base.get_output_embeddings(), BaseTunerLayer)
-    if adapted or "logits_to_keep" not in inspect.signature(base.forward).parameters:
-        return run()[:, keep]
-    return run(logits_to_keep=keep)
+    if (
+        output_layer is None
+        or isinstance(output_layer, BaseTunerLayer)
+        or "logits_to_keep" not in inspect.signature(base.forward).parameters
+    ):
+        logits = run()
+        return logits[:, keep.to(logits.device)]
+
+    # As logits_to_keep would, but on the output layer's input's device:
+    # accelerate moves a split model's arguments to its first GPU.
+    def keep_positions(module, args):
+        return (args[0][:, keep.to(args[0].device)], *args[1:])
+
+    hook = output_layer.register_forward_pre_hook(keep_positions)
+    try:
+        return run()
+    finally:
+        hook.remove()
 
 
 def labeled_logits(model, x: Tensor, y: Tensor) -> tuple[Tensor, Tensor]:
