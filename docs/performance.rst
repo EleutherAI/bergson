@@ -8,6 +8,8 @@ If `nvidia-smi topo -m` shows SYS between GPUs, setting NCCL_P2P_LEVEL=SYS might
 
 Set ``bergson.score.scorer.MAX_DIRECT_LOW_RANK_BATCH_SIZE`` in each worker to the largest local batch size for scoring dense gradients directly against low-rank query factors (default ``1``, ``0`` disables this optimization).
 
+For a model too large for one GPU, ``--device_map_auto`` (``index_cfg.distributed.device_map_auto``) splits its layers across every visible GPU in a single process, for building an index, fitting a Hessian and scoring. While fitting a Hessian, each module's factors stay on its layer's GPU, so only activations cross between GPUs, at layer boundaries. Applying the fitted Hessian to the query or the index still holds every module's factors on the first GPU. Only one GPU computes at a time, so this makes the model fit without making it faster. FSDP instead gathers every layer's weights on every GPU for each batch, which is slow on GPUs without fast links between them, and can't run forward-mode token influence. ASTRA, LiSSA and training don't support ``device_map_auto``; ASTRA has ``astra.gpus_per_process``. Offloading to the CPU or disk isn't supported.
+
 Fitting Hessian approximations
 ------------------------------
 

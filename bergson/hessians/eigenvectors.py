@@ -155,28 +155,18 @@ class LambdaCollector(HookCollectorBase):
             self._setup_owned(eigen_src)
             return
 
-        if self.eigenvectors is not None:
-            self.eigen_a, self.eigen_g = (
-                {k: v.to(self.device, self.dtype) for k, v in vectors.items()}
-                for vectors in self.eigenvectors
-            )
-        else:
-            self.eigen_a = load_file(
-                os.path.join(
-                    eigen_src,
-                    f"eigen_activation_sharded/shard_{self.rank}.safetensors",
-                ),
-                device=self.device,
-            )
-            self.eigen_g = load_file(
-                os.path.join(
-                    eigen_src, f"eigen_gradient_sharded/shard_{self.rank}.safetensors"
-                ),
-                device=self.device,
-            )
-            # Cast eigenvectors once so the rotations run in the accumulation dtype.
-            self.eigen_a = {k: v.to(self.dtype) for k, v in self.eigen_a.items()}
-            self.eigen_g = {k: v.to(self.dtype) for k, v in self.eigen_g.items()}
+        eigenvectors = self.eigenvectors or tuple(
+            load_file(os.path.join(eigen_src, subdir, f"shard_{self.rank}.safetensors"))
+            for subdir in ("eigen_activation_sharded", "eigen_gradient_sharded")
+        )
+        # Each on its module's device, in the accumulation dtype.
+        self.eigen_a, self.eigen_g = (
+            {
+                k: vectors[k].to(self._module_device(k), self.dtype)
+                for k in self.target_info
+            }
+            for vectors in eigenvectors
+        )
 
         itemsize = torch.empty((), dtype=self.dtype).element_size()
         self.local = local_modules(
@@ -185,8 +175,15 @@ class LambdaCollector(HookCollectorBase):
         )
         for name in self.local:
             self.eigenvalue_corrections[name] = torch.zeros(
-                self.correction_shapes[name], device=self.device, dtype=self.dtype
+                self.correction_shapes[name],
+                device=self._module_device(name),
+                dtype=self.dtype,
             )
+
+    def _module_device(self, name: str) -> torch.device:
+        """``name``'s device, which differs between modules when the model is
+        split across GPUs."""
+        return self.target_info[name][0]
 
     def _setup_owned(self, eigen_src: str) -> None:
         """Load the full eigenvectors of the modules this rank owns, joining the
@@ -386,7 +383,7 @@ class LambdaCollector(HookCollectorBase):
             self.eigenvalue_corrections[name] = correction.to(device="cpu")
         else:
             self.eigenvalue_corrections[name] = self.eigenvalue_corrections[name].to(
-                device=self.device
+                device=correction.device
             )
             self.eigenvalue_corrections[name].add_(correction)
             self.eigenvalue_corrections[name] = self.eigenvalue_corrections[name].to(
@@ -413,7 +410,7 @@ class LambdaCollector(HookCollectorBase):
         if not saved.keys() <= self.target_info.keys():
             raise ValueError("Saved eigenvalue_corrections modules do not match")
         for name, tensor in saved.items():
-            device = self.device if name in self.local else "cpu"
+            device = self._module_device(name) if name in self.local else "cpu"
             self.eigenvalue_corrections[name] = tensor.to(device, self.dtype)
 
     def process_batch(self, indices: list[int], **kwargs) -> None:
@@ -543,8 +540,9 @@ def eigendecompose_owned(
     for an MoE expert, which only sums the positions routed to it.
 
     Returns the eigenvectors and eigenvalues of those modules in ``dtype``, on
-    this rank's device. Empties ``covariances`` as it goes, so each covariance is
-    freed once its eigenvectors exist.
+    their covariances' devices, which differ when the model is split across
+    GPUs. Empties ``covariances`` as it goes, so each covariance is freed once
+    its eigenvectors exist.
     """
     rank = dist.get_rank() if dist.is_initialized() else 0
     device = get_device(rank)
@@ -558,8 +556,10 @@ def eigendecompose_owned(
         position=rank,
         leave=False,
     ):
+        covariance = covariances.pop(key)
         count = _module_count(key, total_processed, num_positions)
-        values, vectors = _eigh(key, covariances.pop(key), count, dtype)
+        values, vectors = _eigh(key, covariance, count.to(covariance.device), dtype)
+        del covariance
         eigenvectors[key] = vectors
         eigenvalues[key] = values
     return eigenvectors, eigenvalues

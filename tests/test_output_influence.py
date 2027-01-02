@@ -11,16 +11,21 @@ from datasets import Dataset
 from transformers import AutoModelForCausalLM, GPTNeoXConfig, GPTNeoXForCausalLM
 
 from bergson.collector.gradient_collectors import GradientCollector
-from bergson.config import IndexConfig, PreprocessConfig, ScoreConfig
+from bergson.config import (
+    DistributedConfig,
+    IndexConfig,
+    PreprocessConfig,
+    ScoreConfig,
+)
 from bergson.data import load_scores
 from bergson.score.input_influence import ATTENTION, input_token_influence
 from bergson.score.score import score_dataset
 from bergson.score.token_influence import (
-    check_on_gpus,
     input_slope,
     output_token_influence,
     query_directions,
 )
+from bergson.utils.worker_utils import check_on_gpus
 
 from .test_score import _write_query_index
 
@@ -74,14 +79,15 @@ def _score(
 ):
     cfg = IndexConfig(run_path=str(tmp_path / name), model=model, **kwargs)
     cfg.data.dataset = dataset
-    cfg.distributed.nproc_per_node = nproc_per_node
+    cfg.distributed = DistributedConfig(
+        nproc_per_node=nproc_per_node, device_map_auto=device_map_auto
+    )
     # Keep the advantage column.
     cfg.drop_columns = False
     score_cfg = ScoreConfig(
         query_path=str(query_path),
         token_influence=token_influence,
         input_window=input_window,
-        device_map_auto=device_map_auto,
     )
     score_dataset(cfg, score_cfg, PreprocessConfig())
     return load_scores(tmp_path / name)
@@ -336,19 +342,6 @@ def test_split_model_matches_one_gpu(tmp_path: Path, influence_fn, attention):
         )
 
 
-def test_device_map_auto_rejects_gradient(tmp_path: Path):
-    with pytest.raises(ValueError, match="forward-mode"):
-        score_dataset(
-            IndexConfig(run_path=str(tmp_path / "scores"), attribute_tokens=True),
-            ScoreConfig(
-                query_path="unused",
-                device_map_auto=True,
-                token_influence="gradient",
-            ),
-            PreprocessConfig(),
-        )
-
-
 @pytest.mark.skipif(torch.cuda.device_count() < 2, reason="Needs two GPUs")
 def test_input_slope_rejects_output_layer_off_last_gpu(tmp_path: Path):
     """As with an output layer tied to the input embeddings on the first GPU."""
@@ -371,5 +364,5 @@ def test_check_on_gpus_rejects_offload():
         device_map={"model": "cuda:0", "lm_head": "cpu"},
         use_kernels=False,
     )
-    with pytest.raises(ValueError, match="offloaded to cpu"):
+    with pytest.raises(ValueError, match="offloaded part of the model to cpu"):
         check_on_gpus(model)

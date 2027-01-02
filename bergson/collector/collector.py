@@ -1,3 +1,4 @@
+import dataclasses
 import functools
 import inspect
 import math
@@ -6,7 +7,15 @@ from abc import ABC, abstractmethod
 from contextlib import ContextDecorator, nullcontext
 from dataclasses import astuple, dataclass, field
 from fnmatch import fnmatchcase
-from typing import Any, Callable, Iterator, Literal, Mapping, Optional
+from typing import (
+    Any,
+    Callable,
+    Iterator,
+    Literal,
+    Mapping,
+    Optional,
+    cast,
+)
 
 import torch
 import torch.distributed as dist
@@ -132,6 +141,9 @@ class HookCollectorBase(ContextDecorator, ABC):
         self._fwd_hooks: list[RemovableHandle] = []
         self._bwd_hooks: list[RemovableHandle] = []
         self._current_collection_mask: Tensor | None = None
+        # The batch's tensors copied to each GPU of a split model.
+        self._batch_copies: dict[tuple[str, torch.device], Tensor] = {}
+        self._moved_normalizers: dict[str, Any] = {}
         self._current_spans: tuple[Tensor, Tensor] | None = None
         self._current_position_spans: Tensor | None = None
         self._started: dict[int, tuple[Tensor, Tensor]] = {}
@@ -265,6 +277,33 @@ class HookCollectorBase(ContextDecorator, ABC):
             return None
         return base, int(suffix)
 
+    def _stored_normalizer(self, key: str, name: str):
+        """The processor's normalizer under ``key``, moved to module ``name``'s
+        device the first time: it's loaded onto a split model's first GPU."""
+        normalizer = self._moved_normalizers.get(key) or self.processor.normalizers.get(
+            key
+        )
+        if normalizer is None or name not in self.target_info:
+            return normalizer
+        device = self.target_info[name][0]
+        fields = {
+            field.name: getattr(normalizer, field.name)
+            for field in dataclasses.fields(cast(Any, normalizer))
+        }
+        if all(
+            not isinstance(value, Tensor) or value.device == device
+            for value in fields.values()
+        ):
+            return normalizer
+        normalizer = type(normalizer)(
+            **{
+                field: value.to(device) if isinstance(value, Tensor) else value
+                for field, value in fields.items()
+            }
+        )
+        self._moved_normalizers[key] = normalizer
+        return normalizer
+
     def normalizer_for(self, name: str):
         """The normalizer for module `name`.
 
@@ -272,7 +311,7 @@ class HookCollectorBase(ContextDecorator, ABC):
         head looks up its parent and takes the slice of the output dimension it
         covers.
         """
-        normalizer = self.processor.normalizers.get(name)
+        normalizer = self._stored_normalizer(name, name)
         if normalizer is not None:
             return normalizer
 
@@ -281,7 +320,7 @@ class HookCollectorBase(ContextDecorator, ABC):
             return None
 
         base, head_idx = split
-        normalizer = self.processor.normalizers.get(base)
+        normalizer = self._stored_normalizer(base, name)
         if normalizer is None or base not in self.attention_cfgs:
             return normalizer
 
@@ -437,7 +476,10 @@ class HookCollectorBase(ContextDecorator, ABC):
             self.processor.projection_scale,
         )  # [N, proj_dim]
         if "gradients" in self.mod_grads:
-            self.mod_grads["gradients"].add_(projected)
+            # The model may be split across GPUs.
+            self.mod_grads["gradients"].add_(
+                projected.to(self.mod_grads["gradients"].device)
+            )
         else:
             self.mod_grads["gradients"] = projected
 
@@ -495,33 +537,56 @@ class HookCollectorBase(ContextDecorator, ABC):
         self._current_collection_mask = collection_mask
         self._current_spans = spans
         self._current_position_spans = None
+        self._batch_copies.clear()
         self._started.clear()
         return self
 
+    def on_device(
+        self, key: str, value: Tensor | None, device: torch.device
+    ) -> Tensor | None:
+        """``value``, one of the batch's tensors, on ``device``, copied once per
+        batch for each GPU of a split model."""
+        if value is None or value.device == device:
+            return value
+        if (key, device) not in self._batch_copies:
+            self._batch_copies[key, device] = value.to(device)
+        return self._batch_copies[key, device]
+
     def collection_mask(self, module: nn.Module) -> Tensor | None:
-        """The mask over ``module``'s gradient-carrying positions. Supports the
-        ``_positions`` grid, each row's source sequence position, which an expanded
-        MoE expert must populate in the forward pass."""
+        """The mask over ``module``'s gradient-carrying positions, on its device.
+        Supports the ``_positions`` grid, each row's source sequence position,
+        which an expanded MoE expert must populate in the forward pass."""
+        device = assert_type(Tensor, module.weight).device
+        mask = self.on_device("mask", self._current_collection_mask, device)
         positions = getattr(module, "_positions", None)
         if positions is None:
-            return self._current_collection_mask
+            return mask
 
         real = positions >= 0
-        if self._current_collection_mask is None:
+        if mask is None:
             return real
-        return real & self._current_collection_mask.gather(1, positions.clamp(min=0))
+        return real & mask.gather(1, positions.clamp(min=0))
 
     def spans(self, module: nn.Module) -> tuple[Tensor, Tensor]:
         """The ``(index, valid)`` pair gathering ``module``'s rows into the
         batch's spans. Supports the ``_positions`` grid of an expanded MoE
         expert, whose rows are gathered by their source sequence positions."""
         assert self._current_spans is not None, "Span grouping missing for batch"
+        device = assert_type(Tensor, module.weight).device
         positions = getattr(module, "_positions", None)
         if positions is None:
-            return self._current_spans
+            index, valid = self._current_spans
+            return (
+                assert_type(Tensor, self.on_device("span_index", index, device)),
+                assert_type(Tensor, self.on_device("span_valid", valid, device)),
+            )
 
-        holding = assert_type(Tensor, self.current_position_spans())
-        return routed_span_gather(holding, positions, len(self._current_spans[0]))
+        holding = self.on_device(
+            "position_spans", self.current_position_spans(), device
+        )
+        return routed_span_gather(
+            assert_type(Tensor, holding), positions, len(self._current_spans[0])
+        )
 
     def current_position_spans(self) -> Tensor | None:
         """The span holding each position [N, S] of the batch, -1 for a position in
@@ -717,7 +782,7 @@ class HookCollectorBase(ContextDecorator, ABC):
         if self.attribute_tokens:
             # Drop uncollected positions (padding and each sequence's last
             # position) before forming any [O, I] gradients
-            mask = self._current_collection_mask
+            mask = self.collection_mask(module)
             g, a = g[mask], a[mask]  # [T, O], [T, I/q]
 
         if self.attribute_spans:

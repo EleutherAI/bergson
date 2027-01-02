@@ -68,9 +68,13 @@ class AutocorrelationCollector(HookCollectorBase):
         for name, gram in saved.items():
             if gram.shape != (sizes[name], sizes[name]):
                 raise ValueError(f"Saved hessians for {name} has another shape")
-        device = next(self.model.parameters()).device
+        # On each module's device, which differ when the model is split.
+        first = next(self.model.parameters()).device
         self.processor.hessians = {
-            name: gram.to(device) for name, gram in saved.items()
+            name: gram.to(
+                self.target_info[name][0] if name in self.target_info else first
+            )
+            for name, gram in saved.items()
         }
 
     def teardown(self):
@@ -110,7 +114,12 @@ class JointAutocorrelationCollector(AutocorrelationCollector):
 
     def process_batch(self, indices: list[int], **kwargs):
         """Concatenate the batch's module gradients and add their Gram."""
-        G = torch.cat([self.mod_grads[name].float() for name in self.shapes()], dim=1)
+        # On the first module's device, when the model is split across GPUs.
+        device = next(iter(self.mod_grads.values())).device
+        G = torch.cat(
+            [self.mod_grads[name].to(device, torch.float32) for name in self.shapes()],
+            dim=1,
+        )
         if "joint" in self.processor.hessians:
             self.processor.hessians["joint"].addmm_(G.mT, G)
         else:

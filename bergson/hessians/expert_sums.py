@@ -427,7 +427,7 @@ class ExpertGradients(CollectorExpertSums["GradientCollector"]):
         spans = self.collector.current_position_spans()
         if spans is not None:
             assert self.collector._current_spans is not None
-            documents = spans.flatten()[tokens]
+            documents = spans.to(tokens.device).flatten()[tokens]
             num_documents = len(self.collector._current_spans[0])
         shape = (len(self.layer.names["up"]), num_documents)
         # Ranks collect their own gradients, from different numbers of batches.

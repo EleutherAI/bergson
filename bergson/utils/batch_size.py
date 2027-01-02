@@ -224,11 +224,13 @@ def _fits(
     """Whether every rank runs the ``probes`` batches in memory."""
     device = torch.device(model.device)  # type: ignore[attr-defined]
     fwd_bwd = fwd_bwd_factory(cfg)
+    # Every GPU a split model is on.
+    gpus = {p.device for p in model.parameters() if p.device.type == "cuda"}
 
     fits = True
     _clear_cache()
-    if device.type == "cuda":
-        torch.cuda.set_per_process_memory_fraction(PROBE_MEMORY_FRACTION, device)
+    for gpu in gpus:
+        torch.cuda.set_per_process_memory_fraction(PROBE_MEMORY_FRACTION, gpu)
     try:
         for indices in probes:
             batch = ds[indices]
@@ -250,8 +252,8 @@ def _fits(
     finally:
         collector.mod_grads.clear()
         model.zero_grad(set_to_none=True)
-        if device.type == "cuda":
-            torch.cuda.set_per_process_memory_fraction(1.0, device)
+        for gpu in gpus:
+            torch.cuda.set_per_process_memory_fraction(1.0, gpu)
         _clear_cache()
 
     if dist.is_initialized():
@@ -288,6 +290,9 @@ def _cache_key(
         "configs": hashlib.sha256(configs.encode()).hexdigest(),
         "lengths": hashlib.sha256(np.asarray(lengths, np.int64).tobytes()).hexdigest(),
         "world_size": dist.get_world_size() if dist.is_initialized() else 1,
+        # A split model spreads its memory over every GPU.
+        "device_map_auto": cfg.distributed.device_map_auto,
+        "gpus": torch.cuda.device_count() if cfg.distributed.device_map_auto else 1,
         "gpu_name": gpu_name,
         "gpu_memory": gpu_mem,
         "torch": torch.__version__,

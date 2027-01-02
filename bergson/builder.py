@@ -88,7 +88,7 @@ class Builder:
         total_grad_dim = sum(grad_sizes.values())
 
         # ── Device & precomputed hessian ──────────────────────────────────────
-        device = current_device()
+        self.device = device = current_device()
         self.preconditioner = load_preconditioner(
             preprocess_cfg.hessian_path,
             inversion_cfg=preprocess_cfg.inversion_cfg,

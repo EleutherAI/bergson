@@ -144,7 +144,8 @@ class GradientCollector(HookCollectorBase):
 
         P = self._materialize_gradient(grads)
         if self.builder is not None and self.builder.streaming:
-            self.builder.accumulate(name, P.to(dtype=self.save_dtype))
+            # On the builder's GPU when the model is split across several.
+            self.builder.accumulate(name, P.to(self.builder.device, self.save_dtype))
         elif self.save_index and self.preprocess_cfg.aggregation == "none":
             # Asynchronously move the gradient to CPU and convert to the final
             # dtype
@@ -152,7 +153,8 @@ class GradientCollector(HookCollectorBase):
                 device="cpu", dtype=self.save_dtype, non_blocking=True
             )
         else:
-            self.mod_grads[name] = P.to(dtype=self.save_dtype)
+            device = P.device if self.builder is None else self.builder.device
+            self.mod_grads[name] = P.to(device, self.save_dtype)
 
     def collect_experts(self, names: list[str], grads: Tensor) -> None:
         """Project, score or store the per-sample gradients [names, N, O, I] of
@@ -169,6 +171,8 @@ class GradientCollector(HookCollectorBase):
 
         if self.save_index and self.preprocess_cfg.aggregation == "none":
             P = P.to(device="cpu", dtype=self.save_dtype, non_blocking=True)
+        elif self.builder is not None:
+            P = P.to(self.builder.device)
         self.mod_grads.update(zip(names, P.to(dtype=self.save_dtype).unbind()))
 
     def _collect_unrouted(self, num_documents: int) -> None:
