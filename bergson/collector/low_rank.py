@@ -12,6 +12,39 @@ from bergson.hessians.preconditioner import MappedFactors
 from bergson.score.low_rank_index import LowRankQueryIndex
 from bergson.score.scorer import low_rank_query
 
+# Limit the number of solved FP32 gradients retained for one decomposition.
+MAX_EXPERT_SVD_ELEMENTS = 1 << 25
+
+
+def _expert_svd(solved: Tensor, rank: int) -> tuple[Tensor, Tensor]:
+    """Compress [experts, queries, out, in] independently, returning L.T and R.
+
+    Match torch.svd_lowrank's two power iterations and one random sketch per
+    call. A single call on the stacked gradients would share the same sketch
+    across experts and change the random stream for subsequent modules.
+    """
+    wide = solved.size(-2) < solved.size(-1)
+    a = solved.mT if wide else solved
+    sketches = torch.stack(
+        [
+            torch.randn(a.size(-1), rank, device=a.device, dtype=a.dtype)
+            for _ in range(len(a))
+        ]
+    )
+    q = torch.linalg.qr(a @ sketches[:, None]).Q
+    for _ in range(2):
+        q = torch.linalg.qr(a.mT @ q).Q
+        q = torch.linalg.qr(a @ q).Q
+
+    # Factor the projected matrix B = Q.T @ A as T.T @ P.T. Only the
+    # rank x rank core needs an SVD, even for very wide projections.
+    p, t = torch.linalg.qr((q.mT @ a).mT)
+    u, s, vh = torch.linalg.svd(t.mT, full_matrices=False)
+    left, right = q @ u, vh @ p.mT
+    if wide:
+        left, right = right.mT, left.mT
+    return (left.mT * s.unsqueeze(-1)).contiguous(), right.contiguous()
+
 
 @dataclass(kw_only=True)
 class LowRankQueryCollector(GradientCollector):
@@ -60,9 +93,40 @@ class LowRankQueryCollector(GradientCollector):
                 x.to("cpu", self.index.dtype, non_blocking=True) for x in parts
             )
 
+    @torch.no_grad()
     def collect_experts(self, names: list[str], grads: Tensor) -> None:
-        for name, grad in zip(names, grads.unbind(), strict=True):
-            self.collect(name, grad)
+        if len(names) != len(grads):
+            raise ValueError("Expected one gradient block per expert")
+        _, n, o, i = grads.shape
+        step = min(8, MAX_EXPERT_SVD_ELEMENTS // max(1, n * o * i))
+        if self.full_svd or min(o, i) < 2 * self.query_rank or step < 2 or not n:
+            for name, grad in zip(names, grads.unbind(), strict=True):
+                self.collect(name, grad)
+            return
+
+        with torch.autocast(grads.device.type, enabled=False):
+            for start in range(0, len(names), step):
+                keys = names[start : start + step]
+                if len(keys) == 1:
+                    self.collect(keys[0], grads[start])
+                    continue
+                if len(set(keys)) != len(keys) or any(
+                    k in self.mod_grads for k in keys
+                ):
+                    raise ValueError("Repeated expert needs accumulation before SVD")
+                block = grads[start : start + step]
+                solved = torch.stack(
+                    [
+                        self.fit.solve(k, self._materialize_gradient(g).float())
+                        for k, g in zip(keys, block.unbind(), strict=True)
+                    ]
+                ).view(-1, n, o, i)
+                parts = _expert_svd(solved, self.query_rank)
+                left, right = (
+                    x.to("cpu", self.index.dtype, non_blocking=True) for x in parts
+                )
+                self.mod_grads.update(zip(keys, zip(left.unbind(), right.unbind())))
+                del solved, parts
 
     def _collect_unrouted(self, num_documents: int) -> None:
         # Unrouted experts already have zero rows in the new file.
