@@ -1,4 +1,4 @@
-from collections.abc import Iterator, Mapping
+from collections.abc import Callable, Iterator, Mapping
 
 import torch
 from peft import PeftModel
@@ -6,7 +6,12 @@ from torch import Tensor
 from torch.func import functional_call, jvp
 from transformers import PreTrainedModel
 
-from bergson.collector.collector import token_losses
+from bergson.collector.collector import (
+    labeled_positions,
+    logits_at,
+    position_chunks,
+    token_losses,
+)
 from bergson.config.config import IndexConfig, PreprocessConfig
 from bergson.gradients import LayerAdapter
 from bergson.score.block_backward import embedding_gradient
@@ -182,6 +187,21 @@ def loss_weights(y: Tensor, cfg: IndexConfig, advantage: list[float] | None) -> 
     return weights
 
 
+def labeled_losses(
+    labels: Tensor, weights: Tensor, cfg: IndexConfig
+) -> Callable[[Tensor, slice], Tensor]:
+    """The weighted loss terms of the logits at a slice of the positions of
+    ``labels`` and ``weights``, both ``[N, positions]``."""
+
+    def losses(logits: Tensor, chunk: slice) -> Tensor:
+        terms = token_losses(
+            cfg.loss_fn, logits.float(), labels[:, chunk], cfg.label_smoothing
+        )
+        return terms.float() * weights[:, chunk]
+
+    return losses
+
+
 def output_token_influence(
     model: PreTrainedModel | PeftModel,
     x: Tensor,
@@ -199,21 +219,30 @@ def output_token_influence(
     ``fwd_bwd_factory`` returns. ``torch.func.jvp`` computes the rates in one
     forward pass per query.
     """
-    weights = loss_weights(y, cfg, advantage)
+    labels = y[:, 1:]
+    keep = labeled_positions(labels)
+    weights = loss_weights(y, cfg, advantage)[:, keep]
+    losses = labeled_losses(labels[:, keep], weights, cfg)
 
-    def losses(moved: dict[str, Tensor]) -> Tensor:
-        logits = functional_call(model, moved, (x,)).logits[:, :-1].float()
-        return token_losses(cfg.loss_fn, logits, y[:, 1:], cfg.label_smoothing)
+    def all_losses(moved: dict[str, Tensor]) -> Tensor:
+        def run(**kwargs) -> Tensor:
+            return functional_call(model, moved, (x,), kwargs).logits
 
-    scores = []
+        logits = logits_at(model, run, keep)
+        return torch.cat(
+            [losses(logits[:, chunk], chunk) for chunk in position_chunks(logits)],
+            dim=1,
+        )
+
+    scores = weights.new_zeros(*labels.shape, count_queries(directions))
     doc_losses = weights.new_zeros(len(weights))
     with torch.no_grad(), NormTangentDtype():
-        for moved, direction in query_moves(model, directions):
-            result = jvp(losses, (moved,), (direction,))
-            scores.append(result[1].float() * weights)
+        for q, (moved, direction) in enumerate(query_moves(model, directions)):
+            result = jvp(all_losses, (moved,), (direction,))
+            scores[:, keep, q] = result[1]
             # The losses themselves are the same for every query column.
-            doc_losses = (result[0].float() * weights).sum(dim=1)
-    return torch.stack(scores, dim=-1), doc_losses
+            doc_losses = result[0].sum(dim=1)
+    return scores, doc_losses
 
 
 def input_slope(
@@ -234,20 +263,16 @@ def input_slope(
     backward pass and one forward-mode pass per query instead of their finite
     differences.
     """
+    labels = y[:, 1:]
+    keep = labeled_positions(labels)
     weights = loss_weights(y, cfg, advantage)
-
-    def loss(logits: Tensor) -> tuple[Tensor, Tensor]:
-        terms = token_losses(
-            cfg.loss_fn, logits[:, :-1].float(), y[:, 1:], cfg.label_smoothing
-        )
-        terms = terms.float() * weights
-        return terms.sum(), terms.sum(dim=1)
+    losses = labeled_losses(labels[:, keep], weights[:, keep], cfg)
 
     def embedding_scale_gradient(moved: dict[str, Tensor]) -> tuple[Tensor, Tensor]:
-        embeddings, grad_e, doc_losses = embedding_gradient(
-            model, moved, dict(input_ids=x), loss
+        embeddings, grad_e, terms = embedding_gradient(
+            model, moved, dict(input_ids=x), keep, losses
         )
-        return (grad_e.float() * embeddings.float()).sum(-1), doc_losses
+        return (grad_e.float() * embeddings.float()).sum(-1), terms.sum(dim=1)
 
     scores = []
     doc_losses = weights.new_zeros(len(weights))

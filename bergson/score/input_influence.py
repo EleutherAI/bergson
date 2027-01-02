@@ -25,7 +25,12 @@ from torch.func import functional_call, grad, jvp
 from transformers import PreTrainedModel
 from transformers.modeling_utils import ALL_ATTENTION_FUNCTIONS
 
-from bergson.collector.collector import token_losses
+from bergson.collector.collector import (
+    labeled_positions,
+    logits_at,
+    position_chunks,
+    token_losses,
+)
 from bergson.config.config import IndexConfig
 from bergson.score.block_backward import last_block_gradient
 from bergson.score.token_influence import (
@@ -207,18 +212,20 @@ def _record_gradients(
     model: PreTrainedModel | PeftModel,
     params: dict[str, Tensor],
     x: Tensor,
+    keep: Tensor,
     losses: Callable[[Tensor, Tensor], Tensor],
     state: ZeroingPass,
 ) -> Tensor:
     """Run the first pass over the document, fill in each layer's
-    ``grad_o``, and return the document's loss terms."""
-
-    def loss(logits: Tensor) -> tuple[Tensor, Tensor]:
-        terms = losses(logits[0], torch.arange(len(x), device=x.device))
-        return terms.sum(), terms
-
+    ``grad_o``, and return the document's loss terms at positions ``keep``."""
     inputs = dict(input_ids=x[None], zeroing=state)
-    grad_h, terms, steps = last_block_gradient(model, params, inputs, loss)
+    grad_h, terms, steps = last_block_gradient(
+        model,
+        params,
+        inputs,
+        keep,
+        lambda logits, chunk: losses(logits, keep[None, chunk]),
+    )
     if len(steps) != len(state.layers):
         raise ValueError(
             f"score_cfg.input_window needs one attention call in each of the "
@@ -238,7 +245,7 @@ def _record_gradients(
         finally:
             state.grad_probe = None
         layer.grad_o = grad_o[0]
-    return terms
+    return terms[0]
 
 
 def _per_head(x: Tensor, y: Tensor) -> Tensor:
@@ -376,12 +383,30 @@ def zeroing_changes(
     # Position j's loss term predicts label j + 1; the last position has none.
     labels = torch.cat([y[1:], y.new_full((1,), -100)])
     weights = torch.cat([weights, weights.new_zeros(1)])
+    # Finding each pass's labeled positions on the GPU would wait for it.
+    cpu_labels = labels.cpu()
 
     def losses(logits: Tensor, positions: Tensor) -> Tensor:
         terms = token_losses(
             cfg.loss_fn, _wide(logits), labels[positions], cfg.label_smoothing
         )
         return _wide(terms) * weights[positions]
+
+    def labeled_losses(inputs: dict, positions: Tensor, keep: Tensor) -> Tensor:
+        """The loss terms of a pass over ``positions`` with ``inputs``, at its
+        columns ``keep``."""
+
+        def run(**kwargs) -> Tensor:
+            return functional_call(model, params, (), inputs | kwargs).logits
+
+        logits = logits_at(model, run, keep)
+        return torch.cat(
+            [
+                losses(logits[:, chunk], positions[:, keep[chunk]])
+                for chunk in position_chunks(logits)
+            ],
+            dim=1,
+        )
 
     config = model.config.get_text_config()
     sliding = getattr(config, "sliding_window", None)
@@ -393,12 +418,14 @@ def zeroing_changes(
 
     estimate = window < T
     state = ZeroingPass(estimate_later=estimate)
+    keep = labeled_positions(cpu_labels[None]).to(x.device, non_blocking=True)
     if estimate:
-        base = _record_gradients(model, params, x, losses, state)
+        labeled = _record_gradients(model, params, x, keep, losses, state)
     else:
         inputs = dict(input_ids=x[None], use_cache=False, zeroing=state)
-        logits = functional_call(model, params, (), inputs).logits[0]
-        base = losses(logits, torch.arange(T, device=x.device))
+        positions = torch.arange(T, device=x.device)[None]
+        labeled = labeled_losses(inputs, positions, keep)[0]
+    base = labeled.new_zeros(T).index_add(0, keep, labeled)
     # Other layers, like convolutions, would need the prefix too.
     if len(state.layers) != config.num_hidden_layers:
         raise ValueError(
@@ -419,6 +446,8 @@ def zeroing_changes(
         # keeps them from the real ones, and their labels are -100.
         valid = positions < T
         positions = positions.clamp(max=T - 1)
+        rows = torch.arange(start, stop)[:, None] + torch.arange(m)
+        columns = labeled_positions(cpu_labels[rows.clamp(max=T - 1)])
 
         def zero_first(module, args, output):
             keep = torch.ones(positions.shape, device=output.device)
@@ -436,10 +465,12 @@ def zeroing_changes(
         )
         hook = model.get_input_embeddings().register_forward_hook(zero_first)
         try:
-            logits = functional_call(model, params, (), inputs).logits
+            labeled = labeled_losses(
+                inputs, positions, columns.to(x.device, non_blocking=True)
+            )
         finally:
             hook.remove()
-        change = (losses(logits, positions) - base[positions]).sum(dim=1)
+        change = labeled.sum(dim=1) - base[positions].sum(dim=1)
         if estimate:
             change = change + _later_changes(
                 state.layers, chunk.new_kv, first, positions, valid
